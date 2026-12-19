@@ -394,9 +394,20 @@ Open work is tracked in
 - accessibility: zoom, high contrast and screen readers
   ([#38](https://github.com/akanil18/Ferrite/issues/38)).
 
+**Replacing Windows File Explorer**
+([`explorer-parity`](https://github.com/akanil18/Ferrite/issues?q=is%3Aissue+is%3Aopen+label%3Aexplorer-parity),
+tracked in [#67](https://github.com/akanil18/Ferrite/issues/67)). The goal is
+to make Ferrite the default file manager. That needs a right-click menu,
+Open with, the system clipboard, drag and drop with other apps, a sidebar,
+the Recycle Bin, Properties, view modes, real icons, OneDrive status and more.
+
 **Storage analyzer** ([`storage`](https://github.com/akanil18/Ferrite/issues?q=is%3Aissue+is%3Aopen+label%3Astorage),
 tracked in [#39](https://github.com/akanil18/Ferrite/issues/39)). The goal is
 to match WizTree and go further:
+- scanning as fast as WizTree, by reading the NTFS MFT, with the USN journal
+  for live updates
+  ([#66](https://github.com/akanil18/Ferrite/issues/66); the current slowness
+  is [#43](https://github.com/akanil18/Ferrite/issues/43));
 - a nested treemap colored by file type
   ([#21](https://github.com/akanil18/Ferrite/issues/21));
 - a breakdown of space by file type
