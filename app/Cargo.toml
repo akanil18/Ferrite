@@ -1,0 +1,16 @@
+[package]
+name = "ferrite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+ferrite-core.workspace = true
+ferrite-index.workspace = true
+ferrite-preview.workspace = true
+ferrite-ui.workspace = true
+
+[lints]
+workspace = true
