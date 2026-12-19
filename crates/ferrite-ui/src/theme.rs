@@ -1,0 +1,255 @@
+//! The single source of truth for Ferrite's look: colors, sizes, radii and fonts.
+//!
+//! Colors are never hardcoded anywhere else (CLAUDE.md section 6). Values come
+//! from the design spec in CLAUDE.md section 4.
+
+use egui::{Color32, CornerRadius, FontFamily, FontId, Shadow, Stroke, Visuals};
+
+use crate::fonts;
+
+/// Builds an opaque color from a `0xRRGGBB` literal.
+const fn hex(rgb: u32) -> Color32 {
+    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+/// Returns `color` with its alpha set to `opacity` (0.0..=1.0).
+pub fn with_opacity(color: Color32, opacity: f32) -> Color32 {
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+// ---------------------------------------------------------------------------
+// Color tokens (section 4, "Colors")
+// ---------------------------------------------------------------------------
+
+/// Area behind the window.
+pub const BG_APP: Color32 = hex(0x140F0C);
+/// Main window body, columns.
+pub const PANEL: Color32 = hex(0x1C1714);
+/// Title bar, tab strip, path bar.
+pub const BAR: Color32 = hex(0x231C18);
+/// Status bar.
+pub const STATUS: Color32 = hex(0x211A16);
+/// Preview pane, editors, rename buffer.
+pub const SUNK: Color32 = hex(0x181310);
+/// Command palette, search, popups.
+pub const POPUP: Color32 = hex(0x2A221D);
+/// Primary text.
+pub const TEXT: Color32 = hex(0xEFE8DC);
+/// Selected row background, palette highlight.
+pub const SELECTION: Color32 = hex(0xB7410E);
+/// Accent: logo, current path segment, hint labels, carets, focus rings.
+pub const EMBER: Color32 = hex(0xE8743B);
+/// Mode badge (NORMAL), filter chips, marks, terminal border.
+pub const TEAL: Color32 = hex(0x2F6F73);
+/// Folder icon.
+pub const FOLDER: Color32 = hex(0xC9A15A);
+/// File icon.
+pub const FILE: Color32 = hex(0x7FA9A4);
+/// "Ready", renamed, git branch, terminal prompt user.
+pub const SUCCESS: Color32 = hex(0x8FD19E);
+/// Search match highlight, code keywords.
+pub const PEACH: Color32 = hex(0xF0915C);
+/// `M` git badge.
+pub const GIT_MODIFIED: Color32 = hex(0xD9A441);
+/// Ignored files (also drawn at [`GIT_IGNORED_OPACITY`]).
+pub const GIT_IGNORED: Color32 = hex(0x7A6E64);
+
+/// Opacity of `text_dim` (the spec allows 60–75%).
+pub const TEXT_DIM_OPACITY: f32 = 0.68;
+/// Opacity applied to git-ignored entries.
+pub const GIT_IGNORED_OPACITY: f32 = 0.45;
+/// Opacity of the active tab's ember tint.
+pub const ACTIVE_TAB_OPACITY: f32 = 0.22;
+/// Size bars behind rows, normal mode.
+pub const SIZE_BAR_OPACITY: f32 = 0.13;
+/// Size bars behind rows, disk mode.
+pub const SIZE_BAR_DISK_OPACITY: f32 = 0.38;
+/// Divider lines: white at 6–8%.
+pub const DIVIDER_OPACITY: f32 = 0.07;
+
+/// Paths, sizes, hints.
+pub fn text_dim() -> Color32 {
+    with_opacity(TEXT, TEXT_DIM_OPACITY)
+}
+
+/// 1 px divider stroke.
+pub fn divider() -> Stroke {
+    Stroke::new(1.0, with_opacity(Color32::WHITE, DIVIDER_OPACITY))
+}
+
+// ---------------------------------------------------------------------------
+// Layout metrics (section 4, "Layout")
+// ---------------------------------------------------------------------------
+
+pub const TITLE_BAR_HEIGHT: f32 = 58.0;
+pub const PATH_BAR_HEIGHT: f32 = 54.0;
+pub const STATUS_BAR_HEIGHT: f32 = 46.0;
+pub const ROW_HEIGHT: f32 = 52.0;
+pub const COLUMN_WIDTH: f32 = 310.0;
+/// Horizontal padding inside the bars.
+pub const BAR_PADDING_X: f32 = 18.0;
+
+pub const WINDOW_RADIUS: u8 = 18;
+pub const POPUP_RADIUS: u8 = 20;
+pub const ROW_RADIUS: u8 = 8;
+pub const CHIP_RADIUS: u8 = 10;
+
+/// Side of the logo mark in the title bar.
+pub const LOGO_SIZE: f32 = 26.0;
+/// Height of the darker bottom edge on the logo mark.
+pub const LOGO_EDGE: f32 = 3.0;
+
+// ---------------------------------------------------------------------------
+// Type (section 4, "Type")
+// ---------------------------------------------------------------------------
+
+pub const ROW_FONT_SIZE: f32 = 15.5;
+pub const TITLE_FONT_SIZE: f32 = 14.0;
+pub const PATH_FONT_SIZE: f32 = 14.0;
+pub const STATUS_FONT_SIZE: f32 = 13.0;
+pub const BADGE_FONT_SIZE: f32 = 11.5;
+
+/// Host Grotesk at the regular weight.
+pub fn ui_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+/// Host Grotesk at the bold weight.
+pub fn ui_bold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(fonts::UI_BOLD.into()))
+}
+
+/// DM Mono, regular.
+pub fn mono_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
+}
+
+/// DM Mono, medium (badges, key hints).
+pub fn mono_medium_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(fonts::MONO_MEDIUM.into()))
+}
+
+// ---------------------------------------------------------------------------
+// Installing the theme
+// ---------------------------------------------------------------------------
+
+/// Installs fonts and visuals on the egui context. Call once at startup.
+pub fn apply(ctx: &egui::Context) {
+    fonts::install(ctx);
+    ctx.set_visuals(visuals());
+    ctx.global_style_mut(|style| {
+        use egui::TextStyle;
+        style.text_styles = [
+            (TextStyle::Small, ui_font(12.0)),
+            (TextStyle::Body, ui_font(ROW_FONT_SIZE)),
+            (TextStyle::Button, ui_font(ROW_FONT_SIZE)),
+            (TextStyle::Heading, ui_bold_font(20.0)),
+            (TextStyle::Monospace, mono_font(PATH_FONT_SIZE)),
+        ]
+        .into();
+    });
+}
+
+/// egui visuals derived from the color tokens.
+pub fn visuals() -> Visuals {
+    let mut v = Visuals::dark();
+    v.override_text_color = Some(TEXT);
+    v.weak_text_color = Some(text_dim());
+    v.hyperlink_color = EMBER;
+    v.panel_fill = PANEL;
+    v.window_fill = POPUP;
+    v.faint_bg_color = BAR;
+    v.extreme_bg_color = SUNK;
+    v.code_bg_color = SUNK;
+    v.warn_fg_color = GIT_MODIFIED;
+    v.error_fg_color = PEACH;
+    v.window_corner_radius = CornerRadius::same(POPUP_RADIUS);
+    v.menu_corner_radius = CornerRadius::same(POPUP_RADIUS);
+    v.window_stroke = divider();
+    v.window_shadow = popup_shadow();
+    v.popup_shadow = popup_shadow();
+    v.selection.bg_fill = SELECTION;
+    v.selection.stroke = Stroke::new(1.0, TEXT);
+    v.text_cursor.stroke = Stroke::new(2.0, EMBER);
+
+    let w = &mut v.widgets;
+    w.noninteractive.bg_stroke = divider();
+    w.noninteractive.bg_fill = PANEL;
+    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    for (state, fill) in [
+        (&mut w.inactive, BAR),
+        (&mut w.hovered, POPUP),
+        (&mut w.active, SELECTION),
+        (&mut w.open, POPUP),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.corner_radius = CornerRadius::same(ROW_RADIUS);
+        state.fg_stroke = Stroke::new(1.0, TEXT);
+    }
+    w.hovered.bg_stroke = Stroke::new(1.0, with_opacity(EMBER, 0.6));
+    w.active.bg_stroke = Stroke::new(1.0, EMBER);
+    v
+}
+
+/// Large soft shadow with a faint ember glow, for popups.
+pub fn popup_shadow() -> Shadow {
+    Shadow {
+        offset: [0, 18],
+        blur: 48,
+        spread: 2,
+        color: Color32::from_black_alpha(150),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(spec: &str) -> Color32 {
+        let v = u32::from_str_radix(spec.trim_start_matches('#'), 16).unwrap();
+        hex(v)
+    }
+
+    #[test]
+    fn tokens_match_design_spec() {
+        let spec = [
+            (BG_APP, "#140F0C"),
+            (PANEL, "#1C1714"),
+            (BAR, "#231C18"),
+            (STATUS, "#211A16"),
+            (SUNK, "#181310"),
+            (POPUP, "#2A221D"),
+            (TEXT, "#EFE8DC"),
+            (SELECTION, "#B7410E"),
+            (EMBER, "#E8743B"),
+            (TEAL, "#2F6F73"),
+            (FOLDER, "#C9A15A"),
+            (FILE, "#7FA9A4"),
+            (SUCCESS, "#8FD19E"),
+            (PEACH, "#F0915C"),
+            (GIT_MODIFIED, "#D9A441"),
+            (GIT_IGNORED, "#7A6E64"),
+        ];
+        for (token, hex_str) in spec {
+            assert_eq!(token, parse(hex_str), "{hex_str}");
+            assert_eq!(token.a(), 255);
+        }
+    }
+
+    #[test]
+    fn hex_splits_channels() {
+        let c = hex(0x123456);
+        assert_eq!((c.r(), c.g(), c.b(), c.a()), (0x12, 0x34, 0x56, 0xFF));
+    }
+
+    #[test]
+    fn opacities_are_within_spec() {
+        assert!((0.60..=0.75).contains(&TEXT_DIM_OPACITY));
+        assert!((0.06..=0.08).contains(&DIVIDER_OPACITY));
+        assert_eq!(text_dim().a(), (TEXT_DIM_OPACITY * 255.0).round() as u8);
+        assert_eq!(with_opacity(EMBER, 2.0).a(), 255);
+        assert_eq!(with_opacity(EMBER, -1.0).a(), 0);
+    }
+}
