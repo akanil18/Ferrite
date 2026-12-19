@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ferrite-core",
     "crates/ferrite-index",
+    "crates/ferrite-plugins",
     "crates/ferrite-preview",
     "crates/ferrite-ui",
     "app",
@@ -37,10 +38,12 @@ tar = "0.4"
 pdfium-render = "0.9"
 portable-pty = "0.9"
 vt100 = "0.18"
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
 gix = { version = "0.90", default-features = false, features = ["status", "revision", "sha1", "parallel"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ferrite-core = { path = "crates/ferrite-core" }
 ferrite-index = { path = "crates/ferrite-index" }
+ferrite-plugins = { path = "crates/ferrite-plugins" }
 ferrite-preview = { path = "crates/ferrite-preview" }
 ferrite-ui = { path = "crates/ferrite-ui" }
 
