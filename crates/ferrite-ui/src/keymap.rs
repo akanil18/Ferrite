@@ -1,76 +1,215 @@
-//! Keyboard bindings. One table maps keys to actions; `keys.toml` will
-//! override it in a later phase.
+//! Keyboard bindings: one table from key chords to [`Action`]s. Chords are
+//! written as strings like `"ctrl+shift+z"`, so `keys.toml` can override any
+//! binding.
+
+use std::collections::BTreeMap;
 
 use egui::{InputState, Key, Modifiers};
 
-/// Everything the keyboard can do (so far).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Action {
-    MoveDown,
-    MoveUp,
-    PageDown,
-    PageUp,
-    First,
-    Last,
-    Parent,
-    Open,
-}
+pub use crate::actions::Action;
 
-#[derive(Clone, Copy, Debug)]
-pub struct Binding {
+/// A key plus modifiers, e.g. Ctrl+K.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Chord {
     pub key: Key,
     pub modifiers: Modifiers,
+}
+
+impl Chord {
+    pub const fn plain(key: Key) -> Self {
+        Self {
+            key,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Parses `"j"`, `"ctrl+k"`, `"ctrl+shift+z"`, `"space"`, `"'"`, `"\\"`.
+    /// `ctrl` means Cmd on macOS.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let mut modifiers = Modifiers::NONE;
+        let mut key = None;
+        // Split on '+', but a trailing "+" is the plus key itself.
+        let parts: Vec<&str> = if text.len() > 1 && text.ends_with("++") {
+            let mut p: Vec<&str> = text[..text.len() - 2].split('+').collect();
+            p.push("+");
+            p
+        } else if text == "+" {
+            vec!["+"]
+        } else {
+            text.split('+').collect()
+        };
+        for (i, part) in parts.iter().enumerate() {
+            let last = i + 1 == parts.len();
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" | "cmd" | "command" if !last => {
+                    modifiers |= Modifiers::COMMAND;
+                }
+                "shift" if !last => modifiers |= Modifiers::SHIFT,
+                "alt" | "option" if !last => modifiers |= Modifiers::ALT,
+                _ if last => key = Some(parse_key(part)?),
+                other => return Err(format!("unknown modifier `{other}` in `{text}`")),
+            }
+        }
+        key.map(|key| Self { key, modifiers })
+            .ok_or_else(|| format!("no key in `{text}`"))
+    }
+
+    /// Display form: `Ctrl+Shift+Z`, `J`, `Space`.
+    pub fn label(&self) -> String {
+        let mut out = String::new();
+        if self.modifiers.command || self.modifiers.ctrl || self.modifiers.mac_cmd {
+            out.push_str("Ctrl+");
+        }
+        if self.modifiers.alt {
+            out.push_str("Alt+");
+        }
+        if self.modifiers.shift {
+            out.push_str("Shift+");
+        }
+        out.push_str(match self.key {
+            Key::ArrowDown => "Down",
+            Key::ArrowUp => "Up",
+            Key::ArrowLeft => "Left",
+            Key::ArrowRight => "Right",
+            Key::Space => "Space",
+            Key::Escape => "Esc",
+            Key::Quote => "'",
+            Key::Backslash => "\\",
+            Key::Slash => "/",
+            key => key.symbol_or_name(),
+        });
+        out
+    }
+
+    fn modifier_count(&self) -> u8 {
+        let m = self.modifiers;
+        u8::from(m.command || m.ctrl) + u8::from(m.shift) + u8::from(m.alt)
+    }
+}
+
+fn parse_key(name: &str) -> Result<Key, String> {
+    let lower = name.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "esc" => "Escape",
+        "space" => "Space",
+        "enter" | "return" => "Enter",
+        "backspace" => "Backspace",
+        "tab" => "Tab",
+        "delete" | "del" => "Delete",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "up" => "Up",
+        "down" => "Down",
+        "left" => "Left",
+        "right" => "Right",
+        _ => name,
+    };
+    Key::from_name(canonical).ok_or_else(|| format!("unknown key `{name}`"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub chord: Chord,
     pub action: Action,
 }
 
 #[derive(Clone, Debug)]
 pub struct Keymap {
+    /// Most-modified chords first, so Ctrl+Shift+Z wins over Ctrl+Z.
     bindings: Vec<Binding>,
 }
 
+/// Default bindings, as `(action, chords)`. CLAUDE.md section 5.
+pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
+    (Action::MoveDown, &["j", "down"]),
+    (Action::MoveUp, &["k", "up"]),
+    (Action::Parent, &["h", "left", "backspace"]),
+    (Action::Open, &["l", "right", "enter"]),
+    (Action::PageDown, &["pagedown"]),
+    (Action::PageUp, &["pageup"]),
+    (Action::First, &["home"]),
+    (Action::Last, &["end", "shift+g"]),
+    (Action::CommandPalette, &["ctrl+k"]),
+    (Action::HintJump, &["f"]),
+    (Action::EditPath, &["ctrl+l"]),
+    (Action::ToggleVisual, &["v"]),
+    (Action::SetMark, &["m"]),
+    (Action::JumpToMark, &["'"]),
+    (Action::Cancel, &["esc"]),
+    (Action::TogglePreview, &["space"]),
+];
+
 impl Default for Keymap {
     fn default() -> Self {
-        use Action::*;
-        let plain = [
-            (Key::J, MoveDown),
-            (Key::ArrowDown, MoveDown),
-            (Key::K, MoveUp),
-            (Key::ArrowUp, MoveUp),
-            (Key::H, Parent),
-            (Key::ArrowLeft, Parent),
-            (Key::Backspace, Parent),
-            (Key::L, Open),
-            (Key::ArrowRight, Open),
-            (Key::Enter, Open),
-            (Key::PageDown, PageDown),
-            (Key::PageUp, PageUp),
-            (Key::Home, First),
-            (Key::End, Last),
-        ];
-        Self {
-            bindings: plain
-                .into_iter()
-                .map(|(key, action)| Binding {
-                    key,
-                    modifiers: Modifiers::NONE,
-                    action,
-                })
-                .collect(),
-        }
+        let table = DEFAULT_BINDINGS
+            .iter()
+            .map(|(a, chords)| (*a, chords.iter().map(|c| c.to_string()).collect()))
+            .collect();
+        Self::from_table(&table).0
     }
 }
 
 impl Keymap {
+    /// Builds a keymap from `action -> chords`. Returns it with any errors
+    /// (bad chord strings are skipped, the rest still work).
+    pub fn from_table(table: &BTreeMap<Action, Vec<String>>) -> (Self, Vec<String>) {
+        let mut errors = Vec::new();
+        let mut bindings = Vec::new();
+        for (&action, chords) in table {
+            for text in chords {
+                match Chord::parse(text) {
+                    Ok(chord) => bindings.push(Binding { chord, action }),
+                    Err(e) => errors.push(format!("{}: {e}", action.id())),
+                }
+            }
+        }
+        bindings.sort_by_key(|b| std::cmp::Reverse(b.chord.modifier_count()));
+        (Self { bindings }, errors)
+    }
+
+    /// Default bindings with `overrides` (`action id -> chords`) replacing
+    /// the chords of the actions they name.
+    pub fn with_overrides(overrides: &BTreeMap<String, Vec<String>>) -> (Self, Vec<String>) {
+        let mut table: BTreeMap<Action, Vec<String>> = DEFAULT_BINDINGS
+            .iter()
+            .map(|(a, chords)| (*a, chords.iter().map(|c| c.to_string()).collect()))
+            .collect();
+        let mut errors = Vec::new();
+        for (id, chords) in overrides {
+            match Action::from_id(id) {
+                Some(action) => {
+                    table.insert(action, chords.clone());
+                }
+                None => errors.push(format!("unknown action `{id}`")),
+            }
+        }
+        let (map, mut more) = Self::from_table(&table);
+        errors.append(&mut more);
+        (map, errors)
+    }
+
     pub fn bindings(&self) -> &[Binding] {
         &self.bindings
     }
 
+    /// The simplest chord bound to `action`, for display (palette, hints).
+    pub fn shortcut(&self, action: Action) -> Option<Chord> {
+        self.bindings
+            .iter()
+            .filter(|b| b.action == action)
+            .min_by_key(|b| b.chord.modifier_count())
+            .map(|b| b.chord)
+    }
+
     /// Consumes this frame's matching key presses (key repeat included) and
-    /// returns the actions in binding order, one entry per press.
+    /// returns the actions, one per press.
     pub fn take_actions(&self, input: &mut InputState) -> Vec<Action> {
         let mut actions = Vec::new();
         for b in &self.bindings {
-            let presses = input.count_and_consume_key(b.modifiers, b.key);
+            let presses = input.count_and_consume_key(b.chord.modifiers, b.chord.key);
             actions.extend(std::iter::repeat_n(b.action, presses));
         }
         actions
@@ -83,28 +222,99 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn spec_keys_are_bound() {
-        let map = Keymap::default();
-        let bound = |key| {
-            map.bindings()
-                .iter()
-                .find(|b| b.key == key)
-                .map(|b| b.action)
-        };
-        assert_eq!(bound(Key::J), Some(Action::MoveDown));
-        assert_eq!(bound(Key::K), Some(Action::MoveUp));
-        assert_eq!(bound(Key::H), Some(Action::Parent));
-        assert_eq!(bound(Key::L), Some(Action::Open));
-        assert_eq!(bound(Key::Backspace), Some(Action::Parent));
-        assert_eq!(bound(Key::Enter), Some(Action::Open));
+    fn parses_chords() {
+        assert_eq!(Chord::parse("j").unwrap(), Chord::plain(Key::J));
+        assert_eq!(Chord::parse("Space").unwrap(), Chord::plain(Key::Space));
+        assert_eq!(Chord::parse("'").unwrap(), Chord::plain(Key::Quote));
+        assert_eq!(Chord::parse("\\").unwrap(), Chord::plain(Key::Backslash));
+        let c = Chord::parse("ctrl+shift+z").unwrap();
+        assert_eq!(c.key, Key::Z);
+        assert!(c.modifiers.command && c.modifiers.shift);
+        let plus = Chord::parse("ctrl++").unwrap();
+        assert_eq!(plus.key, Key::Plus);
+        assert!(Chord::parse("hyper+x").is_err());
+        assert!(Chord::parse("ctrl+").is_err());
+        assert!(Chord::parse("nosuchkey").is_err());
     }
 
     #[test]
-    fn no_key_is_bound_twice() {
+    fn labels_are_readable() {
+        assert_eq!(Chord::parse("ctrl+k").unwrap().label(), "Ctrl+K");
+        assert_eq!(
+            Chord::parse("ctrl+shift+z").unwrap().label(),
+            "Ctrl+Shift+Z"
+        );
+        assert_eq!(Chord::parse("space").unwrap().label(), "Space");
+        assert_eq!(Chord::parse("down").unwrap().label(), "Down");
+    }
+
+    #[test]
+    fn spec_keys_are_bound() {
+        let map = Keymap::default();
+        let bound = |s: &str| {
+            let chord = Chord::parse(s).unwrap();
+            map.bindings()
+                .iter()
+                .find(|b| b.chord == chord)
+                .map(|b| b.action)
+        };
+        assert_eq!(bound("j"), Some(Action::MoveDown));
+        assert_eq!(bound("k"), Some(Action::MoveUp));
+        assert_eq!(bound("h"), Some(Action::Parent));
+        assert_eq!(bound("l"), Some(Action::Open));
+        assert_eq!(bound("f"), Some(Action::HintJump));
+        assert_eq!(bound("ctrl+k"), Some(Action::CommandPalette));
+        assert_eq!(bound("ctrl+l"), Some(Action::EditPath));
+        assert_eq!(bound("v"), Some(Action::ToggleVisual));
+        assert_eq!(bound("m"), Some(Action::SetMark));
+        assert_eq!(bound("'"), Some(Action::JumpToMark));
+        assert_eq!(bound("space"), Some(Action::TogglePreview));
+    }
+
+    #[test]
+    fn no_chord_is_bound_twice() {
         let map = Keymap::default();
         let mut seen = HashSet::new();
         for b in map.bindings() {
-            assert!(seen.insert((b.key, b.modifiers)), "{:?} bound twice", b.key);
+            assert!(seen.insert(b.chord), "{} bound twice", b.chord.label());
         }
+    }
+
+    #[test]
+    fn modified_chords_are_checked_first() {
+        let map = Keymap::default();
+        let counts: Vec<u8> = map
+            .bindings()
+            .iter()
+            .map(|b| b.chord.modifier_count())
+            .collect();
+        assert!(counts.windows(2).all(|w| w[0] >= w[1]));
+    }
+
+    #[test]
+    fn overrides_replace_defaults_and_report_errors() {
+        let mut o = BTreeMap::new();
+        o.insert("move_down".to_owned(), vec!["n".to_owned()]);
+        o.insert("bogus".to_owned(), vec!["x".to_owned()]);
+        o.insert("move_up".to_owned(), vec!["ctrl+nope".to_owned()]);
+        let (map, errors) = Keymap::with_overrides(&o);
+        assert_eq!(map.shortcut(Action::MoveDown), Some(Chord::plain(Key::N)));
+        assert!(
+            !map.bindings()
+                .iter()
+                .any(|b| b.chord == Chord::plain(Key::J))
+        );
+        assert_eq!(map.shortcut(Action::MoveUp), None);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn shortcut_prefers_a_plain_key_or_the_first_binding() {
+        let map = Keymap::default();
+        assert_eq!(
+            map.shortcut(Action::CommandPalette).unwrap().label(),
+            "Ctrl+K"
+        );
+        assert!(map.shortcut(Action::MoveDown).is_some());
     }
 }

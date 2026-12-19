@@ -9,7 +9,9 @@ use ferrite_core::entry::{Entry, EntryKind};
 use ferrite_core::format::{format_count, format_size};
 use ferrite_preview::text::Preview;
 
-use super::{Column, ColumnRole, ColumnStatus, Explorer, FilePreview, scroll_into_view};
+use super::{
+    Column, ColumnRole, ColumnStatus, Explorer, FilePreview, VisibleRow, scroll_into_view,
+};
 use crate::theme;
 
 /// Draws the explorer into the body area and applies mouse input.
@@ -17,6 +19,8 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer) {
     let body = ui.max_rect();
     let col_w = column_width(body.width());
     let mut click = None;
+    ex.visible.clear();
+    let visual = ex.visual_range();
 
     for (i, role) in [ColumnRole::Parent, ColumnRole::Current, ColumnRole::Child]
         .into_iter()
@@ -31,15 +35,22 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer) {
             ColumnRole::Current => &mut ex.current,
             ColumnRole::Child => &mut ex.child,
         };
-        if let Some((index, double)) = column_view(ui, rect, column, role) {
+        let range = if role == ColumnRole::Current {
+            visual.clone()
+        } else {
+            None
+        };
+        if let Some((index, double)) = column_view(ui, rect, column, role, range, &mut ex.visible) {
             click = Some((role, index, double));
         }
         ui.painter()
             .vline(rect.right(), rect.y_range(), theme::divider());
     }
 
-    let preview = Rect::from_min_max(pos2(body.left() + 3.0 * col_w, body.top()), body.max);
-    preview_pane(ui, preview, ex);
+    if ex.show_preview {
+        let preview = Rect::from_min_max(pos2(body.left() + 3.0 * col_w, body.top()), body.max);
+        preview_pane(ui, preview, ex);
+    }
 
     ex.page_rows = ((body.height() / theme::ROW_HEIGHT) as usize)
         .saturating_sub(1)
@@ -65,6 +76,8 @@ fn column_view(
     rect: Rect,
     column: &mut Column,
     role: ColumnRole,
+    visual: Option<std::ops::RangeInclusive<usize>>,
+    visible: &mut Vec<VisibleRow>,
 ) -> Option<(usize, bool)> {
     let mut ui = ui.new_child(UiBuilder::new().max_rect(rect));
     ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -91,7 +104,22 @@ fn column_view(
     let output = area.show_rows(&mut ui, theme::ROW_HEIGHT, entries.len(), |ui, rows| {
         let mut clicked = None;
         for i in rows {
-            if let Some(double) = row(ui, &entries[i], selected == Some(i), role) {
+            let style = if selected == Some(i) {
+                RowStyle::Selected
+            } else if visual.as_ref().is_some_and(|r| r.contains(&i)) {
+                RowStyle::InRange
+            } else {
+                RowStyle::Plain
+            };
+            let (rect, click) = row(ui, &entries[i], style, role);
+            if ui.clip_rect().contains(rect.center()) {
+                visible.push(VisibleRow {
+                    role,
+                    index: i,
+                    rect,
+                });
+            }
+            if let Some(double) = click {
                 clicked = Some((i, double));
             }
         }
@@ -119,8 +147,17 @@ fn column_placeholder(ui: &Ui, rect: Rect, status: &ColumnStatus) {
     ui.painter().galley(pos, galley, theme::text_dim());
 }
 
-/// One 52 px row. Returns `Some(double_clicked)` when clicked.
-fn row(ui: &mut Ui, entry: &Entry, selected: bool, role: ColumnRole) -> Option<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowStyle {
+    Selected,
+    /// Inside the VISUAL range but not the cursor row.
+    InRange,
+    Plain,
+}
+
+/// One 52 px row. Returns its rect and `Some(double_clicked)` when clicked.
+fn row(ui: &mut Ui, entry: &Entry, style: RowStyle, role: ColumnRole) -> (Rect, Option<bool>) {
+    let selected = style == RowStyle::Selected;
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::ROW_HEIGHT),
         Sense::click(),
@@ -128,9 +165,10 @@ fn row(ui: &mut Ui, entry: &Entry, selected: bool, role: ColumnRole) -> Option<b
     let pill = rect.shrink2(vec2(theme::ROW_PILL_INSET_X, theme::ROW_PILL_INSET_Y));
     let painter = ui.painter();
 
-    let fill = match (selected, role) {
-        (true, ColumnRole::Current) => Some(theme::SELECTION),
-        (true, ColumnRole::Parent) => Some(theme::inactive_selection()),
+    let fill = match (style, role) {
+        (RowStyle::Selected, ColumnRole::Current) => Some(theme::SELECTION),
+        (RowStyle::Selected, ColumnRole::Parent) => Some(theme::inactive_selection()),
+        (RowStyle::InRange, _) => Some(theme::visual_range_fill()),
         _ if response.hovered() => Some(theme::hover_fill()),
         _ => None,
     };
@@ -168,13 +206,14 @@ fn row(ui: &mut Ui, entry: &Entry, selected: bool, role: ColumnRole) -> Option<b
         paint_chevron(painter, pos2(pill.right() - 14.0, pill.center().y));
     }
 
-    if response.double_clicked() {
+    let click = if response.double_clicked() {
         Some(true)
     } else if response.clicked() {
         Some(false)
     } else {
         None
-    }
+    };
+    (rect, click)
 }
 
 /// A one-line layout that ends in `…` when it does not fit.

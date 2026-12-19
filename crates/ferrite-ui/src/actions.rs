@@ -1,0 +1,110 @@
+//! Every user-facing action. The keymap binds keys to these, and the command
+//! palette lists them, so each action has a stable id (used in `keys.toml`)
+//! and a human title.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Action {
+    MoveDown,
+    MoveUp,
+    PageDown,
+    PageUp,
+    First,
+    Last,
+    Parent,
+    Open,
+    CommandPalette,
+    HintJump,
+    EditPath,
+    ToggleVisual,
+    SetMark,
+    JumpToMark,
+    Cancel,
+    TogglePreview,
+}
+
+impl Action {
+    /// Every action, in palette order.
+    pub const ALL: &'static [Action] = &[
+        Action::CommandPalette,
+        Action::EditPath,
+        Action::HintJump,
+        Action::ToggleVisual,
+        Action::SetMark,
+        Action::JumpToMark,
+        Action::TogglePreview,
+        Action::Open,
+        Action::Parent,
+        Action::MoveDown,
+        Action::MoveUp,
+        Action::PageDown,
+        Action::PageUp,
+        Action::First,
+        Action::Last,
+        Action::Cancel,
+    ];
+
+    /// Stable identifier, used as the key in `keys.toml`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Action::MoveDown => "move_down",
+            Action::MoveUp => "move_up",
+            Action::PageDown => "page_down",
+            Action::PageUp => "page_up",
+            Action::First => "first",
+            Action::Last => "last",
+            Action::Parent => "parent",
+            Action::Open => "open",
+            Action::CommandPalette => "command_palette",
+            Action::HintJump => "hint_jump",
+            Action::EditPath => "edit_path",
+            Action::ToggleVisual => "visual_mode",
+            Action::SetMark => "set_mark",
+            Action::JumpToMark => "jump_to_mark",
+            Action::Cancel => "cancel",
+            Action::TogglePreview => "toggle_preview",
+        }
+    }
+
+    /// Title shown in the command palette.
+    pub fn title(self) -> &'static str {
+        match self {
+            Action::MoveDown => "Move down",
+            Action::MoveUp => "Move up",
+            Action::PageDown => "Page down",
+            Action::PageUp => "Page up",
+            Action::First => "Go to first item",
+            Action::Last => "Go to last item",
+            Action::Parent => "Go to parent folder",
+            Action::Open => "Open folder",
+            Action::CommandPalette => "Command palette",
+            Action::HintJump => "Jump to visible item (hints)",
+            Action::EditPath => "Edit path",
+            Action::ToggleVisual => "Toggle visual (range) selection",
+            Action::SetMark => "Set mark",
+            Action::JumpToMark => "Jump to mark",
+            Action::Cancel => "Cancel / leave mode",
+            Action::TogglePreview => "Toggle preview pane",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Action> {
+        Action::ALL.iter().copied().find(|a| a.id() == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn ids_and_titles_are_unique_and_round_trip() {
+        let mut ids = HashSet::new();
+        let mut titles = HashSet::new();
+        for &a in Action::ALL {
+            assert!(ids.insert(a.id()), "duplicate id {}", a.id());
+            assert!(titles.insert(a.title()), "duplicate title {}", a.title());
+            assert_eq!(Action::from_id(a.id()), Some(a));
+        }
+    }
+}

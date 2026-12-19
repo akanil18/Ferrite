@@ -179,6 +179,14 @@ pub enum ColumnRole {
     Child,
 }
 
+/// A row drawn in the last frame (for hint labels).
+#[derive(Clone, Copy, Debug)]
+pub struct VisibleRow {
+    pub role: ColumnRole,
+    pub index: usize,
+    pub rect: egui::Rect,
+}
+
 pub struct Explorer {
     pub parent: Column,
     pub current: Column,
@@ -187,57 +195,88 @@ pub struct Explorer {
     pub preview: Option<FilePreview>,
     /// Rows visible in the current column, for PageUp/PageDown.
     pub page_rows: usize,
+    /// Rows drawn in the last frame, written by the view.
+    pub visible: Vec<VisibleRow>,
+    pub show_preview: bool,
+    /// VISUAL mode: the row where the range started.
+    visual_anchor: Option<usize>,
     workers: Workers,
 }
 
 impl Explorer {
     pub fn new(mut workers: Workers, start: PathBuf) -> Self {
-        let parent = match (start.parent(), dir_name(&start)) {
-            (Some(up), name) => Column::load(&mut workers, up.to_path_buf(), Some(name)),
-            (None, _) => Column::default(),
-        };
-        let current = Column::load(&mut workers, start, None);
+        let (parent, current) = Self::columns_for(&mut workers, start, None);
         Self {
             parent,
             current,
             child: Column::default(),
             preview: None,
             page_rows: 10,
+            visible: Vec::new(),
+            show_preview: true,
+            visual_anchor: None,
             workers,
         }
     }
 
-    /// Applies all pending worker events. Call once per frame.
-    pub fn poll(&mut self) {
-        while let Some(event) = self.workers.try_recv() {
-            self.handle(event);
-        }
+    fn columns_for(
+        workers: &mut Workers,
+        dir: PathBuf,
+        select: Option<String>,
+    ) -> (Column, Column) {
+        let parent = match dir.parent() {
+            Some(up) => Column::load(workers, up.to_path_buf(), Some(dir_name(&dir))),
+            None => Column::default(),
+        };
+        (parent, Column::load(workers, dir, select))
     }
 
-    fn handle(&mut self, event: Event) {
+    /// For components that need their own jobs (e.g. path completion).
+    pub fn workers_mut(&mut self) -> &mut Workers {
+        &mut self.workers
+    }
+
+    /// Applies pending worker events and returns the ones that belong to
+    /// someone else. Call once per frame.
+    pub fn poll(&mut self) -> Vec<Event> {
+        let mut foreign = Vec::new();
+        while let Some(event) = self.workers.try_recv() {
+            if let Some(event) = self.handle(event) {
+                foreign.push(event);
+            }
+        }
+        foreign
+    }
+
+    /// Applies an event if one of our jobs sent it; otherwise hands it back.
+    fn handle(&mut self, event: Event) -> Option<Event> {
         match event {
             Event::Listing { job, msg } => {
                 if self.current.job_id() == Some(job) {
                     if self.current.apply(msg) {
+                        self.clamp_visual();
                         self.selection_changed();
                     }
                 } else if self.parent.job_id() == Some(job) {
                     self.parent.apply(msg);
                 } else if self.child.job_id() == Some(job) {
                     self.child.apply(msg);
+                } else {
+                    return Some(Event::Listing { job, msg });
                 }
             }
-            Event::Preview { job, preview } => {
-                if let Some(p) = &mut self.preview
-                    && p.job.as_ref().map(JobHandle::id) == Some(job)
-                {
+            Event::Preview { job, preview } => match &mut self.preview {
+                Some(p) if p.job.as_ref().map(JobHandle::id) == Some(job) => {
                     p.content = Some(preview);
                     p.job = None;
                 }
-            }
+                _ => return Some(Event::Preview { job, preview }),
+            },
         }
+        None
     }
 
+    /// Runs a navigation action; other actions are ignored here.
     pub fn perform(&mut self, action: Action) {
         let page = self.page_rows.max(1) as isize;
         let moved = match action {
@@ -255,9 +294,95 @@ impl Explorer {
                 self.open();
                 false
             }
+            Action::ToggleVisual => {
+                self.toggle_visual();
+                false
+            }
+            Action::TogglePreview => {
+                self.show_preview = !self.show_preview;
+                false
+            }
+            _ => false,
         };
         if moved {
             self.selection_changed();
+        }
+    }
+
+    // -- VISUAL mode ---------------------------------------------------------
+
+    pub fn is_visual(&self) -> bool {
+        self.visual_anchor.is_some()
+    }
+
+    pub fn toggle_visual(&mut self) {
+        self.visual_anchor = match self.visual_anchor {
+            Some(_) => None,
+            None => self.current.selected,
+        };
+    }
+
+    pub fn exit_visual(&mut self) {
+        self.visual_anchor = None;
+    }
+
+    fn clamp_visual(&mut self) {
+        if self
+            .visual_anchor
+            .is_some_and(|a| a >= self.current.entries.len())
+        {
+            self.visual_anchor = None;
+        }
+    }
+
+    /// Rows in the VISUAL range (inclusive), if VISUAL mode is on.
+    pub fn visual_range(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let anchor = self.visual_anchor?;
+        let cursor = self.current.selected?;
+        Some(anchor.min(cursor)..=anchor.max(cursor))
+    }
+
+    /// Paths the next operation applies to: the VISUAL range, else the
+    /// selected entry.
+    pub fn targets(&self) -> Vec<PathBuf> {
+        let Some(dir) = &self.current.dir else {
+            return Vec::new();
+        };
+        let range = match (self.visual_range(), self.current.selected) {
+            (Some(r), _) => r,
+            (None, Some(i)) => i..=i,
+            (None, None) => return Vec::new(),
+        };
+        range
+            .filter_map(|i| self.current.entries.get(i))
+            .map(|e| dir.join(&e.name))
+            .collect()
+    }
+
+    // -- Jumping -------------------------------------------------------------
+
+    /// Shows `dir` as the current folder, selecting `select` once listed.
+    pub fn navigate_to(&mut self, dir: PathBuf, select: Option<String>) {
+        self.visual_anchor = None;
+        if self.current.dir.as_deref() == Some(dir.as_path()) {
+            if let Some(name) = select {
+                self.current.select_name(name);
+                self.selection_changed();
+            }
+            return;
+        }
+        let (parent, current) = Self::columns_for(&mut self.workers, dir, select);
+        self.parent = parent;
+        self.current = current;
+        self.child = Column::default();
+        self.preview = None;
+    }
+
+    /// Shows `path`'s folder with `path` selected (for files and folders).
+    pub fn reveal(&mut self, path: &Path) {
+        match path.parent() {
+            Some(dir) => self.navigate_to(dir.to_path_buf(), Some(dir_name(path))),
+            None => self.navigate_to(path.to_path_buf(), None),
         }
     }
 
@@ -283,6 +408,7 @@ impl Explorer {
 
     /// Moves to the parent folder. Returns false at the top.
     pub fn go_up(&mut self) -> bool {
+        self.visual_anchor = None;
         let Some(here) = self.current.dir.clone() else {
             return false;
         };
@@ -307,6 +433,7 @@ impl Explorer {
 
     /// Opens the selected folder. Returns false if a file (or nothing) is selected.
     pub fn open(&mut self) -> bool {
+        self.visual_anchor = None;
         let Some(entry) = self.current.selected_entry() else {
             return false;
         };
@@ -543,11 +670,12 @@ mod tests {
     fn stale_results_are_ignored() {
         let tmp = tree();
         let mut ex = explorer_at(tmp.path());
-        // Answer for a job nobody owns any more.
-        ex.handle(Event::Listing {
+        // Answer for a job nobody owns any more: handed back, not applied.
+        let returned = ex.handle(Event::Listing {
             job: 9_999,
             msg: ListingMsg::Done(Vec::new()),
         });
+        assert!(returned.is_some());
         assert_eq!(names(&ex.current), ["alpha", "beta", "readme.md"]);
     }
 
@@ -557,5 +685,47 @@ mod tests {
         assert_eq!(scroll_into_view(9, 52.0, 0.0, 520.0), None);
         assert_eq!(scroll_into_view(10, 52.0, 0.0, 520.0), Some(52.0));
         assert_eq!(scroll_into_view(2, 52.0, 200.0, 520.0), Some(104.0));
+    }
+
+    #[test]
+    fn visual_mode_selects_a_range() {
+        let tmp = tree();
+        let mut ex = explorer_at(tmp.path());
+        assert_eq!(ex.targets(), [tmp.path().join("alpha")]);
+        ex.perform(Action::ToggleVisual);
+        assert!(ex.is_visual());
+        ex.perform(Action::MoveDown);
+        ex.perform(Action::MoveDown);
+        assert_eq!(ex.visual_range(), Some(0..=2));
+        assert_eq!(ex.targets().len(), 3);
+        ex.perform(Action::First);
+        assert_eq!(ex.visual_range(), Some(0..=0));
+        ex.perform(Action::ToggleVisual);
+        assert!(!ex.is_visual());
+    }
+
+    #[test]
+    fn navigating_leaves_visual_mode() {
+        let tmp = tree();
+        let mut ex = explorer_at(tmp.path());
+        ex.toggle_visual();
+        ex.perform(Action::Open);
+        assert!(!ex.is_visual());
+    }
+
+    #[test]
+    fn navigate_to_and_reveal() {
+        let tmp = tree();
+        let mut ex = explorer_at(tmp.path());
+        ex.navigate_to(tmp.path().join("alpha"), Some("notes.txt".into()));
+        ex.settle();
+        assert_eq!(ex.current.dir, Some(tmp.path().join("alpha")));
+        assert_eq!(ex.current.selected_entry().unwrap().name, "notes.txt");
+        assert_eq!(ex.parent.selected_entry().unwrap().name, "alpha");
+
+        ex.reveal(&tmp.path().join("readme.md"));
+        ex.settle();
+        assert_eq!(ex.current.dir.as_deref(), Some(tmp.path()));
+        assert_eq!(ex.current.selected_entry().unwrap().name, "readme.md");
     }
 }

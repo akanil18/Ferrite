@@ -82,6 +82,11 @@ pub fn hover_fill() -> Color32 {
     with_opacity(TEXT, HOVER_OPACITY)
 }
 
+/// Rows inside the VISUAL range (other than the cursor row).
+pub fn visual_range_fill() -> Color32 {
+    with_opacity(SELECTION, 0.5)
+}
+
 /// Selection pill in an unfocused column.
 pub fn inactive_selection() -> Color32 {
     with_opacity(SELECTION, INACTIVE_SELECTION_OPACITY)
@@ -110,6 +115,9 @@ pub const ROW_PILL_INSET_Y: f32 = 3.0;
 pub const MIN_COLUMN_WIDTH: f32 = 170.0;
 /// Narrowest the preview pane may get before columns shrink.
 pub const MIN_PREVIEW_WIDTH: f32 = 260.0;
+/// Command palette and pickers.
+pub const PALETTE_WIDTH: f32 = 600.0;
+pub const PALETTE_ROW_HEIGHT: f32 = 40.0;
 /// Icon box size in rows.
 pub const ROW_ICON_SIZE: f32 = 18.0;
 pub const PREVIEW_PADDING: f32 = 22.0;
@@ -125,6 +133,21 @@ pub const CHIP_RADIUS: u8 = 10;
 pub const LOGO_SIZE: f32 = 26.0;
 /// Height of the darker bottom edge on the logo mark.
 pub const LOGO_EDGE: f32 = 3.0;
+
+// ---------------------------------------------------------------------------
+// Motion (section 4, "Motion")
+// ---------------------------------------------------------------------------
+
+/// Popups fade and scale in over this long.
+pub const POPUP_ANIM_SECS: f32 = 0.14;
+/// Popups start at 96% size.
+pub const POPUP_START_SCALE: f32 = 0.96;
+
+/// Cubic ease-out on 0..=1.
+pub fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
 
 // ---------------------------------------------------------------------------
 // Type (section 4, "Type")
