@@ -18,8 +18,9 @@ license = "MIT OR Apache-2.0"
 # eframe 0.35 is the newest release that supports Rust 1.92 (0.38 needs 1.95).
 eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
 egui = "0.35"
+crossbeam-channel = "0.5"
+tempfile = "3"
 ferrite-core = { path = "crates/ferrite-core" }
-ferrite-index = { path = "crates/ferrite-index" }
 ferrite-preview = { path = "crates/ferrite-preview" }
 ferrite-ui = { path = "crates/ferrite-ui" }
 

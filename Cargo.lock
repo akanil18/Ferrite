@@ -634,6 +634,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -986,7 +995,6 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "ferrite-core",
- "ferrite-index",
  "ferrite-preview",
  "ferrite-ui",
 ]
@@ -994,6 +1002,9 @@ dependencies = [
 [[package]]
 name = "ferrite-core"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "ferrite-index"
@@ -1002,12 +1013,20 @@ version = "0.1.0"
 [[package]]
 name = "ferrite-preview"
 version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+ "tempfile",
+]
 
 [[package]]
 name = "ferrite-ui"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "egui",
+ "ferrite-core",
+ "ferrite-preview",
+ "tempfile",
 ]
 
 [[package]]
