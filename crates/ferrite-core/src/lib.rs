@@ -1,11 +1,14 @@
 //! File operations, undo log, paths, config and frecency. No GUI dependencies.
 
+pub mod config;
 pub mod entry;
 pub mod format;
+pub mod frecency;
 pub mod jobs;
 pub mod listing;
 pub mod ops;
 pub mod paths;
 pub mod rename;
 pub mod testdata;
+pub mod time;
 pub mod undo;

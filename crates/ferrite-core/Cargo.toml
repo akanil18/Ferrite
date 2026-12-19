@@ -10,6 +10,11 @@ trash.workspace = true
 zip.workspace = true
 # Selects flate2's pure-Rust backend for zip's deflate support.
 flate2.workspace = true
+chrono.workspace = true
+directories.workspace = true
+nucleo.workspace = true
+serde.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
