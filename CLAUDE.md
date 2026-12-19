@@ -22,7 +22,7 @@ Ferrite is a fast, keyboard-first desktop file explorer written in Rust. This fi
 | Images | `image` + `egui_extras` image loaders | Decode and resize thumbnails off-thread, cache them |
 | Archives | `zip`, `tar`, `flate2` | Preview contents without extracting |
 | PDF | `pdfium-render` | Optional feature, needs the pdfium library; first page preview only |
-| Embedded terminal | `egui_term` (built on `alacritty_terminal`) | Bottom panel that follows the current folder |
+| Embedded terminal | `portable-pty` + `vt100`, painted by us | Bottom panel that follows the current folder. `egui_term` was the plan but needs egui 0.31 |
 | Git | `gix` (or `git2`) | Status badges and branch name, computed off-thread |
 | Safe delete | `trash` | Deleting moves files to the system trash |
 | Config | `serde` + `toml` + `directories` | `theme.toml`, `keys.toml` in the user config dir |
@@ -160,6 +160,6 @@ All of these must be overridable in `keys.toml`.
 - [x] Phase 3: File operations + undo/redo + bulk rename. All ops (copy, move, rename, trash, new folder, zip) run as one transaction on a worker and roll back on failure; undo restores from the system trash (not supported by the `trash` crate on macOS). Copy/cut/paste use an internal file clipboard (`y`/`x`/`p` or Ctrl+C/X/V); drag rows onto a folder to move (Ctrl to copy).
 - [x] Phase 4: Index + search + frecency + timeline. The index service thread crawls home (skipping `.git`, `node_modules`, `target`, `AppData`, ...) and follows changes with notify. Search on 1M synthetic records: 4-10 ms per keystroke (release, `cargo test -p ferrite-index --release -- --ignored --nocapture`). Frecency is saved to `frecency.toml` in the config dir. Timeline opens as a tab (`Shift+T`). Debug builds accept `FERRITE_INDEX_ROOT` and `FERRITE_CONFIG_DIR` overrides.
 - [x] Phase 5: Rich previews. Code is highlighted by syntect (pure-Rust `regex-fancy` engine) into token kinds that `theme::token_color` maps onto the palette. Images decode off-thread and are downscaled to 1600 px; zip/tar/tar.gz are listed without extracting; Markdown renders via pulldown-cmark (added for this). PDF needs `cargo run -p ferrite --features pdf` plus the pdfium library next to the executable; without it the pane explains what is missing. A 32-entry LRU keeps previews and textures.
-- [ ] Phase 6: Panes, tabs, workspaces, terminal
+- [x] Phase 6: Panes, tabs, workspaces, terminal. Panes are a split tree (`ferrite_core::layout::Node`); only the focused pane lives in `FerriteApp::explorer`, the rest wait in `panes`. File jobs, path completion and saves run on app-level workers. Extra keys: Ctrl+N / Ctrl+Shift+W / Ctrl+Tab (tabs), Ctrl+W, Ctrl+] / Ctrl+[ (panes), F7 / F8 (copy / move to the other pane), Ctrl+Shift+S (save workspace to `workspaces.toml`). The terminal answers DSR queries (ConPTY waits for them) and learns the shell's folder from OSC 7, which the PowerShell prompt and bash `PROMPT_COMMAND` emit.
 - [ ] Phase 7: Git badges, size bars, disk map
 - [ ] Phase 8: Config hot-reload, plugins, polish, performance pass
