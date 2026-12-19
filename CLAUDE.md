@@ -23,11 +23,12 @@ Ferrite is a fast, keyboard-first desktop file explorer written in Rust. This fi
 | Archives | `zip`, `tar`, `flate2` | Preview contents without extracting |
 | PDF | `pdfium-render` | Optional feature, needs the pdfium library; first page preview only |
 | Embedded terminal | `portable-pty` + `vt100`, painted by us | Bottom panel that follows the current folder. `egui_term` was the plan but needs egui 0.31 |
-| Git | `gix` (or `git2`) | Status badges and branch name, computed off-thread |
+| Git | `gix` (pure Rust) | Status badges and branch name, computed off-thread |
 | Safe delete | `trash` | Deleting moves files to the system trash |
-| Config | `serde` + `toml` + `directories` | `theme.toml`, `keys.toml` in the user config dir |
-| Frecency / history | `rusqlite` or a small `serde` file | Visit counts plus last-visit time |
-| Plugins (later) | `mlua` (Lua) | Custom previewers and commands |
+| Config | `serde` + `toml` + `directories` + `notify` | `theme.toml`, `keys.toml`, `config.toml` in the user config dir; theme and keys hot-reload |
+| Frecency / history | a small `serde` file (`frecency.toml`) | Visit counts plus last-visit time |
+| Plugins | `mlua` (Lua 5.4, vendored: needs a C compiler at build time) | Custom previewers and commands, in `ferrite-plugins` |
+| Profiling | built-in frame monitor (`ferrite-ui/src/perf.rs`, F12) | `puffin_egui` needs an older egui |
 | Fonts | Host Grotesk (UI) and DM Mono (paths, code, keys) | Both are SIL OFL; bundle the .ttf files in `assets/fonts/` |
 
 Check each crate's current version and API on crates.io/docs.rs before adding it. Do not guess APIs.
@@ -43,6 +44,7 @@ ferrite/
     ferrite-core/       file ops, undo log, paths, config, frecency (no GUI deps)
     ferrite-index/      crawler, watcher, in-memory index, search, disk usage sizes
     ferrite-preview/    preview workers: text/code, image, archive, pdf
+    ferrite-plugins/    Lua plugin host (own thread): previewers and palette commands
     ferrite-ui/         egui widgets, theme, layout, keymap, overlays
   app/                  eframe binary that wires everything together
   assets/fonts/
@@ -162,4 +164,4 @@ All of these must be overridable in `keys.toml`.
 - [x] Phase 5: Rich previews. Code is highlighted by syntect (pure-Rust `regex-fancy` engine) into token kinds that `theme::token_color` maps onto the palette. Images decode off-thread and are downscaled to 1600 px; zip/tar/tar.gz are listed without extracting; Markdown renders via pulldown-cmark (added for this). PDF needs `cargo run -p ferrite --features pdf` plus the pdfium library next to the executable; without it the pane explains what is missing. A 32-entry LRU keeps previews and textures.
 - [x] Phase 6: Panes, tabs, workspaces, terminal. Panes are a split tree (`ferrite_core::layout::Node`); only the focused pane lives in `FerriteApp::explorer`, the rest wait in `panes`. File jobs, path completion and saves run on app-level workers. Extra keys: Ctrl+N / Ctrl+Shift+W / Ctrl+Tab (tabs), Ctrl+W, Ctrl+] / Ctrl+[ (panes), F7 / F8 (copy / move to the other pane), Ctrl+Shift+S (save workspace to `workspaces.toml`). The terminal answers DSR queries (ConPTY waits for them) and learns the shell's folder from OSC 7, which the PowerShell prompt and bash `PROMPT_COMMAND` emit.
 - [x] Phase 7: Git badges, size bars, disk map. Git status comes from gix (pure Rust, no C toolchain) on a worker: M / A badges, ignored rows at 45%, branch and ahead/behind in the path bar; refreshed after file ops and every 10 s. Folder sizes come from the index service (folders the crawler skips, and folders outside the indexed roots, are walked on a helper thread) and are re-requested when the index reports changes. Shift+S toggles size bars; Shift+M opens the disk map (squarified treemap, `ferrite_core::treemap`).
-- [ ] Phase 8: Config hot-reload, plugins, polish, performance pass
+- [x] Phase 8: Config hot-reload, plugins, polish, performance pass. First run writes `theme.toml` (every color token; the palette is runtime state behind `theme::ember()` and friends), `keys.toml` (every action) and `config.toml` (`[index] roots`, read at startup) plus `plugins/example.lua` (CSV/TSV table previewer, "Count lines", "Go to my home folder"). A notify watcher reads changed files off the UI thread; plugins reload when any file in `plugins/` changes. Lua runs on its own thread with a 2 s limit per call. Release frame times: 100k-row column 0.4 ms avg / 1.2 ms worst; whole-app navigation 0.3 ms avg / 3.6 ms worst (`cargo test --release -p ferrite-ui -- navigation_frame_budget frame_time_with_100k_rows`). Terminal output is parsed at most 512 KB per frame.

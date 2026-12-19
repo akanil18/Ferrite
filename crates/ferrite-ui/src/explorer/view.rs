@@ -334,7 +334,7 @@ fn row(
         painter.rect_filled(bar, radius, theme::size_bar());
     }
     let fill = match (style, role) {
-        (RowStyle::Selected, ColumnRole::Current) => Some(theme::SELECTION),
+        (RowStyle::Selected, ColumnRole::Current) => Some(theme::selection()),
         (RowStyle::Selected, ColumnRole::Parent) => Some(theme::inactive_selection()),
         (RowStyle::InRange, _) => Some(theme::visual_range_fill()),
         _ if response.hovered() => Some(theme::hover_fill()),
@@ -376,7 +376,7 @@ fn row(
     let color = if entry.hidden && !selected {
         theme::text_dim()
     } else {
-        theme::TEXT
+        theme::text()
     };
     let job = single_line(
         entry.name.clone(),
@@ -405,8 +405,8 @@ fn row(
 /// Letter and color of a git badge (ignored rows are dimmed instead).
 fn badge_style(badge: Badge) -> Option<(&'static str, egui::Color32)> {
     match badge {
-        Badge::Modified => Some((badge.letter(), theme::GIT_MODIFIED)),
-        Badge::Added => Some((badge.letter(), theme::SUCCESS)),
+        Badge::Modified => Some((badge.letter(), theme::git_modified())),
+        Badge::Added => Some((badge.letter(), theme::success())),
         Badge::Ignored => None,
     }
 }
@@ -439,7 +439,7 @@ fn drag_and_drop(ui: &Ui, ex: &mut Explorer, zones: &[DropZone]) {
         layer.rect_stroke(
             pill,
             theme::ROW_RADIUS,
-            Stroke::new(2.0, theme::EMBER),
+            Stroke::new(2.0, theme::ember()),
             egui::StrokeKind::Inside,
         );
     }
@@ -462,16 +462,20 @@ fn drag_and_drop(ui: &Ui, ex: &mut Explorer, zones: &[DropZone]) {
         ),
         None => what,
     };
-    let galley = layer.layout_no_wrap(label, theme::ui_font(theme::STATUS_FONT_SIZE), theme::TEXT);
+    let galley = layer.layout_no_wrap(
+        label,
+        theme::ui_font(theme::STATUS_FONT_SIZE),
+        theme::text(),
+    );
     let rect = Rect::from_min_size(pointer + vec2(16.0, 12.0), galley.size() + vec2(20.0, 12.0));
-    layer.rect_filled(rect, theme::CHIP_RADIUS, theme::POPUP);
+    layer.rect_filled(rect, theme::CHIP_RADIUS, theme::popup());
     layer.rect_stroke(
         rect,
         theme::CHIP_RADIUS,
-        Stroke::new(1.0, theme::with_opacity(theme::EMBER, 0.6)),
+        Stroke::new(1.0, theme::with_opacity(theme::ember(), 0.6)),
         egui::StrokeKind::Inside,
     );
-    layer.galley(rect.min + vec2(10.0, 6.0), galley, theme::TEXT);
+    layer.galley(rect.min + vec2(10.0, 6.0), galley, theme::text());
 
     if ctx.input(|i| i.pointer.any_released()) {
         let paths = std::mem::take(&mut drag.paths);
@@ -512,8 +516,8 @@ pub(crate) fn single_line(
 pub(crate) fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry) {
     match entry.kind {
         EntryKind::Dir => paint_folder(painter, rect),
-        EntryKind::File => paint_file(painter, rect, theme::FILE),
-        EntryKind::BrokenLink => paint_file(painter, rect, theme::GIT_IGNORED),
+        EntryKind::File => paint_file(painter, rect, theme::file()),
+        EntryKind::BrokenLink => paint_file(painter, rect, theme::git_ignored()),
     }
 }
 
@@ -525,12 +529,12 @@ pub(crate) fn paint_folder(painter: &Painter, rect: Rect) {
     painter.rect_filled(
         Rect::from_min_max(at(0.0, 2.0), at(8.0, 7.0)),
         radius,
-        theme::FOLDER,
+        theme::folder(),
     );
     painter.rect_filled(
         Rect::from_min_max(at(0.0, 4.0), at(18.0, 16.0)),
         radius,
-        theme::FOLDER,
+        theme::folder(),
     );
 }
 
@@ -543,13 +547,13 @@ pub(crate) fn paint_file(painter: &Painter, rect: Rect, color: egui::Color32) {
         (2.5 * s).round() as u8,
         color,
     );
-    let line = Stroke::new(1.5 * s, theme::SUNK);
+    let line = Stroke::new(1.5 * s, theme::sunk());
     painter.line_segment([at(5.5, 7.0), at(12.5, 7.0)], line);
     painter.line_segment([at(5.5, 11.0), at(10.5, 11.0)], line);
 }
 
 fn paint_chevron(painter: &Painter, center: egui::Pos2) {
-    let stroke = Stroke::new(1.5, theme::with_opacity(theme::TEXT, 0.35));
+    let stroke = Stroke::new(1.5, theme::with_opacity(theme::text(), 0.35));
     let (dx, dy) = (2.5, 4.5);
     painter.line_segment(
         [

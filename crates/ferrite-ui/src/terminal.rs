@@ -67,6 +67,9 @@ impl vt100::Callbacks for Hooks {
     }
 }
 
+/// Most shell output parsed per frame.
+const MAX_BYTES_PER_FRAME: usize = 512 * 1024;
+
 pub struct Terminal {
     parser: vt100::Parser<Hooks>,
     output: Receiver<Vec<u8>>,
@@ -81,6 +84,8 @@ pub struct Terminal {
     pub synced: Option<PathBuf>,
     pub exited: bool,
     scroll: usize,
+    /// Output is still queued after this frame's budget.
+    pub more_output: bool,
 }
 
 impl Terminal {
@@ -154,15 +159,27 @@ impl Terminal {
             synced: Some(dir.to_path_buf()),
             exited: false,
             scroll: 0,
+            more_output: false,
         })
     }
 
     /// Feeds pending output to the screen. Returns a new working directory
     /// if the shell reported one.
     pub fn pump(&mut self) -> Option<PathBuf> {
+        // A flood (e.g. `cat` of a big file) is parsed over several frames
+        // so the UI keeps responding.
+        let mut budget = MAX_BYTES_PER_FRAME;
         loop {
+            if budget == 0 {
+                self.more_output = true;
+                break;
+            }
             match self.output.try_recv() {
-                Ok(bytes) => self.parser.process(&bytes),
+                Ok(bytes) => {
+                    budget = budget.saturating_sub(bytes.len());
+                    self.parser.process(&bytes);
+                    self.more_output = false;
+                }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     self.exited = true;
@@ -277,11 +294,11 @@ impl Terminal {
     /// Paints the terminal in `rect` and handles focus and scrolling.
     pub fn ui(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, 0, theme::SUNK);
+        painter.rect_filled(rect, 0, theme::sunk());
         painter.hline(
             rect.x_range(),
             rect.top() + 1.0,
-            egui::Stroke::new(2.0, theme::TEAL),
+            egui::Stroke::new(2.0, theme::teal()),
         );
 
         let response = ui.interact(rect, egui::Id::new("ferrite_terminal"), Sense::click());
@@ -308,7 +325,7 @@ impl Terminal {
 
         let font = theme::mono_font(theme::CODE_FONT_SIZE);
         let cell_w = painter
-            .layout_no_wrap("M".into(), font.clone(), theme::TEXT)
+            .layout_no_wrap("M".into(), font.clone(), theme::text())
             .size()
             .x;
         let cell_h = (theme::CODE_FONT_SIZE * 1.4).round();
@@ -332,10 +349,10 @@ impl Terminal {
                 let (mut fg, mut bg) = (color(cell.fgcolor(), true), color(cell.bgcolor(), false));
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
-                    fg = fg.or(Some(theme::SUNK));
-                    bg = bg.or(Some(theme::TEXT));
+                    fg = fg.or(Some(theme::sunk()));
+                    bg = bg.or(Some(theme::text()));
                 }
-                let mut fg = fg.unwrap_or(theme::TEXT);
+                let mut fg = fg.unwrap_or(theme::text());
                 if cell.dim() {
                     fg = fg.gamma_multiply(0.6);
                 }
@@ -367,7 +384,7 @@ impl Terminal {
             painter.galley(
                 pos2(inner.left(), y + (cell_h - galley.size().y) / 2.0),
                 galley,
-                theme::TEXT,
+                theme::text(),
             );
         }
 
@@ -379,12 +396,12 @@ impl Terminal {
             );
             let cursor = Rect::from_min_size(at, vec2(cell_w, cell_h));
             if self.focused {
-                painter.rect_filled(cursor, 2, theme::with_opacity(theme::EMBER, 0.75));
+                painter.rect_filled(cursor, 2, theme::with_opacity(theme::ember(), 0.75));
             } else {
                 painter.rect_stroke(
                     cursor,
                     2,
-                    egui::Stroke::new(1.0, theme::EMBER),
+                    egui::Stroke::new(1.0, theme::ember()),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -396,6 +413,15 @@ impl Terminal {
                 "shell exited · Ctrl+T to close",
                 theme::mono_font(theme::STATUS_FONT_SIZE - 1.0),
                 theme::text_dim(),
+            );
+        }
+        if self.focused {
+            // Focus ring: keys go to the shell.
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                6,
+                egui::Stroke::new(1.5, theme::with_opacity(theme::ember(), 0.7)),
+                egui::StrokeKind::Inside,
             );
         }
     }

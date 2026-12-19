@@ -125,7 +125,7 @@ impl TimelineView {
 
     /// Draws the list in `rect`; returns a path to reveal (double click).
     pub fn ui(&mut self, ui: &mut Ui, rect: Rect, home: Option<&Path>) -> Option<PathBuf> {
-        ui.painter().rect_filled(rect, 0, theme::PANEL);
+        ui.painter().rect_filled(rect, 0, theme::panel());
         let inner = rect.shrink2(vec2(theme::PREVIEW_PADDING, 10.0));
         let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
         if self.lines.is_empty() {
@@ -200,7 +200,7 @@ fn paint_header(ui: &Ui, row: Rect, p: Period, count: usize) {
         Align2::LEFT_BOTTOM,
         p.title(),
         theme::ui_bold_font(theme::TITLE_FONT_SIZE + 1.0),
-        theme::EMBER,
+        theme::ember(),
     );
     painter.text(
         pos2(title.right() + 10.0, y),
@@ -228,7 +228,7 @@ fn paint_file(
     let painter = ui.painter();
     let pill = row.shrink2(vec2(0.0, 2.0));
     if selected {
-        painter.rect_filled(pill, theme::ROW_RADIUS, theme::SELECTION);
+        painter.rect_filled(pill, theme::ROW_RADIUS, theme::selection());
     } else if hovered {
         painter.rect_filled(pill, theme::ROW_RADIUS, theme::hover_fill());
     }
@@ -244,7 +244,7 @@ fn paint_file(
     painter.galley(
         pos2(text_left, row.center().y - name.size().y / 2.0),
         name,
-        theme::TEXT,
+        theme::text(),
     );
     let parent_left = text_left + name_w + 16.0;
     let parent_w = row.right() - time_w - parent_left;

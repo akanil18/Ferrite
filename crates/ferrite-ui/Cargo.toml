@@ -12,9 +12,11 @@ nucleo.workspace = true
 ferrite-core.workspace = true
 ferrite-index.workspace = true
 ferrite-preview.workspace = true
+ferrite-plugins.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
 serde.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -51,6 +51,7 @@ pub enum Action {
     Workspace(u8),
     ToggleSizeBars,
     DiskMap,
+    FrameStats,
 }
 
 impl Action {
@@ -76,6 +77,7 @@ impl Action {
         Action::OpenWorkspace,
         Action::DiskMap,
         Action::ToggleSizeBars,
+        Action::FrameStats,
         Action::Workspace(1),
         Action::Workspace(2),
         Action::Workspace(3),
@@ -160,6 +162,7 @@ impl Action {
             Action::OpenWorkspace => "open_workspace",
             Action::ToggleSizeBars => "toggle_size_bars",
             Action::DiskMap => "disk_map",
+            Action::FrameStats => "frame_stats",
             Action::Workspace(n) => match n {
                 1 => "workspace_1",
                 2 => "workspace_2",
@@ -222,6 +225,7 @@ impl Action {
             Action::OpenWorkspace => "Open workspace",
             Action::ToggleSizeBars => "Toggle size bars",
             Action::DiskMap => "Disk map (treemap of this folder)",
+            Action::FrameStats => "Show frame times",
             Action::Workspace(n) => match n {
                 1 => "Restore workspace 1",
                 2 => "Restore workspace 2",

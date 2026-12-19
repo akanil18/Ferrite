@@ -132,12 +132,12 @@ impl PathEdit {
         ui.painter().rect_filled(
             field.expand2(vec2(10.0, 4.0)),
             theme::ROW_RADIUS,
-            theme::SUNK,
+            theme::sunk(),
         );
         let output = TextEdit::singleline(&mut self.text)
             .id(id)
             .font(theme::mono_font(theme::PATH_FONT_SIZE))
-            .text_color(theme::TEXT)
+            .text_color(theme::text())
             .frame(egui::Frame::NONE)
             .desired_width(field.width())
             .show(&mut field_ui);
@@ -166,7 +166,7 @@ impl PathEdit {
                 egui::Align2::LEFT_TOP,
                 rest,
                 theme::mono_font(theme::PATH_FONT_SIZE),
-                theme::with_opacity(theme::TEXT, 0.35),
+                theme::with_opacity(theme::text(), 0.35),
             );
         }
 
@@ -244,14 +244,14 @@ impl PathEdit {
                         ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
                     let painter = ui.painter();
                     if i == self.selected {
-                        painter.rect_filled(rect, theme::ROW_RADIUS, theme::SELECTION);
+                        painter.rect_filled(rect, theme::ROW_RADIUS, theme::selection());
                     } else if response.hovered() {
                         painter.rect_filled(rect, theme::ROW_RADIUS, theme::hover_fill());
                     }
                     let color = if m.is_dir() {
-                        theme::FOLDER
+                        theme::folder()
                     } else {
-                        theme::FILE
+                        theme::file()
                     };
                     painter.circle_filled(pos2(rect.left() + 16.0, rect.center().y), 4.0, color);
                     let mut label = m.name.clone();
@@ -263,7 +263,7 @@ impl PathEdit {
                         egui::Align2::LEFT_CENTER,
                         label,
                         theme::mono_font(theme::PATH_FONT_SIZE - 1.0),
-                        theme::TEXT,
+                        theme::text(),
                     );
                     if response.clicked() {
                         picked = Some(m.name.clone());

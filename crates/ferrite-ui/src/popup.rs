@@ -10,10 +10,10 @@ use crate::theme;
 /// The popup panel frame.
 pub fn frame() -> Frame {
     Frame::new()
-        .fill(theme::POPUP)
+        .fill(theme::popup())
         .corner_radius(theme::POPUP_RADIUS)
         .shadow(theme::popup_shadow())
-        .stroke(Stroke::new(1.0, theme::with_opacity(theme::EMBER, 0.18)))
+        .stroke(Stroke::new(1.0, theme::with_opacity(theme::ember(), 0.18)))
         .inner_margin(Margin::same(10))
 }
 

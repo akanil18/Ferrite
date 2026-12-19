@@ -29,8 +29,8 @@ impl Mode {
 
     fn color(self) -> egui::Color32 {
         match self {
-            Mode::Normal => theme::TEAL,
-            Mode::Visual => theme::SELECTION,
+            Mode::Normal => theme::teal(),
+            Mode::Visual => theme::selection(),
         }
     }
 }
@@ -77,24 +77,24 @@ pub fn begin(ui: &mut Ui, shell: &Shell) -> Layout {
     let radius = if maximized { 0 } else { theme::WINDOW_RADIUS };
     let window = ui.max_rect();
 
-    ui.painter().rect_filled(window, radius, theme::PANEL);
+    ui.painter().rect_filled(window, radius, theme::panel());
 
     let tab_clicked = Panel::top("ferrite_title_bar")
         .exact_size(theme::TITLE_BAR_HEIGHT)
-        .frame(Frame::new().fill(theme::BAR).corner_radius(top(radius)))
+        .frame(Frame::new().fill(theme::bar()).corner_radius(top(radius)))
         .show(ui, |ui| title_bar(ui, shell, maximized))
         .inner;
 
     let path = Panel::top("ferrite_path_bar")
         .exact_size(theme::PATH_BAR_HEIGHT)
-        .frame(Frame::new().fill(theme::BAR))
+        .frame(Frame::new().fill(theme::bar()))
         .show(ui, |ui| path_bar(ui, shell));
 
     let status = Panel::bottom("ferrite_status_bar")
         .exact_size(theme::STATUS_BAR_HEIGHT)
         .frame(
             Frame::new()
-                .fill(theme::STATUS)
+                .fill(theme::status())
                 .corner_radius(bottom(radius)),
         )
         .show(ui, |ui| {
@@ -120,7 +120,7 @@ pub fn end(ui: &mut Ui, layout: &Layout) {
     ui.painter().rect_stroke(
         layout.window,
         layout.radius,
-        Stroke::new(1.0, theme::BG_APP),
+        Stroke::new(1.0, theme::bg_app()),
         StrokeKind::Inside,
     );
     if !layout.maximized {
@@ -170,7 +170,7 @@ fn title_bar(ui: &mut Ui, shell: &Shell, maximized: bool) -> Option<usize> {
         Align2::LEFT_CENTER,
         "Ferrite",
         theme::ui_bold_font(theme::TITLE_FONT_SIZE),
-        theme::TEXT,
+        theme::text(),
     );
     x = title.right() + 22.0;
     let mut clicked = None;
@@ -198,15 +198,15 @@ fn logo_mark(ui: &Ui, left: f32, cy: f32) -> f32 {
     let rect = Rect::from_min_size(pos2(left, cy - size / 2.0), Vec2::splat(size));
     let face = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - theme::LOGO_EDGE));
     let painter = ui.painter();
-    painter.rect_filled(rect, theme::ROW_RADIUS, theme::SELECTION);
-    painter.rect_filled(face, theme::ROW_RADIUS, theme::EMBER);
+    painter.rect_filled(rect, theme::ROW_RADIUS, theme::selection());
+    painter.rect_filled(face, theme::ROW_RADIUS, theme::ember());
     rect.right()
 }
 
 /// Draws one tab pill and returns its rect.
 fn tab_pill(ui: &Ui, left: f32, cy: f32, label: &str, active: bool) -> Rect {
     let color = if active {
-        theme::TEXT
+        theme::text()
     } else {
         theme::text_dim()
     };
@@ -220,7 +220,7 @@ fn tab_pill(ui: &Ui, left: f32, cy: f32, label: &str, active: bool) -> Rect {
         ui.painter().rect_filled(
             rect,
             theme::CHIP_RADIUS,
-            theme::with_opacity(theme::EMBER, theme::ACTIVE_TAB_OPACITY),
+            theme::with_opacity(theme::ember(), theme::ACTIVE_TAB_OPACITY),
         );
     }
     let text_pos = rect.center() - galley.size() / 2.0;
@@ -233,14 +233,14 @@ fn mode_badge(ui: &Ui, right: f32, cy: f32, mode: Mode) {
     let galley = ui.painter().layout_no_wrap(
         mode.label().to_owned(),
         theme::mono_medium_font(theme::BADGE_FONT_SIZE),
-        theme::TEXT,
+        theme::text(),
     );
     let size = vec2(galley.size().x + 20.0, 24.0);
     let rect = Rect::from_min_size(pos2(right - size.x, cy - size.y / 2.0), size);
     ui.painter()
         .rect_filled(rect, theme::ROW_RADIUS, mode.color());
     ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, theme::TEXT);
+        .galley(rect.center() - galley.size() / 2.0, galley, theme::text());
 }
 
 #[derive(Clone, Copy)]
@@ -279,13 +279,13 @@ fn window_button(ui: &mut Ui, rect: Rect, kind: WindowButton) -> bool {
     let hovered = response.hovered();
     if hovered {
         let fill = match kind {
-            WindowButton::Close => theme::SELECTION,
-            _ => theme::POPUP,
+            WindowButton::Close => theme::selection(),
+            _ => theme::popup(),
         };
         ui.painter().rect_filled(rect, theme::ROW_RADIUS, fill);
     }
     let color = if hovered {
-        theme::TEXT
+        theme::text()
     } else {
         theme::text_dim()
     };
@@ -324,7 +324,7 @@ fn path_bar(ui: &mut Ui, shell: &Shell) -> (Rect, bool) {
             Align2::RIGHT_CENTER,
             extra,
             theme::mono_font(theme::STATUS_FONT_SIZE),
-            theme::SUCCESS,
+            theme::success(),
         );
     }
     if shell.path_editing {
@@ -350,12 +350,12 @@ fn paint_breadcrumb(ui: &Ui, bar: Rect, segments: &[String]) {
                 Align2::LEFT_CENTER,
                 "/",
                 font.clone(),
-                theme::with_opacity(theme::TEXT, 0.35),
+                theme::with_opacity(theme::text(), 0.35),
             );
             x = sep.right() + 8.0;
         }
         let color = if i + 1 == segments.len() {
-            theme::EMBER
+            theme::ember()
         } else {
             theme::text_dim()
         };
@@ -384,9 +384,9 @@ fn status_bar(ui: &mut Ui, status: &str, busy: bool) {
         theme::text_dim(),
     );
     let (label, color) = if busy {
-        ("Loading", theme::EMBER)
+        ("Loading", theme::ember())
     } else {
-        ("Ready", theme::SUCCESS)
+        ("Ready", theme::success())
     };
     let state = painter.text(
         pos2(bar.right() - theme::BAR_PADDING_X, cy),

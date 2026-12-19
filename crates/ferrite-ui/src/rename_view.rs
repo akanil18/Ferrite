@@ -178,7 +178,7 @@ impl RenameSession {
     /// Draws the editor in `rect` (the preview area) and handles clicks.
     pub fn ui(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, 0, theme::SUNK);
+        painter.rect_filled(rect, 0, theme::sunk());
         let inner = rect.shrink(theme::PREVIEW_PADDING);
         painter.text(
             inner.left_top(),
@@ -189,7 +189,7 @@ impl RenameSession {
                 if self.old.len() == 1 { "item" } else { "items" }
             ),
             theme::ui_bold_font(theme::PREVIEW_TITLE_FONT_SIZE),
-            theme::TEXT,
+            theme::text(),
         );
         painter.text(
             inner.left_top() + vec2(0.0, 24.0),
@@ -201,7 +201,7 @@ impl RenameSession {
 
         let font = theme::mono_font(theme::PATH_FONT_SIZE);
         let char_w = painter
-            .layout_no_wrap("0".into(), font.clone(), theme::TEXT)
+            .layout_no_wrap("0".into(), font.clone(), theme::text())
             .size()
             .x;
         let gutter = char_w * 3.0 + 14.0;
@@ -237,14 +237,14 @@ impl RenameSession {
                 vec2(inner.width() + 12.0, LINE_HEIGHT),
             );
             if error_line == Some(i + 1) {
-                painter.rect_filled(row, 6, theme::with_opacity(theme::PEACH, 0.15));
+                painter.rect_filled(row, 6, theme::with_opacity(theme::peach(), 0.15));
             }
             painter.text(
                 pos2(inner.left() + gutter - 14.0, row.center().y),
                 Align2::RIGHT_CENTER,
                 i + 1,
                 font.clone(),
-                theme::with_opacity(theme::TEXT, 0.3),
+                theme::with_opacity(theme::text(), 0.3),
             );
             let changed = self.old.get(i).is_some_and(|o| o != line);
             painter.text(
@@ -252,7 +252,11 @@ impl RenameSession {
                 Align2::LEFT_CENTER,
                 line,
                 font.clone(),
-                if changed { theme::SUCCESS } else { theme::TEXT },
+                if changed {
+                    theme::success()
+                } else {
+                    theme::text()
+                },
             );
             if changed && let Some(old) = self.old.get(i) {
                 painter.text(
@@ -260,7 +264,7 @@ impl RenameSession {
                     Align2::RIGHT_CENTER,
                     format!("was {old}"),
                     theme::mono_font(theme::STATUS_FONT_SIZE - 1.0),
-                    theme::with_opacity(theme::TEXT, 0.35),
+                    theme::with_opacity(theme::text(), 0.35),
                 );
             }
         }
@@ -271,16 +275,16 @@ impl RenameSession {
             painter.rect_filled(
                 Rect::from_min_size(pos2(x, y + 5.0), vec2(w, LINE_HEIGHT - 10.0)),
                 1,
-                theme::with_opacity(theme::EMBER, if self.insert_mode { 1.0 } else { 0.6 }),
+                theme::with_opacity(theme::ember(), if self.insert_mode { 1.0 } else { 0.6 }),
             );
         }
 
         // Footer: mode / command line / error.
         let footer = pos2(inner.left(), inner.bottom());
         let (text, color) = if let Some(cmd) = &self.command {
-            (format!(":{cmd}"), theme::TEXT)
+            (format!(":{cmd}"), theme::text())
         } else if let Some(e) = &self.error {
-            (e.to_string(), theme::PEACH)
+            (e.to_string(), theme::peach())
         } else if self.insert_mode {
             ("-- INSERT --".to_owned(), theme::text_dim())
         } else {

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use egui::{Context, Key, Modifiers, Order, Rect, Ui, UiBuilder, pos2, vec2};
 use ferrite_core::format::format_count;
@@ -21,6 +22,7 @@ use crate::jump_view::{self, JumpView};
 use crate::keymap::Keymap;
 use crate::palette::{self, Outcome as PickerOutcome, Picker};
 use crate::path_edit::{self, PathEdit};
+use crate::perf::FrameStats;
 use crate::prompt::{self, Prompt};
 use crate::rename_view::{self, RenameSession};
 use crate::search_view::{self, IndexStatus, SearchView};
@@ -29,11 +31,13 @@ use crate::theme;
 use crate::timeline_view::TimelineView;
 use crate::toast::Toasts;
 use crate::workers::{Command, Workers};
+use ferrite_core::config_watch::{ConfigEvent, ConfigWatcher};
 use ferrite_core::frecency::Frecency;
 use ferrite_core::layout::{Axis, Node};
 use ferrite_core::ops::{Op, unique_destination};
 use ferrite_core::workspace::{TabLayout, Workspace, Workspaces};
 use ferrite_index::service::{IndexHandle, Response};
+use ferrite_plugins::{CommandContext, HostEvent, PluginCommand, PluginHost, Reply};
 
 /// Waiting for the letter after `m` or `'`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +61,13 @@ struct HintMode {
 }
 
 pub type PaneId = u32;
+
+/// A command palette entry: a built-in action or a plugin command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteEntry {
+    Action(Action),
+    Plugin(String),
+}
 
 /// A tab: a tree of panes and the one with focus.
 #[derive(Clone, Debug)]
@@ -117,13 +128,21 @@ pub struct FerriteApp {
     disk_map_active: bool,
     /// When git status was last refreshed (app time, seconds).
     git_checked_at: f64,
+    plugins: Option<PluginHost>,
+    pub plugin_commands: Vec<PluginCommand>,
+    config: Option<ConfigWatcher>,
+    /// Last applied text of each config file (editors save twice).
+    config_texts: BTreeMap<String, String>,
+    /// The palette changed: egui's visuals must follow next frame.
+    visuals_dirty: bool,
+    pub frames: FrameStats,
     pub keymap: Keymap,
     pub shell: Shell,
     pub toasts: Toasts,
     pub marks: BTreeMap<char, PathBuf>,
     home: Option<PathBuf>,
     shown_dir: Option<PathBuf>,
-    palette: Option<Picker<Action>>,
+    palette: Option<Picker<PaletteEntry>>,
     path_edit: Option<PathEdit>,
     hints: Option<HintMode>,
     pending: Option<Pending>,
@@ -174,6 +193,12 @@ impl FerriteApp {
             size_bars: true,
             disk_map_active: false,
             git_checked_at: 0.0,
+            plugins: None,
+            plugin_commands: Vec::new(),
+            config: None,
+            config_texts: BTreeMap::new(),
+            visuals_dirty: false,
+            frames: FrameStats::default(),
             workers: workers.sibling(),
             explorer: Explorer::new(workers, start),
             keymap: Keymap::default(),
@@ -220,6 +245,108 @@ impl FerriteApp {
         self.workspaces_file = file;
     }
 
+    /// Connects the Lua plugin host: its previewers reach every pane's
+    /// workers, its commands the palette.
+    pub fn set_plugins(&mut self, host: PluginHost) {
+        let previewer = host.previewer();
+        self.workers.set_plugins(previewer.clone());
+        for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
+            ex.workers_mut().set_plugins(previewer.clone());
+        }
+        self.plugins = Some(host);
+    }
+
+    /// Hot reload: changes to the config files arrive through `watcher`.
+    pub fn set_config_watcher(&mut self, watcher: ConfigWatcher) {
+        self.config = Some(watcher);
+    }
+
+    /// Applies `theme.toml` or `keys.toml` (at startup and on change).
+    /// Problems show as an error toast; the rest of the file still applies.
+    pub fn apply_config(&mut self, name: &str, text: &str) {
+        if self.config_texts.get(name).is_some_and(|t| t == text) {
+            return;
+        }
+        let errors = match name {
+            "theme.toml" => {
+                let (palette, errors) = theme::Palette::from_toml(text);
+                theme::set_palette(palette);
+                self.visuals_dirty = true;
+                errors
+            }
+            "keys.toml" => {
+                let (keymap, errors) = Keymap::from_toml(text);
+                self.keymap = keymap;
+                errors
+            }
+            _ => return,
+        };
+        let reload = self
+            .config_texts
+            .insert(name.to_owned(), text.to_owned())
+            .is_some();
+        match errors.as_slice() {
+            [] if reload => self.toasts.info(format!("Reloaded {name}")),
+            [] => {}
+            [one] => self.toasts.error(format!("{name}: {one}")),
+            [first, rest @ ..] => self
+                .toasts
+                .error(format!("{name}: {first} (and {} more)", rest.len())),
+        }
+    }
+
+    fn pump_config(&mut self) {
+        let events: Vec<ConfigEvent> = match &self.config {
+            Some(watcher) => std::iter::from_fn(|| watcher.try_recv()).collect(),
+            None => Vec::new(),
+        };
+        for event in events {
+            match event {
+                ConfigEvent::File { name, text } => {
+                    self.apply_config(&name, text.as_deref().unwrap_or(""));
+                }
+                ConfigEvent::Plugins => {
+                    if let Some(host) = &self.plugins {
+                        host.reload();
+                    }
+                }
+            }
+        }
+        let Some(host) = &self.plugins else { return };
+        let events: Vec<HostEvent> = std::iter::from_fn(|| host.try_recv()).collect();
+        for event in events {
+            match event {
+                HostEvent::Loaded(catalog) => {
+                    let reload = !self.plugin_commands.is_empty();
+                    self.plugin_commands = catalog.commands;
+                    if let Some(first) = catalog.errors.first() {
+                        self.toasts.error(format!("Plugin error: {first}"));
+                    } else if reload {
+                        self.toasts.info(format!(
+                            "Reloaded {}",
+                            format_count(catalog.plugins.len(), "plugin", "plugins")
+                        ));
+                    }
+                }
+                HostEvent::Ran { result, .. } => match result {
+                    Ok(Reply::Toast(text)) => self.toasts.info(text),
+                    Ok(Reply::Navigate(dir)) => self.explorer.navigate_to(dir, None),
+                    Ok(Reply::Nothing) => {}
+                    Err(err) => self.toasts.error(format!("Plugin command failed: {err}")),
+                },
+            }
+        }
+    }
+
+    fn run_plugin(&mut self, id: &str) {
+        let Some(host) = &self.plugins else { return };
+        let ctx = CommandContext {
+            dir: self.explorer.current.dir.clone().unwrap_or_default(),
+            selected: self.explorer.targets(),
+        };
+        host.run(id, ctx);
+    }
+
     /// Writes state that is saved lazily. Called on exit (blocking is fine).
     pub fn save_now(&mut self) {
         if let (true, Some(file)) = (self.frecency_dirty, &self.frecency_file) {
@@ -255,8 +382,12 @@ impl FerriteApp {
 
     /// One frame: apply results, handle input, draw.
     pub fn ui(&mut self, ui: &mut Ui) {
+        let started = Instant::now();
         let ctx = ui.ctx().clone();
         self.pump();
+        if std::mem::take(&mut self.visuals_dirty) {
+            theme::apply_visuals(&ctx);
+        }
         for action in std::mem::take(&mut self.queued) {
             self.dispatch(action);
         }
@@ -313,6 +444,11 @@ impl FerriteApp {
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
         self.toasts.show(&ctx, layout.body);
+        if self.terminal.as_ref().is_some_and(|t| t.more_output) {
+            ctx.request_repaint();
+        }
+        self.frames.record(started.elapsed());
+        self.frames.overlay(&ctx, layout.body);
     }
 
     /// Applies worker results and starts queued file operations.
@@ -352,6 +488,7 @@ impl FerriteApp {
         }
         self.pump_index();
         self.pump_terminal();
+        self.pump_config();
     }
 
     /// Two-way folder sync: the shell's `cd` moves the explorer, and the
@@ -598,6 +735,7 @@ impl FerriteApp {
                     ex.size_bars = self.size_bars;
                 }
             }
+            Action::FrameStats => self.frames.show = !self.frames.show,
             Action::DiskMap => {
                 self.disk_map_active = !self.disk_map_active;
                 self.timeline_active = false;
@@ -868,14 +1006,29 @@ impl FerriteApp {
         let Some(picker) = &mut self.palette else {
             return;
         };
-        let items = palette::action_items(Action::ALL);
+        let items: Vec<(PaletteEntry, String)> = Action::ALL
+            .iter()
+            .map(|a| (PaletteEntry::Action(*a), a.title().to_owned()))
+            .chain(
+                self.plugin_commands
+                    .iter()
+                    .map(|c| (PaletteEntry::Plugin(c.id.clone()), c.title.clone())),
+            )
+            .collect();
         let keymap = &self.keymap;
-        match picker.ui(ctx, screen, &items, |a| palette::shortcut_label(keymap, a)) {
+        let detail = |entry: &PaletteEntry| match entry {
+            PaletteEntry::Action(a) => palette::shortcut_label(keymap, a),
+            PaletteEntry::Plugin(_) => Some("plugin".to_owned()),
+        };
+        match picker.ui(ctx, screen, &items, detail) {
             PickerOutcome::Open => {}
             PickerOutcome::Close => self.palette = None,
-            PickerOutcome::Run(action) => {
+            PickerOutcome::Run(entry) => {
                 self.palette = None;
-                self.dispatch(action);
+                match entry {
+                    PaletteEntry::Action(action) => self.dispatch(action),
+                    PaletteEntry::Plugin(id) => self.run_plugin(&id),
+                }
             }
         }
     }
@@ -925,20 +1078,21 @@ impl FerriteApp {
             if !label.starts_with(&mode.typed) {
                 continue;
             }
-            let galley = painter.layout_no_wrap(label.to_uppercase(), font.clone(), theme::BG_APP);
+            let galley =
+                painter.layout_no_wrap(label.to_uppercase(), font.clone(), theme::bg_app());
             let size = galley.size() + vec2(12.0, 6.0);
             let rect = Rect::from_min_size(
                 pos2(row.rect.left() + 4.0, row.rect.center().y - size.y / 2.0),
                 size,
             );
-            painter.rect_filled(rect, 6, theme::EMBER);
-            painter.galley(rect.center() - galley.size() / 2.0, galley, theme::BG_APP);
+            painter.rect_filled(rect, 6, theme::ember());
+            painter.galley(rect.center() - galley.size() / 2.0, galley, theme::bg_app());
             if !mode.typed.is_empty() {
                 let typed_w = rect.width() * mode.typed.len() as f32 / label.len() as f32;
                 painter.rect_filled(
                     Rect::from_min_size(rect.min, vec2(typed_w, rect.height())),
                     6,
-                    theme::with_opacity(theme::BG_APP, 0.35),
+                    theme::with_opacity(theme::bg_app(), 0.35),
                 );
             }
         }
@@ -1047,9 +1201,9 @@ impl FerriteApp {
             }
             if multi {
                 let (stroke, color) = if id == focus {
-                    (1.5, theme::EMBER)
+                    (1.5, theme::ember())
                 } else {
-                    (1.0, theme::with_opacity(theme::TEXT, 0.08))
+                    (1.0, theme::with_opacity(theme::text(), 0.08))
                 };
                 ui.painter().rect_stroke(
                     rect,
@@ -1506,10 +1660,10 @@ fn pane_header(ui: &Ui, rect: Rect, label: &str, focused: bool) {
             sw: 0,
             se: 0,
         },
-        theme::BAR,
+        theme::bar(),
     );
     let color = if focused {
-        theme::EMBER
+        theme::ember()
     } else {
         theme::text_dim()
     };
@@ -1530,7 +1684,7 @@ fn pane_header(ui: &Ui, rect: Rect, label: &str, focused: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal;
+    use crate::{perf, terminal};
     use std::fs;
 
     fn tree() -> tempfile::TempDir {
@@ -2016,5 +2170,109 @@ mod tests {
         app.sync_shell();
         assert_eq!(app.shell.path_extra.as_deref(), Some("trunk"));
         frames(&mut app, 1);
+    }
+
+    /// Navigating a real tree through the whole app (input, panes, preview,
+    /// status) must stay inside the 16 ms frame budget. Enforced in release
+    /// builds: `cargo test --release -p ferrite-ui navigation_frame_budget`.
+    #[test]
+    fn navigation_frame_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        ferrite_core::testdata::generate_flat_folder(tmp.path(), 3000).unwrap();
+        for d in 0..20 {
+            let dir = tmp.path().join(format!("folder-{d:02}"));
+            fs::create_dir(&dir).unwrap();
+            for f in 0..50 {
+                fs::write(dir.join(format!("note-{f}.rs")), "fn main() {}\n").unwrap();
+            }
+        }
+        let mut app = app_at(tmp.path());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+            ..Default::default()
+        };
+        let frame = |app: &mut FerriteApp| {
+            let start = Instant::now();
+            let out = ctx.run_ui(input.clone(), |ui| app.ui(ui));
+            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+            start.elapsed()
+        };
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        let steps = [
+            Action::MoveDown,
+            Action::Open,
+            Action::MoveDown,
+            Action::Parent,
+            Action::PageDown,
+        ];
+        let mut worst = std::time::Duration::ZERO;
+        for i in 0..150 {
+            app.dispatch(steps[i % steps.len()]);
+            worst = worst.max(frame(&mut app));
+        }
+        let summary = app.frames.summary().unwrap();
+        println!("navigation: {summary:?}, worst with tessellation {worst:?}");
+        if !cfg!(debug_assertions) {
+            assert!(worst < perf::BUDGET, "worst frame {worst:?}");
+        }
+    }
+
+    #[test]
+    fn config_files_apply_and_report_errors() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.apply_config(
+            "keys.toml",
+            "[keys]\nsearch = \"ctrl+f\"\nbogus = [\"x\"]\n",
+        );
+        let search = app.keymap.shortcut(Action::Search).unwrap();
+        assert_eq!(
+            search.label(),
+            crate::keymap::Chord::parse("ctrl+f").unwrap().label()
+        );
+        assert!(app.toasts.last().unwrap().contains("bogus"));
+
+        app.apply_config("theme.toml", "[colors]\nember = \"#010203\"\n");
+        assert_eq!(theme::ember(), egui::Color32::from_rgb(1, 2, 3));
+        assert!(app.visuals_dirty);
+        frames(&mut app, 1);
+        assert!(!app.visuals_dirty);
+        app.apply_config("theme.toml", "[colors]\nember = \"#010203\"\n");
+        app.apply_config("theme.toml", "");
+        assert_eq!(app.toasts.last(), Some("Reloaded theme.toml"));
+        assert_eq!(theme::ember(), theme::Palette::DEFAULT.ember);
+    }
+
+    #[test]
+    fn plugins_add_commands_and_previews() {
+        let tmp = tree();
+        fs::write(tmp.path().join("data.csv"), "a,b\n1,2\n").unwrap();
+        let plugins = tempfile::tempdir().unwrap();
+        fs::write(
+            plugins.path().join("example.lua"),
+            include_str!("../../../assets/plugins/example.lua"),
+        )
+        .unwrap();
+        let mut app = app_at(tmp.path());
+        app.set_plugins(PluginHost::start(plugins.path().to_path_buf(), || {}));
+        pump_until(&mut app, |a| !a.plugin_commands.is_empty());
+        assert!(app.plugin_commands.iter().any(|c| c.id == "count_lines"));
+
+        app.explorer.perform(Action::Last); // readme.md
+        app.run_plugin("count_lines");
+        pump_until(&mut app, |a| a.toasts.last() == Some("1 line in 1 file"));
+
+        app.explorer.perform(Action::MoveUp); // data.csv
+        pump_until(&mut app, |a| {
+            a.explorer
+                .preview
+                .as_ref()
+                .and_then(|p| p.content.as_deref())
+                .is_some_and(|c| matches!(c, ferrite_preview::Preview::Code { language, .. } if language == "Table"))
+        });
     }
 }

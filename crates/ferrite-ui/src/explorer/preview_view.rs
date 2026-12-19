@@ -18,7 +18,7 @@ const PREVIEW_ICON: f32 = 30.0;
 const PREVIEW_HEADER: f32 = 64.0;
 
 pub fn show(ui: &mut Ui, rect: Rect, ex: &mut Explorer) {
-    ui.painter().rect_filled(rect, 0, theme::SUNK);
+    ui.painter().rect_filled(rect, 0, theme::sunk());
     let Some(entry) = ex.current.selected_entry().cloned() else {
         return;
     };
@@ -94,10 +94,10 @@ fn preview_header(ui: &Ui, rect: Rect, entry: &ferrite_core::entry::Entry, subti
     let title = painter.layout_job(single_line(
         entry.name.clone(),
         theme::ui_bold_font(theme::PREVIEW_TITLE_FONT_SIZE),
-        theme::TEXT,
+        theme::text(),
         width,
     ));
-    painter.galley(pos2(text_left, rect.top()), title, theme::TEXT);
+    painter.galley(pos2(text_left, rect.top()), title, theme::text());
     let sub = painter.layout_job(single_line(
         subtitle.to_owned(),
         theme::mono_font(theme::STATUS_FONT_SIZE),
@@ -181,11 +181,11 @@ fn code_lines(ui: &mut Ui, rect: Rect, id: egui::Id, lines: &[Line], truncated: 
     let digits = lines.len().max(1).ilog10() as usize + 1;
     let gutter = ui
         .painter()
-        .layout_no_wrap("0".repeat(digits), font.clone(), theme::TEXT)
+        .layout_no_wrap("0".repeat(digits), font.clone(), theme::text())
         .size()
         .x
         + 16.0;
-    let number_color = theme::with_opacity(theme::TEXT, 0.3);
+    let number_color = theme::with_opacity(theme::text(), 0.3);
 
     ScrollArea::both().id_salt(id).auto_shrink(false).show_rows(
         &mut area_ui,
@@ -194,9 +194,11 @@ fn code_lines(ui: &mut Ui, rect: Rect, id: egui::Id, lines: &[Line], truncated: 
         |ui, rows| {
             for i in rows {
                 let job = match &lines[i] {
-                    Line::Plain(text) => {
-                        LayoutJob::simple_singleline((*text).to_owned(), font.clone(), theme::TEXT)
-                    }
+                    Line::Plain(text) => LayoutJob::simple_singleline(
+                        (*text).to_owned(),
+                        font.clone(),
+                        theme::text(),
+                    ),
                     Line::Spans(spans) => {
                         let mut job = LayoutJob::default();
                         for span in *spans {
@@ -224,7 +226,7 @@ fn code_lines(ui: &mut Ui, rect: Rect, id: egui::Id, lines: &[Line], truncated: 
                 ui.painter().galley(
                     pos2(row.left() + gutter, y - galley.size().y / 2.0),
                     galley,
-                    theme::TEXT,
+                    theme::text(),
                 );
             }
         },
@@ -247,18 +249,24 @@ fn runs_job(runs: &[Run], size: f32, bold: bool, color: egui::Color32, width: f3
         } else {
             theme::ui_font(size)
         };
-        let mut format =
-            TextFormat::simple(font, if run.style.link { theme::EMBER } else { color });
+        let mut format = TextFormat::simple(
+            font,
+            if run.style.link {
+                theme::ember()
+            } else {
+                color
+            },
+        );
         format.italics = run.style.italic;
         if run.style.code {
-            format.background = theme::with_opacity(theme::TEXT, 0.07);
-            format.color = theme::PEACH;
+            format.background = theme::with_opacity(theme::text(), 0.07);
+            format.color = theme::peach();
         }
         if run.style.strike {
             format.strikethrough = egui::Stroke::new(1.0, color);
         }
         if run.style.link {
-            format.underline = egui::Stroke::new(1.0, theme::with_opacity(theme::EMBER, 0.6));
+            format.underline = egui::Stroke::new(1.0, theme::with_opacity(theme::ember(), 0.6));
         }
         job.append(&run.text, 0.0, format);
     }
@@ -285,9 +293,9 @@ fn markdown(ui: &mut Ui, rect: Rect, id: egui::Id, blocks: &[Block], truncated: 
                         };
                         ui.add_space(if *level <= 2 { 14.0 } else { 10.0 });
                         let color = if *level == 1 {
-                            theme::EMBER
+                            theme::ember()
                         } else {
-                            theme::TEXT
+                            theme::text()
                         };
                         ui.label(runs_job(runs, size, true, color, width));
                         if *level <= 2 {
@@ -299,7 +307,7 @@ fn markdown(ui: &mut Ui, rect: Rect, id: egui::Id, blocks: &[Block], truncated: 
                         ui.add_space(6.0);
                     }
                     Block::Paragraph { runs } => {
-                        ui.label(runs_job(runs, body, false, theme::TEXT, width));
+                        ui.label(runs_job(runs, body, false, theme::text(), width));
                         ui.add_space(10.0);
                     }
                     Block::Item {
@@ -312,7 +320,7 @@ fn markdown(ui: &mut Ui, rect: Rect, id: egui::Id, blocks: &[Block], truncated: 
                             ui.add_space(indent);
                             ui.label(
                                 egui::RichText::new(marker)
-                                    .color(theme::EMBER)
+                                    .color(theme::ember())
                                     .font(theme::ui_font(body)),
                             );
                             ui.add_space(8.0);
@@ -321,7 +329,7 @@ fn markdown(ui: &mut Ui, rect: Rect, id: egui::Id, blocks: &[Block], truncated: 
                                     runs,
                                     body,
                                     false,
-                                    theme::TEXT,
+                                    theme::text(),
                                     width - indent - 28.0,
                                 ))
                                 .wrap(),
@@ -348,13 +356,13 @@ fn markdown(ui: &mut Ui, rect: Rect, id: egui::Id, blocks: &[Block], truncated: 
                         ui.painter().vline(
                             ui.max_rect().left() + 4.0,
                             top..=bottom,
-                            egui::Stroke::new(3.0, theme::TEAL),
+                            egui::Stroke::new(3.0, theme::teal()),
                         );
                         ui.add_space(10.0);
                     }
                     Block::Code { lines, .. } => {
                         egui::Frame::new()
-                            .fill(theme::with_opacity(theme::TEXT, 0.04))
+                            .fill(theme::with_opacity(theme::text(), 0.04))
                             .corner_radius(theme::ROW_RADIUS)
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
@@ -363,7 +371,7 @@ fn markdown(ui: &mut Ui, rect: Rect, id: egui::Id, blocks: &[Block], truncated: 
                                     ui.label(
                                         egui::RichText::new(line)
                                             .font(theme::mono_font(theme::CODE_FONT_SIZE))
-                                            .color(theme::TEXT),
+                                            .color(theme::text()),
                                     );
                                 }
                             });
@@ -376,7 +384,7 @@ fn markdown(ui: &mut Ui, rect: Rect, id: egui::Id, blocks: &[Block], truncated: 
                         } else {
                             theme::ui_font(body)
                         };
-                        ui.label(egui::RichText::new(text).font(font).color(theme::TEXT));
+                        ui.label(egui::RichText::new(text).font(font).color(theme::text()));
                         ui.add_space(3.0);
                         if *header {
                             let y = ui.cursor().top();
@@ -420,7 +428,7 @@ fn image(ui: &mut Ui, rect: Rect, img: &ImagePreview, texture: &mut Option<egui:
     ui.painter().rect_filled(
         at.expand(1.0),
         theme::ROW_RADIUS,
-        theme::with_opacity(theme::TEXT, 0.05),
+        theme::with_opacity(theme::text(), 0.05),
     );
     egui::Image::from_texture(egui::load::SizedTexture::new(texture.id(), shown))
         .corner_radius(theme::ROW_RADIUS)
@@ -454,7 +462,7 @@ fn archive(ui: &mut Ui, rect: Rect, id: egui::Id, a: &ArchivePreview) {
                 if e.is_dir {
                     paint_folder(painter, icon);
                 } else {
-                    paint_file(painter, icon, theme::FILE);
+                    paint_file(painter, icon, theme::file());
                 }
                 let name = e
                     .path
@@ -466,14 +474,14 @@ fn archive(ui: &mut Ui, rect: Rect, id: egui::Id, a: &ArchivePreview) {
                 let job = single_line(
                     name.to_owned(),
                     theme::ui_font(theme::STATUS_FONT_SIZE + 0.5),
-                    theme::TEXT,
+                    theme::text(),
                     row.right() - left - 24.0 - size_w,
                 );
                 let galley = painter.layout_job(job);
                 painter.galley(
                     pos2(left + 22.0, row.center().y - galley.size().y / 2.0),
                     galley,
-                    theme::TEXT,
+                    theme::text(),
                 );
                 if !e.is_dir {
                     painter.text(

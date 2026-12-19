@@ -71,7 +71,7 @@ pub fn blocks(ex: &Explorer) -> Option<Vec<Block>> {
 /// Draws the map into `rect`. `measuring` says sizes are on their way.
 pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, measuring: bool) -> Outcome {
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, 0, theme::SUNK);
+    painter.rect_filled(rect, 0, theme::sunk());
     let blocks = blocks(ex);
     let total: u64 = blocks.iter().flatten().map(|b| b.size).sum();
 
@@ -92,7 +92,7 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, measuring: bool) -> Outcome 
         egui::Align2::LEFT_CENTER,
         title,
         font.clone(),
-        theme::EMBER,
+        theme::ember(),
     );
 
     let area = Rect::from_min_max(
@@ -135,7 +135,7 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, measuring: bool) -> Outcome 
             painter.rect_stroke(
                 cell,
                 6,
-                Stroke::new(1.5, theme::EMBER),
+                Stroke::new(1.5, theme::ember()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -167,7 +167,7 @@ fn paint_label(painter: &egui::Painter, cell: Rect, block: &Block) {
         if block.is_dir {
             paint_folder(painter, icon);
         } else if block.rest == 0 {
-            paint_file(painter, icon, theme::FILE);
+            paint_file(painter, icon, theme::file());
         }
         left += 24.0;
     }
@@ -175,11 +175,11 @@ fn paint_label(painter: &egui::Painter, cell: Rect, block: &Block) {
     let job = single_line(
         block.name.clone(),
         theme::ui_font(theme::STATUS_FONT_SIZE + 1.0),
-        theme::TEXT,
+        theme::text(),
         width,
     );
     let galley = painter.layout_job(job);
-    painter.galley(pos2(left, top), galley, theme::TEXT);
+    painter.galley(pos2(left, top), galley, theme::text());
     if cell.height() >= 48.0 {
         let job = single_line(
             format_size(block.size),

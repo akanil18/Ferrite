@@ -146,7 +146,7 @@ fn paint_row(
     let painter = ui.painter();
     let pill = rect.shrink2(vec2(4.0, 2.0));
     if selected {
-        painter.rect_filled(pill, theme::CHIP_RADIUS, theme::SELECTION);
+        painter.rect_filled(pill, theme::CHIP_RADIUS, theme::selection());
     } else if hovered {
         painter.rect_filled(pill, theme::CHIP_RADIUS, theme::hover_fill());
     }
@@ -158,7 +158,7 @@ fn paint_row(
     painter.rect_filled(
         bar,
         theme::CHIP_RADIUS,
-        theme::with_opacity(theme::EMBER, theme::SIZE_BAR_OPACITY),
+        theme::with_opacity(theme::ember(), theme::SIZE_BAR_OPACITY),
     );
 
     finder::icon(painter, rect.left() + 16.0, rect.center().y, true);
@@ -191,7 +191,7 @@ fn paint_row(
         max_w,
         selected,
     ));
-    painter.galley(pos2(text_left, rect.top() + 5.0), name, theme::TEXT);
+    painter.galley(pos2(text_left, rect.top() + 5.0), name, theme::text());
     let parent = painter.layout_job(finder::dim_line(
         &parent,
         theme::mono_font(theme::STATUS_FONT_SIZE - 1.5),

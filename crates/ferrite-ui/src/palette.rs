@@ -129,7 +129,7 @@ impl<T: Clone> Picker<T> {
                 .id(id.with("query"))
                 .hint_text(self.placeholder)
                 .font(theme::ui_font(theme::ROW_FONT_SIZE + 1.0))
-                .text_color(theme::TEXT)
+                .text_color(theme::text())
                 .frame(egui::Frame::NONE)
                 .margin(egui::Margin::symmetric(10, 10))
                 .desired_width(f32::INFINITY)
@@ -186,7 +186,7 @@ fn picker_row<T>(ui: &mut Ui, item: &Item<T>, detail: Option<String>, selected: 
     );
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, theme::CHIP_RADIUS, theme::SELECTION);
+        painter.rect_filled(rect, theme::CHIP_RADIUS, theme::selection());
     } else if response.hovered() {
         painter.rect_filled(rect, theme::CHIP_RADIUS, theme::hover_fill());
     }
@@ -194,7 +194,7 @@ fn picker_row<T>(ui: &mut Ui, item: &Item<T>, detail: Option<String>, selected: 
     painter.galley(
         pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        theme::TEXT,
+        theme::text(),
     );
     if let Some(detail) = detail {
         let font = theme::mono_font(theme::STATUS_FONT_SIZE - 1.0);
@@ -206,7 +206,7 @@ fn picker_row<T>(ui: &mut Ui, item: &Item<T>, detail: Option<String>, selected: 
             ),
             vec2(g.size().x + 14.0, 22.0),
         );
-        painter.rect_filled(chip, 6, theme::with_opacity(theme::TEXT, 0.07));
+        painter.rect_filled(chip, 6, theme::with_opacity(theme::text(), 0.07));
         painter.galley(chip.center() - g.size() / 2.0, g, theme::text_dim());
     }
     response.clicked()
@@ -216,12 +216,16 @@ fn picker_row<T>(ui: &mut Ui, item: &Item<T>, detail: Option<String>, selected: 
 pub fn highlighted(title: &str, matched: &[u32], selected: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     let font = theme::ui_font(theme::ROW_FONT_SIZE);
-    let hit = if selected { theme::TEXT } else { theme::PEACH };
+    let hit = if selected {
+        theme::text()
+    } else {
+        theme::peach()
+    };
     for (i, c) in title.chars().enumerate() {
         let is_hit = matched.binary_search(&(i as u32)).is_ok();
-        let mut format = TextFormat::simple(font.clone(), if is_hit { hit } else { theme::TEXT });
+        let mut format = TextFormat::simple(font.clone(), if is_hit { hit } else { theme::text() });
         if is_hit && selected {
-            format.underline = egui::Stroke::new(1.0, theme::TEXT);
+            format.underline = egui::Stroke::new(1.0, theme::text());
         }
         let mut buf = [0u8; 4];
         job.append(c.encode_utf8(&mut buf), 0.0, format);

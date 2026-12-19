@@ -3,6 +3,8 @@
 //! Colors are never hardcoded anywhere else (CLAUDE.md section 6). Values come
 //! from the design spec in CLAUDE.md section 4.
 
+use std::cell::Cell;
+
 use egui::{Color32, CornerRadius, FontFamily, FontId, Shadow, Stroke, Visuals};
 
 use crate::fonts;
@@ -22,38 +24,149 @@ pub fn with_opacity(color: Color32, opacity: f32) -> Color32 {
 // Color tokens (section 4, "Colors")
 // ---------------------------------------------------------------------------
 
-/// Area behind the window.
-pub const BG_APP: Color32 = hex(0x140F0C);
-/// Main window body, columns.
-pub const PANEL: Color32 = hex(0x1C1714);
-/// Title bar, tab strip, path bar.
-pub const BAR: Color32 = hex(0x231C18);
-/// Status bar.
-pub const STATUS: Color32 = hex(0x211A16);
-/// Preview pane, editors, rename buffer.
-pub const SUNK: Color32 = hex(0x181310);
-/// Command palette, search, popups.
-pub const POPUP: Color32 = hex(0x2A221D);
-/// Primary text.
-pub const TEXT: Color32 = hex(0xEFE8DC);
-/// Selected row background, palette highlight.
-pub const SELECTION: Color32 = hex(0xB7410E);
-/// Accent: logo, current path segment, hint labels, carets, focus rings.
-pub const EMBER: Color32 = hex(0xE8743B);
-/// Mode badge (NORMAL), filter chips, marks, terminal border.
-pub const TEAL: Color32 = hex(0x2F6F73);
-/// Folder icon.
-pub const FOLDER: Color32 = hex(0xC9A15A);
-/// File icon.
-pub const FILE: Color32 = hex(0x7FA9A4);
-/// "Ready", renamed, git branch, terminal prompt user.
-pub const SUCCESS: Color32 = hex(0x8FD19E);
-/// Search match highlight, code keywords.
-pub const PEACH: Color32 = hex(0xF0915C);
-/// `M` git badge.
-pub const GIT_MODIFIED: Color32 = hex(0xD9A441);
-/// Ignored files (also drawn at [`GIT_IGNORED_OPACITY`]).
-pub const GIT_IGNORED: Color32 = hex(0x7A6E64);
+/// Declares the palette: a field, a default and an accessor per token.
+macro_rules! palette {
+    ($($(#[$doc:meta])* $name:ident = $hex:literal,)*) => {
+        /// Every color token. Defaults are the design spec; `theme.toml`
+        /// overrides them at runtime.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct Palette {
+            $($(#[$doc])* pub $name: Color32,)*
+        }
+
+        impl Palette {
+            pub const DEFAULT: Palette = Palette { $($name: hex($hex),)* };
+            /// Token names, as used in `theme.toml`.
+            pub const NAMES: &[&str] = &[$(stringify!($name)),*];
+
+            pub fn get(&self, name: &str) -> Option<Color32> {
+                match name {
+                    $(stringify!($name) => Some(self.$name),)*
+                    _ => None,
+                }
+            }
+
+            fn slot(&mut self, name: &str) -> Option<&mut Color32> {
+                match name {
+                    $(stringify!($name) => Some(&mut self.$name),)*
+                    _ => None,
+                }
+            }
+        }
+
+        $($(#[$doc])* pub fn $name() -> Color32 {
+            palette().$name
+        })*
+    };
+}
+
+palette! {
+    /// Area behind the window.
+    bg_app = 0x140F0C,
+    /// Main window body, columns.
+    panel = 0x1C1714,
+    /// Title bar, tab strip, path bar.
+    bar = 0x231C18,
+    /// Status bar.
+    status = 0x211A16,
+    /// Preview pane, editors, rename buffer.
+    sunk = 0x181310,
+    /// Command palette, search, popups.
+    popup = 0x2A221D,
+    /// Primary text.
+    text = 0xEFE8DC,
+    /// Selected row background, palette highlight.
+    selection = 0xB7410E,
+    /// Accent: logo, current path segment, hint labels, carets, focus rings.
+    ember = 0xE8743B,
+    /// Mode badge (NORMAL), filter chips, marks, terminal border.
+    teal = 0x2F6F73,
+    /// Folder icon.
+    folder = 0xC9A15A,
+    /// File icon.
+    file = 0x7FA9A4,
+    /// "Ready", renamed, git branch, terminal prompt user.
+    success = 0x8FD19E,
+    /// Search match highlight, code keywords.
+    peach = 0xF0915C,
+    /// `M` git badge.
+    git_modified = 0xD9A441,
+    /// Ignored files (also drawn at `GIT_IGNORED_OPACITY`).
+    git_ignored = 0x7A6E64,
+}
+
+thread_local! {
+    static PALETTE: Cell<Palette> = const { Cell::new(Palette::DEFAULT) };
+}
+
+/// The palette in use (on the UI thread).
+pub fn palette() -> Palette {
+    PALETTE.with(Cell::get)
+}
+
+/// Switches the palette (after `theme.toml` changed). Call
+/// [`apply_visuals`] too so egui's own widgets follow.
+pub fn set_palette(palette: Palette) {
+    PALETTE.with(|p| p.set(palette));
+}
+
+#[derive(serde::Deserialize)]
+struct ThemeFile {
+    #[serde(default)]
+    colors: std::collections::BTreeMap<String, String>,
+}
+
+impl Palette {
+    /// Reads `theme.toml`: the default palette with the colors it names
+    /// replaced. Problems are returned alongside; good lines still apply.
+    pub fn from_toml(text: &str) -> (Palette, Vec<String>) {
+        let mut palette = Palette::DEFAULT;
+        let file: ThemeFile = match toml::from_str(text) {
+            Ok(file) => file,
+            Err(err) => return (palette, vec![err.to_string()]),
+        };
+        let mut errors = Vec::new();
+        for (name, value) in &file.colors {
+            match (palette.slot(name), parse_color(value)) {
+                (Some(slot), Some(color)) => *slot = color,
+                (None, _) => errors.push(format!("unknown color `{name}`")),
+                (Some(_), None) => {
+                    errors.push(format!("`{name}`: expected \"#RRGGBB\", got \"{value}\""))
+                }
+            }
+        }
+        (palette, errors)
+    }
+
+    /// The default `theme.toml`, written on first run.
+    pub fn default_toml() -> String {
+        let mut out = String::from(
+            "# Ferrite theme. Colors are \"#RRGGBB\"; saved changes apply at once.\n\
+             # Delete a line to go back to its default.\n\n[colors]\n",
+        );
+        let d = Palette::DEFAULT;
+        for name in Palette::NAMES {
+            if let Some(c) = d.get(name) {
+                out.push_str(&format!(
+                    "{name} = \"#{:02X}{:02X}{:02X}\"\n",
+                    c.r(),
+                    c.g(),
+                    c.b()
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// `"#RRGGBB"` (or without `#`) to an opaque color.
+pub fn parse_color(text: &str) -> Option<Color32> {
+    let hex_digits = text.trim().trim_start_matches('#');
+    if hex_digits.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(hex_digits, 16).ok().map(hex)
+}
 
 /// Opacity of `text_dim` (the spec allows 60–75%).
 pub const TEXT_DIM_OPACITY: f32 = 0.68;
@@ -68,7 +181,7 @@ pub const SIZE_BAR_DISK_OPACITY: f32 = 0.38;
 
 /// Fill of an inline size bar behind a row.
 pub fn size_bar() -> Color32 {
-    with_opacity(EMBER, SIZE_BAR_OPACITY)
+    with_opacity(ember(), SIZE_BAR_OPACITY)
 }
 
 /// Fill of a disk map block holding `share` of the folder: ember, stronger
@@ -76,7 +189,7 @@ pub fn size_bar() -> Color32 {
 pub fn disk_block(share: f32) -> Color32 {
     let t = share.clamp(0.0, 1.0).sqrt();
     with_opacity(
-        EMBER,
+        ember(),
         SIZE_BAR_OPACITY + (SIZE_BAR_DISK_OPACITY - SIZE_BAR_OPACITY) * t,
     )
 }
@@ -89,49 +202,51 @@ pub const HOVER_OPACITY: f32 = 0.045;
 
 /// Paths, sizes, hints.
 pub fn text_dim() -> Color32 {
-    with_opacity(TEXT, TEXT_DIM_OPACITY)
+    with_opacity(text(), TEXT_DIM_OPACITY)
 }
 
 /// Background of a hovered row.
 pub fn hover_fill() -> Color32 {
-    with_opacity(TEXT, HOVER_OPACITY)
+    with_opacity(text(), HOVER_OPACITY)
 }
 
 /// Rows inside the VISUAL range (other than the cursor row).
 pub fn visual_range_fill() -> Color32 {
-    with_opacity(SELECTION, 0.5)
+    with_opacity(selection(), 0.5)
 }
 
 /// Selection pill in an unfocused column.
 pub fn inactive_selection() -> Color32 {
-    with_opacity(SELECTION, INACTIVE_SELECTION_OPACITY)
+    with_opacity(selection(), INACTIVE_SELECTION_OPACITY)
 }
 
 /// 1 px divider stroke.
 /// The 16 base terminal colors, tuned to sit on the warm-dark palette.
-pub const ANSI: [Color32; 16] = [
-    hex(0x3A302A),
-    hex(0xD9614C),
-    SUCCESS,
-    GIT_MODIFIED,
-    hex(0x6F9BC8),
-    hex(0xC78BB0),
-    hex(0x5FA8A8),
-    hex(0xCFC6B8),
-    GIT_IGNORED,
-    EMBER,
-    hex(0xA8E0B4),
-    FOLDER,
-    hex(0x9CC3E6),
-    hex(0xE0A8CC),
-    hex(0x8FD0CC),
-    TEXT,
-];
+fn ansi_base() -> [Color32; 16] {
+    [
+        hex(0x3A302A),
+        hex(0xD9614C),
+        success(),
+        git_modified(),
+        hex(0x6F9BC8),
+        hex(0xC78BB0),
+        hex(0x5FA8A8),
+        hex(0xCFC6B8),
+        git_ignored(),
+        ember(),
+        hex(0xA8E0B4),
+        folder(),
+        hex(0x9CC3E6),
+        hex(0xE0A8CC),
+        hex(0x8FD0CC),
+        text(),
+    ]
+}
 
 /// An indexed terminal color: the 16 above, the 6x6x6 cube, then grays.
 pub fn ansi_color(i: u8) -> Color32 {
     match i {
-        0..=15 => ANSI[i as usize],
+        0..=15 => ansi_base()[i as usize],
         16..=231 => {
             let n = i - 16;
             let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
@@ -148,15 +263,15 @@ pub fn ansi_color(i: u8) -> Color32 {
 pub fn token_color(tok: ferrite_preview::Tok) -> Color32 {
     use ferrite_preview::Tok;
     match tok {
-        Tok::Plain => TEXT,
-        Tok::Comment => with_opacity(TEXT, 0.42),
-        Tok::Keyword | Tok::Tag => PEACH,
-        Tok::String => SUCCESS,
-        Tok::Number => GIT_MODIFIED,
-        Tok::Function | Tok::Heading => EMBER,
-        Tok::Type => FILE,
-        Tok::Attribute => FOLDER,
-        Tok::Punctuation => with_opacity(TEXT, 0.6),
+        Tok::Plain => text(),
+        Tok::Comment => with_opacity(text(), 0.42),
+        Tok::Keyword | Tok::Tag => peach(),
+        Tok::String => success(),
+        Tok::Number => git_modified(),
+        Tok::Function | Tok::Heading => ember(),
+        Tok::Type => file(),
+        Tok::Attribute => folder(),
+        Tok::Punctuation => with_opacity(text(), 0.6),
     }
 }
 
@@ -261,7 +376,7 @@ pub fn mono_medium_font(size: f32) -> FontId {
 /// Installs fonts and visuals on the egui context. Call once at startup.
 pub fn apply(ctx: &egui::Context) {
     fonts::install(ctx);
-    ctx.set_visuals(visuals());
+    apply_visuals(ctx);
     ctx.global_style_mut(|style| {
         use egui::TextStyle;
         style.text_styles = [
@@ -275,45 +390,50 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
+/// Re-derives egui's visuals from the palette (after a theme reload).
+pub fn apply_visuals(ctx: &egui::Context) {
+    ctx.set_visuals(visuals());
+}
+
 /// egui visuals derived from the color tokens.
 pub fn visuals() -> Visuals {
     let mut v = Visuals::dark();
-    v.override_text_color = Some(TEXT);
+    v.override_text_color = Some(text());
     v.weak_text_color = Some(text_dim());
-    v.hyperlink_color = EMBER;
-    v.panel_fill = PANEL;
-    v.window_fill = POPUP;
-    v.faint_bg_color = BAR;
-    v.extreme_bg_color = SUNK;
-    v.code_bg_color = SUNK;
-    v.warn_fg_color = GIT_MODIFIED;
-    v.error_fg_color = PEACH;
+    v.hyperlink_color = ember();
+    v.panel_fill = panel();
+    v.window_fill = popup();
+    v.faint_bg_color = bar();
+    v.extreme_bg_color = sunk();
+    v.code_bg_color = sunk();
+    v.warn_fg_color = git_modified();
+    v.error_fg_color = peach();
     v.window_corner_radius = CornerRadius::same(POPUP_RADIUS);
     v.menu_corner_radius = CornerRadius::same(POPUP_RADIUS);
     v.window_stroke = divider();
     v.window_shadow = popup_shadow();
     v.popup_shadow = popup_shadow();
-    v.selection.bg_fill = SELECTION;
-    v.selection.stroke = Stroke::new(1.0, TEXT);
-    v.text_cursor.stroke = Stroke::new(2.0, EMBER);
+    v.selection.bg_fill = selection();
+    v.selection.stroke = Stroke::new(1.0, text());
+    v.text_cursor.stroke = Stroke::new(2.0, ember());
 
     let w = &mut v.widgets;
     w.noninteractive.bg_stroke = divider();
-    w.noninteractive.bg_fill = PANEL;
-    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.noninteractive.bg_fill = panel();
+    w.noninteractive.fg_stroke = Stroke::new(1.0, text());
     for (state, fill) in [
-        (&mut w.inactive, BAR),
-        (&mut w.hovered, POPUP),
-        (&mut w.active, SELECTION),
-        (&mut w.open, POPUP),
+        (&mut w.inactive, bar()),
+        (&mut w.hovered, popup()),
+        (&mut w.active, selection()),
+        (&mut w.open, popup()),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
         state.corner_radius = CornerRadius::same(ROW_RADIUS);
-        state.fg_stroke = Stroke::new(1.0, TEXT);
+        state.fg_stroke = Stroke::new(1.0, text());
     }
-    w.hovered.bg_stroke = Stroke::new(1.0, with_opacity(EMBER, 0.6));
-    w.active.bg_stroke = Stroke::new(1.0, EMBER);
+    w.hovered.bg_stroke = Stroke::new(1.0, with_opacity(ember(), 0.6));
+    w.active.bg_stroke = Stroke::new(1.0, ember());
     v
 }
 
@@ -339,27 +459,43 @@ mod tests {
     #[test]
     fn tokens_match_design_spec() {
         let spec = [
-            (BG_APP, "#140F0C"),
-            (PANEL, "#1C1714"),
-            (BAR, "#231C18"),
-            (STATUS, "#211A16"),
-            (SUNK, "#181310"),
-            (POPUP, "#2A221D"),
-            (TEXT, "#EFE8DC"),
-            (SELECTION, "#B7410E"),
-            (EMBER, "#E8743B"),
-            (TEAL, "#2F6F73"),
-            (FOLDER, "#C9A15A"),
-            (FILE, "#7FA9A4"),
-            (SUCCESS, "#8FD19E"),
-            (PEACH, "#F0915C"),
-            (GIT_MODIFIED, "#D9A441"),
-            (GIT_IGNORED, "#7A6E64"),
+            (bg_app(), "#140F0C"),
+            (panel(), "#1C1714"),
+            (bar(), "#231C18"),
+            (status(), "#211A16"),
+            (sunk(), "#181310"),
+            (popup(), "#2A221D"),
+            (text(), "#EFE8DC"),
+            (selection(), "#B7410E"),
+            (ember(), "#E8743B"),
+            (teal(), "#2F6F73"),
+            (folder(), "#C9A15A"),
+            (file(), "#7FA9A4"),
+            (success(), "#8FD19E"),
+            (peach(), "#F0915C"),
+            (git_modified(), "#D9A441"),
+            (git_ignored(), "#7A6E64"),
         ];
         for (token, hex_str) in spec {
             assert_eq!(token, parse(hex_str), "{hex_str}");
             assert_eq!(token.a(), 255);
         }
+    }
+
+    #[test]
+    fn theme_toml_overrides_colors() {
+        let (p, errors) = Palette::from_toml(
+            "[colors]\nember = \"#112233\"\nteal = \"blue\"\nshiny = \"#000000\"\n",
+        );
+        assert_eq!(p.ember, hex(0x112233));
+        assert_eq!(p.teal, Palette::DEFAULT.teal);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        let (p, errors) = Palette::from_toml(&Palette::default_toml());
+        assert!(errors.is_empty());
+        assert_eq!(p, Palette::DEFAULT);
+        set_palette(Palette::from_toml("[colors]\ntext = \"#FFFFFF\"").0);
+        assert_eq!(text(), Color32::WHITE);
+        set_palette(Palette::DEFAULT);
     }
 
     #[test]
@@ -373,7 +509,7 @@ mod tests {
         assert!((0.60..=0.75).contains(&TEXT_DIM_OPACITY));
         assert!((0.06..=0.08).contains(&DIVIDER_OPACITY));
         assert_eq!(text_dim().a(), (TEXT_DIM_OPACITY * 255.0).round() as u8);
-        assert_eq!(with_opacity(EMBER, 2.0).a(), 255);
-        assert_eq!(with_opacity(EMBER, -1.0).a(), 0);
+        assert_eq!(with_opacity(ember(), 2.0).a(), 255);
+        assert_eq!(with_opacity(ember(), -1.0).a(), 0);
     }
 }

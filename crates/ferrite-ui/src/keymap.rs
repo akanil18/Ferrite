@@ -156,6 +156,7 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::Timeline, &["shift+t"]),
     (Action::ToggleTerminal, &["ctrl+t"]),
     (Action::DiskMap, &["shift+m"]),
+    (Action::FrameStats, &["f12"]),
     (Action::ToggleSizeBars, &["shift+s"]),
     (Action::NewTab, &["ctrl+n"]),
     (Action::CloseTab, &["ctrl+shift+w"]),
@@ -229,6 +230,52 @@ impl Keymap {
         (map, errors)
     }
 
+    /// Reads `keys.toml`: a `[keys]` table of action id to a chord or a
+    /// list of chords. Listed actions replace their defaults; an empty list
+    /// unbinds. Problems come back alongside a keymap that still works.
+    pub fn from_toml(text: &str) -> (Self, Vec<String>) {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Chords {
+            One(String),
+            Many(Vec<String>),
+        }
+        #[derive(serde::Deserialize)]
+        struct KeysFile {
+            #[serde(default)]
+            keys: BTreeMap<String, Chords>,
+        }
+        match toml::from_str::<KeysFile>(text) {
+            Ok(file) => {
+                let overrides = file
+                    .keys
+                    .into_iter()
+                    .map(|(id, chords)| match chords {
+                        Chords::One(c) => (id, vec![c]),
+                        Chords::Many(c) => (id, c),
+                    })
+                    .collect();
+                Self::with_overrides(&overrides)
+            }
+            Err(err) => (Self::default(), vec![err.to_string()]),
+        }
+    }
+
+    /// The default `keys.toml`, written on first run: every action with its
+    /// default chords.
+    pub fn default_toml() -> String {
+        let mut out = String::from(
+            "# Ferrite key bindings: action = [chords]. Saved changes apply at once.\n\
+             # Chords look like \"j\", \"ctrl+k\", \"ctrl+shift+z\", \"space\", \"f2\".\n\
+             # An empty list unbinds an action; a missing one keeps its default.\n\n[keys]\n",
+        );
+        for (action, chords) in DEFAULT_BINDINGS {
+            let list: Vec<String> = chords.iter().map(|c| format!("{c:?}")).collect();
+            out.push_str(&format!("{} = [{}]\n", action.id(), list.join(", ")));
+        }
+        out
+    }
+
     pub fn bindings(&self) -> &[Binding] {
         &self.bindings
     }
@@ -279,6 +326,32 @@ impl Keymap {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn keys_toml_overrides_and_reports_problems() {
+        let (map, errors) = Keymap::from_toml(
+            "[keys]\nsearch = \"ctrl+f\"\nhint_jump = []\nnope = [\"x\"]\nundo = [\"ctrl+zz\"]\n",
+        );
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(
+            map.shortcut(Action::Search).unwrap().label(),
+            Chord::parse("ctrl+f").unwrap().label()
+        );
+        assert!(map.shortcut(Action::HintJump).is_none());
+        assert!(
+            map.shortcut(Action::Redo).is_some(),
+            "unlisted actions keep defaults"
+        );
+        let (_, errors) = Keymap::from_toml("keys = 3");
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn default_keys_toml_round_trips() {
+        let (map, errors) = Keymap::from_toml(&Keymap::default_toml());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(map.bindings().len(), Keymap::default().bindings().len());
+    }
 
     #[test]
     fn parses_chords() {

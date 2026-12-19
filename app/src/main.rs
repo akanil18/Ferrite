@@ -4,15 +4,18 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use ferrite_core::config;
+use ferrite_core::config_watch::{self, ConfigWatcher};
 use ferrite_core::frecency::Frecency;
 use ferrite_core::workspace::Workspaces;
 use ferrite_index::crawl::CrawlOptions;
 use ferrite_index::service::IndexHandle;
+use ferrite_plugins::PluginHost;
 use ferrite_ui::app::FerriteApp;
+use ferrite_ui::keymap::Keymap;
 use ferrite_ui::theme;
 
 fn main() -> eframe::Result {
@@ -35,8 +38,13 @@ fn main() -> eframe::Result {
             theme::apply(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let waker = ctx.clone();
-            let roots = index_roots(home.as_ref(), &start);
+            let config_dir = debug_env("CONFIG_DIR").or_else(config::config_dir);
+            let settings = config_dir.as_deref().map(load_settings).unwrap_or_default();
+            let roots = index_roots(home.as_ref(), &start, &settings);
             let mut app = FerriteApp::new(move || ctx.request_repaint(), start, home);
+            if let Some(dir) = &config_dir {
+                setup_config(&mut app, dir, &cc.egui_ctx);
+            }
             let index =
                 IndexHandle::start(CrawlOptions::new(roots), move || waker.request_repaint());
             app.set_index(index);
@@ -73,12 +81,81 @@ fn debug_env(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Folders to index: home (configurable from Phase 8), else the start folder.
-fn index_roots(home: Option<&PathBuf>, start: &std::path::Path) -> Vec<PathBuf> {
+/// Folders to index: `config.toml`'s `[index] roots`, else home, else the
+/// start folder.
+fn index_roots(home: Option<&PathBuf>, start: &Path, settings: &Settings) -> Vec<PathBuf> {
     if let Some(root) = debug_env("INDEX_ROOT") {
         return vec![root];
     }
+    if !settings.index.roots.is_empty() {
+        return settings.index.roots.clone();
+    }
     vec![home.cloned().unwrap_or_else(|| start.to_path_buf())]
+}
+
+const EXAMPLE_PLUGIN: &str = include_str!("../../assets/plugins/example.lua");
+
+/// First run: writes the default config files and the example plugin.
+/// Then applies theme and keys, starts hot reload and the plugin host.
+/// Runs once before the first frame, so reading files here is fine.
+fn setup_config(app: &mut FerriteApp, dir: &Path, ctx: &egui::Context) {
+    let defaults = [
+        ("theme.toml", theme::Palette::default_toml()),
+        ("keys.toml", Keymap::default_toml()),
+        ("config.toml", Settings::default_toml().to_owned()),
+    ];
+    for (name, text) in &defaults {
+        if let Err(err) = config_watch::ensure_file(dir, name, text) {
+            eprintln!("ferrite: could not write {name}: {err}");
+        }
+    }
+    let plugins = dir.join("plugins");
+    if !plugins.exists()
+        && let Err(err) = config_watch::ensure_file(&plugins, "example.lua", EXAMPLE_PLUGIN)
+    {
+        eprintln!("ferrite: could not write the example plugin: {err}");
+    }
+    for name in ["theme.toml", "keys.toml"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+            app.apply_config(name, &text);
+        }
+    }
+    let waker = ctx.clone();
+    match ConfigWatcher::start(dir, &["theme.toml", "keys.toml"], move || {
+        waker.request_repaint()
+    }) {
+        Ok(watcher) => app.set_config_watcher(watcher),
+        Err(err) => eprintln!("ferrite: config hot reload is off: {err}"),
+    }
+    let waker = ctx.clone();
+    app.set_plugins(PluginHost::start(plugins, move || waker.request_repaint()));
+}
+
+/// `config.toml`: settings read at startup.
+#[derive(Default, serde::Deserialize)]
+struct Settings {
+    #[serde(default)]
+    index: IndexSettings,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct IndexSettings {
+    #[serde(default)]
+    roots: Vec<PathBuf>,
+}
+
+impl Settings {
+    fn default_toml() -> &'static str {
+        "# Ferrite settings. Changes here apply the next time Ferrite starts.\n\n\
+         [index]\n\
+         # Folders indexed for search, the timeline and folder sizes.\n\
+         # Empty means your home folder. Example: roots = [\"D:/work\", \"E:/photos\"]\n\
+         roots = []\n"
+    }
+}
+
+fn load_settings(dir: &Path) -> Settings {
+    load_state_in(dir, "config.toml", |text| toml::from_str::<Settings>(text)).0
 }
 
 /// Frecency from the config dir. Read once at startup, before the first
@@ -90,10 +167,18 @@ fn load_state<T: Default, E: std::fmt::Display>(
     name: &str,
     parse: impl Fn(&str) -> Result<T, E>,
 ) -> (T, Option<PathBuf>) {
-    let dir = debug_env("CONFIG_DIR").or_else(config::config_dir);
-    let Some(file) = dir.map(|d| d.join(name)) else {
-        return (T::default(), None);
-    };
+    match debug_env("CONFIG_DIR").or_else(config::config_dir) {
+        Some(dir) => load_state_in(&dir, name, parse),
+        None => (T::default(), None),
+    }
+}
+
+fn load_state_in<T: Default, E: std::fmt::Display>(
+    dir: &Path,
+    name: &str,
+    parse: impl Fn(&str) -> Result<T, E>,
+) -> (T, Option<PathBuf>) {
+    let file = dir.join(name);
     let value = match std::fs::read_to_string(&file) {
         Ok(text) => parse(&text).unwrap_or_else(|err| {
             eprintln!("ferrite: ignoring {}: {err}", file.display());

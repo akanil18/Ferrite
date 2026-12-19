@@ -13,6 +13,7 @@ use ferrite_core::jobs::{CancelToken, JobHandle};
 use ferrite_core::listing::{self, ListingMsg};
 use ferrite_core::ops::{self, Op, SystemTrash, TrashBackend};
 use ferrite_index::git::RepoStatus;
+use ferrite_plugins::Previewer;
 use ferrite_preview::Preview;
 
 pub type JobId = u64;
@@ -73,6 +74,8 @@ pub struct Workers {
     waker: Waker,
     next_id: JobId,
     trash: Arc<dyn TrashBackend>,
+    /// Lua previewers, asked before the built-in ones.
+    plugins: Option<Previewer>,
 }
 
 impl Workers {
@@ -85,7 +88,13 @@ impl Workers {
             waker: Arc::new(waker),
             next_id: 0,
             trash: Arc::new(SystemTrash),
+            plugins: None,
         }
+    }
+
+    /// Lets plugins preview the file types they registered.
+    pub fn set_plugins(&mut self, previewer: Previewer) {
+        self.plugins = Some(previewer);
     }
 
     /// Uses `trash` for deletes instead of the system trash (tests).
@@ -104,6 +113,7 @@ impl Workers {
             waker: Arc::clone(&self.waker),
             next_id: 0,
             trash: Arc::clone(&self.trash),
+            plugins: self.plugins.clone(),
         }
     }
 
@@ -123,6 +133,7 @@ impl Workers {
             tx: self.tx.clone(),
             waker: Arc::clone(&self.waker),
             trash: Arc::clone(&self.trash),
+            plugins: self.plugins.clone(),
         };
         let spawned = std::thread::Builder::new()
             .name(format!("ferrite-job-{job}"))
@@ -150,6 +161,7 @@ struct JobContext {
     tx: Sender<Event>,
     waker: Waker,
     trash: Arc<dyn TrashBackend>,
+    plugins: Option<Previewer>,
 }
 
 impl JobContext {
@@ -185,7 +197,12 @@ impl JobContext {
                 });
             }
             Command::Preview(path) => {
-                if let Some(preview) = ferrite_preview::load(&path, &self.token) {
+                if let Some(preview) = self.plugin_preview(&path) {
+                    self.send(Event::Preview {
+                        job: self.job,
+                        preview,
+                    });
+                } else if let Some(preview) = ferrite_preview::load(&path, &self.token) {
                     self.send(Event::Preview {
                         job: self.job,
                         preview,
@@ -193,6 +210,28 @@ impl JobContext {
                 }
             }
         }
+    }
+
+    /// A plugin's preview for `path`, if a plugin handles its type.
+    fn plugin_preview(&self, path: &std::path::Path) -> Option<Preview> {
+        let plugins = self.plugins.as_ref().filter(|p| p.handles(path))?;
+        Some(match plugins.preview(path)? {
+            Ok(p) => Preview::Code {
+                language: p.name,
+                lines: p
+                    .lines
+                    .into_iter()
+                    .map(|text| {
+                        vec![ferrite_preview::Span {
+                            text,
+                            tok: ferrite_preview::Tok::Plain,
+                        }]
+                    })
+                    .collect(),
+                truncated: false,
+            },
+            Err(err) => Preview::Failed(format!("Plugin preview failed: {err}")),
+        })
     }
 
     /// Not cancellable once started: a half-done batch is worse. Always

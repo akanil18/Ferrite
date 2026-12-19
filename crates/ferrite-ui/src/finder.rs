@@ -47,7 +47,7 @@ pub fn query_box(ui: &mut Ui, id: Id, query: &mut String, placeholder: &str) -> 
         .id(id)
         .hint_text(placeholder)
         .font(theme::ui_font(theme::ROW_FONT_SIZE + 1.0))
-        .text_color(theme::TEXT)
+        .text_color(theme::text())
         .frame(egui::Frame::NONE)
         .margin(egui::Margin::symmetric(10, 10))
         .desired_width(f32::INFINITY)
@@ -73,7 +73,7 @@ pub fn icon(painter: &Painter, left: f32, cy: f32, is_dir: bool) {
     if is_dir {
         paint_folder(painter, rect);
     } else {
-        paint_file(painter, rect, theme::FILE);
+        paint_file(painter, rect, theme::file());
     }
 }
 
@@ -90,16 +90,16 @@ pub fn highlighted(
     let mut job = LayoutJob::default();
     for (i, c) in text.chars().enumerate() {
         let hit = matched.binary_search(&(i as u32)).is_ok();
-        let mut format = TextFormat::simple(font.clone(), theme::TEXT);
+        let mut format = TextFormat::simple(font.clone(), theme::text());
         if hit && selected {
-            format.underline = egui::Stroke::new(1.0, theme::TEXT);
+            format.underline = egui::Stroke::new(1.0, theme::text());
         } else if hit {
-            format.color = theme::PEACH;
+            format.color = theme::peach();
         }
         let mut buf = [0u8; 4];
         job.append(c.encode_utf8(&mut buf), 0.0, format);
     }
-    job.wrap = single_line(String::new(), font, theme::TEXT, max_width).wrap;
+    job.wrap = single_line(String::new(), font, theme::text(), max_width).wrap;
     job
 }
 
@@ -113,11 +113,11 @@ pub fn chip(painter: &Painter, left: f32, cy: f32, label: &str) -> f32 {
     let galley = painter.layout_no_wrap(
         label.to_owned(),
         theme::mono_font(theme::STATUS_FONT_SIZE - 1.0),
-        theme::TEXT,
+        theme::text(),
     );
     let rect = Rect::from_min_size(pos2(left, cy - 11.0), vec2(galley.size().x + 16.0, 22.0));
-    painter.rect_filled(rect, theme::CHIP_RADIUS, theme::TEAL);
-    painter.galley(rect.center() - galley.size() / 2.0, galley, theme::TEXT);
+    painter.rect_filled(rect, theme::CHIP_RADIUS, theme::teal());
+    painter.galley(rect.center() - galley.size() / 2.0, galley, theme::text());
     rect.right()
 }
 

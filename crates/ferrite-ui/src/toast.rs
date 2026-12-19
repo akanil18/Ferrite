@@ -74,13 +74,13 @@ impl Toasts {
             let galley = painter.layout_no_wrap(
                 t.text.clone(),
                 theme::ui_font(theme::STATUS_FONT_SIZE + 1.0),
-                theme::TEXT,
+                theme::text(),
             );
             let size = galley.size() + vec2(36.0, 20.0);
             let rect = Rect::from_min_size(pos2(area.center().x - size.x / 2.0, y - size.y), size);
             let accent = match t.kind {
-                ToastKind::Info => theme::EMBER,
-                ToastKind::Error => theme::PEACH,
+                ToastKind::Info => theme::ember(),
+                ToastKind::Error => theme::peach(),
             };
             painter.rect_filled(
                 rect.translate(Vec2::new(0.0, 6.0)),
@@ -90,7 +90,7 @@ impl Toasts {
             painter.rect_filled(
                 rect,
                 theme::CHIP_RADIUS,
-                theme::with_opacity(theme::POPUP, alpha),
+                theme::with_opacity(theme::popup(), alpha),
             );
             painter.rect_stroke(
                 rect,
@@ -106,7 +106,7 @@ impl Toasts {
             painter.galley_with_override_text_color(
                 pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0),
                 galley,
-                theme::with_opacity(theme::TEXT, alpha),
+                theme::with_opacity(theme::text(), alpha),
             );
             y = rect.top() - 8.0;
         }

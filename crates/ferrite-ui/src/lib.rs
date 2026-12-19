@@ -14,6 +14,7 @@ pub mod keymap;
 pub mod multiedit;
 pub mod palette;
 pub mod path_edit;
+pub mod perf;
 pub mod popup;
 pub mod prompt;
 pub mod rename_view;
