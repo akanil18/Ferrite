@@ -15,6 +15,7 @@ use notify::{RecursiveMode, Watcher};
 use crate::crawl::{self, CrawlOptions};
 use crate::filter::Query;
 use crate::index::{Index, Record};
+use crate::sizes::{self, DirSizes};
 
 /// Requests to the service.
 #[derive(Clone, Debug)]
@@ -27,6 +28,8 @@ pub enum Request {
     },
     /// Files modified since `since` (unix seconds), newest first.
     Recent { id: u64, since: i64, limit: usize },
+    /// Sizes of a folder's children; a newer request cancels an older one.
+    Sizes { id: u64, dir: PathBuf },
 }
 
 /// One result row, self-contained so the UI needs no index access.
@@ -59,6 +62,10 @@ pub enum Response {
         id: u64,
         files: Vec<Found>,
     },
+    Sizes {
+        id: u64,
+        sizes: DirSizes,
+    },
 }
 
 enum Internal {
@@ -71,6 +78,7 @@ pub struct IndexHandle {
     tx: Sender<Request>,
     rx: Receiver<Response>,
     latest_search: Arc<AtomicU64>,
+    latest_sizes: Arc<AtomicU64>,
     next_id: u64,
     stop: CancelToken,
 }
@@ -82,6 +90,7 @@ impl IndexHandle {
         let (tx, requests) = crossbeam_channel::unbounded();
         let (responses, rx) = crossbeam_channel::unbounded();
         let latest_search = Arc::new(AtomicU64::new(0));
+        let latest_sizes = Arc::new(AtomicU64::new(0));
         let stop = CancelToken::new();
         let service = Service {
             index: Index::default(),
@@ -89,6 +98,7 @@ impl IndexHandle {
             responses,
             waker: Arc::new(waker),
             latest_search: Arc::clone(&latest_search),
+            latest_sizes: Arc::clone(&latest_sizes),
             stop: stop.clone(),
             crawled: false,
         };
@@ -102,6 +112,7 @@ impl IndexHandle {
             tx,
             rx,
             latest_search,
+            latest_sizes,
             next_id: 0,
             stop,
         }
@@ -124,6 +135,19 @@ impl IndexHandle {
         self.next_id += 1;
         let id = self.next_id;
         let _ = self.tx.send(Request::Recent { id, since, limit });
+        id
+    }
+
+    /// Asks for the sizes of `dir`'s children (answered as
+    /// [`Response::Sizes`]).
+    pub fn sizes(&mut self, dir: &Path) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.latest_sizes.store(id, Ordering::Relaxed);
+        let _ = self.tx.send(Request::Sizes {
+            id,
+            dir: dir.to_path_buf(),
+        });
         id
     }
 
@@ -158,6 +182,7 @@ struct Service {
     responses: Sender<Response>,
     waker: Arc<dyn Fn() + Send + Sync>,
     latest_search: Arc<AtomicU64>,
+    latest_sizes: Arc<AtomicU64>,
     stop: CancelToken,
     crawled: bool,
 }
@@ -354,6 +379,44 @@ impl Service {
                     .collect();
                 self.send(Response::Recent { id, files });
             }
+            Request::Sizes { id, dir } => self.sizes(id, dir),
+        }
+    }
+
+    /// Sums what the index knows, then walks (on a helper thread) the
+    /// folders it skips, such as `node_modules`, or everything when `dir`
+    /// is outside the indexed roots.
+    fn sizes(&self, id: u64, dir: PathBuf) {
+        if self.latest_sizes.load(Ordering::Relaxed) != id {
+            return;
+        }
+        let covered = !self.options.is_skipped(&dir.join("x"));
+        let known = if covered {
+            sizes::aggregate(&dir, self.index.records())
+        } else {
+            DirSizes {
+                dir,
+                children: Default::default(),
+            }
+        };
+        let options = self.options.clone();
+        let latest = Arc::clone(&self.latest_sizes);
+        let stop = self.stop.clone();
+        let responses = self.responses.clone();
+        let waker = Arc::clone(&self.waker);
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-sizes".into())
+            .spawn(move || {
+                let cancelled = || latest.load(Ordering::Relaxed) != id || stop.is_cancelled();
+                let walk = |child: &Path| !covered || options.is_skipped(&child.join("x"));
+                if let Some(sizes) = sizes::fill_from_disk(known, walk, &cancelled)
+                    && responses.send(Response::Sizes { id, sizes }).is_ok()
+                {
+                    waker();
+                }
+            });
+        if let Err(err) = spawned {
+            eprintln!("ferrite: could not start a size job: {err}");
         }
     }
 
@@ -442,5 +505,44 @@ mod tests {
         };
         assert!(files.iter().all(|f| !f.is_dir));
         assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn sizes_come_from_the_index_and_skipped_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("docs/deep")).unwrap();
+        fs::write(tmp.path().join("docs/deep/a.bin"), [0u8; 400]).unwrap();
+        fs::write(tmp.path().join("docs/b.bin"), [0u8; 100]).unwrap();
+        fs::create_dir_all(tmp.path().join("node_modules/pkg")).unwrap();
+        fs::write(tmp.path().join("node_modules/pkg/i.js"), [0u8; 70]).unwrap();
+        fs::write(tmp.path().join("top.txt"), [0u8; 3]).unwrap();
+        let mut handle =
+            IndexHandle::start(CrawlOptions::new(vec![tmp.path().to_path_buf()]), || {});
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        let id = handle.sizes(tmp.path());
+        let Response::Sizes { sizes, .. } = wait_for(
+            &handle,
+            |r| matches!(r, Response::Sizes { id: i, .. } if *i == id),
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(sizes.get("docs"), Some(500));
+        assert_eq!(sizes.get("node_modules"), Some(70), "walked from disk");
+        assert_eq!(sizes.get("top.txt"), Some(3));
+
+        // Outside the indexed roots, everything is walked.
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir(other.path().join("x")).unwrap();
+        fs::write(other.path().join("x/f"), [0u8; 9]).unwrap();
+        let id = handle.sizes(other.path());
+        let Response::Sizes { sizes, .. } = wait_for(
+            &handle,
+            |r| matches!(r, Response::Sizes { id: i, .. } if *i == id),
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(sizes.get("x"), Some(9));
     }
 }

@@ -380,6 +380,7 @@ impl FerriteApp {
                         timeline.receive(id, files);
                     }
                 }
+                Response::Sizes { .. } => {}
             }
         }
     }

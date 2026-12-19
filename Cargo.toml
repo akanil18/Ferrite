@@ -37,6 +37,7 @@ tar = "0.4"
 pdfium-render = "0.9"
 portable-pty = "0.9"
 vt100 = "0.18"
+gix = { version = "0.90", default-features = false, features = ["status", "revision", "sha1", "parallel"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ferrite-core = { path = "crates/ferrite-core" }
 ferrite-index = { path = "crates/ferrite-index" }

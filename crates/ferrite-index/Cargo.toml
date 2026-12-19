@@ -12,6 +12,7 @@ jwalk.workspace = true
 notify.workspace = true
 nucleo.workspace = true
 rayon.workspace = true
+gix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
