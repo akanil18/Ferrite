@@ -1,0 +1,387 @@
+# Ferrite
+
+**A fast, keyboard-first desktop file explorer, written in Rust.**
+
+Ferrite uses Miller columns with a live preview, a command palette, Vim-style
+modes, instant search across your files, tiling panes and an embedded terminal.
+It has a warm-dark theme with rust accents. Every keypress responds within one
+frame, because the UI thread never waits on the disk.
+
+Runs on **Windows, Linux and macOS**.
+
+---
+
+## Contents
+
+- [Features](#features)
+- [Getting started](#getting-started)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Configuration](#configuration)
+- [Plugins](#plugins)
+- [Architecture](#architecture)
+- [Development](#development)
+- [Roadmap and known limitations](#roadmap-and-known-limitations)
+- [License](#license)
+
+---
+
+## Features
+
+### Browsing
+- **Miller columns + live preview:** parent, current and child folders side
+  by side. The preview never blocks navigation.
+- **Large folders open instantly:** rows stream in, and only visible rows are
+  drawn. A 100,000-file folder shows its first rows in about 16 ms and
+  scrolls at 60 fps.
+- **Rich previews:**
+  - code with syntax highlighting;
+  - Markdown;
+  - images (with resolution and size);
+  - zip/tar/tar.gz contents, without extracting;
+  - the first page of PDFs (optional);
+  - plain text.
+- **Tabs and tiling panes:** split vertically or horizontally, each pane with
+  its own folder. Drag files between panes, or copy/move to the other pane
+  with a key.
+- **Workspaces:** save your tabs and panes under a name and restore them with
+  `Ctrl+1..9`.
+
+### Keyboard first
+- **Command palette** (`Ctrl+K`): fuzzy-search every action, with its
+  shortcut shown.
+- **Hint mode** (`f`): every visible row gets a 1–2 letter label; type it to
+  jump there.
+- **Vim-style modes and marks:**
+  - NORMAL and VISUAL modes (`v` + `j/k` selects ranges);
+  - `m<letter>` sets a mark and `'<letter>` jumps back to it.
+- **Editable path bar** (`Ctrl+L`): type a path with ghost-text completion
+  and a dropdown; `Tab` completes.
+
+### Finding things
+- **Search** (`/`): searches every indexed file as you type, with filter
+  chips such as `ext:pdf`, `size:>1mb` and `modified:<7d`, and a live result
+  count.
+- **Frecency jump** (`z` or `Ctrl+P`): jump to folders ranked by how often
+  and how recently you visit them.
+- **Timeline** (`Shift+T`): recently changed files from all indexed folders,
+  grouped into Today, Yesterday and This week.
+
+### File operations
+- Copy, cut, paste, new folder and compress to zip.
+- Deleting moves files to the system trash; nothing is ever deleted
+  permanently.
+- **Undo / redo** (`Ctrl+Z` / `Ctrl+Shift+Z`) for move, copy, rename and
+  delete. Each operation runs as one transaction and rolls back if it fails.
+- **Bulk rename** (`Ctrl+R`): selected names open as editable text, one per
+  line, with multi-cursor editing. `:w` or `Ctrl+S` applies, after checking
+  for name collisions.
+
+### Insight
+- **Git badges:**
+  - `M` (modified) and `A` (added) on files and folders;
+  - ignored files are dimmed;
+  - the branch and ahead/behind counts show in the path bar.
+- **Size bars:** each row's share of the folder's size is drawn behind it.
+- **Disk map** (`Shift+M`): a treemap of the current folder that updates as
+  files change. Click a folder to zoom in.
+
+### Built in
+- **Embedded terminal** (`Ctrl+T`): follows the explorer's folder, and `cd`
+  in the terminal moves the explorer.
+- **Config files and Lua plugins:**
+  - `theme.toml` and `keys.toml` apply as soon as you save them;
+  - plugins can add previewers and palette commands.
+
+---
+
+## Getting started
+
+### Requirements
+- **Rust 1.92** or newer (`rustup update`).
+- A **C compiler**, to build the bundled Lua interpreter: MSVC Build Tools on
+  Windows, Xcode Command Line Tools on macOS, `gcc` or `clang` on Linux.
+- **Linux only:** the usual libraries for an eframe/winit app, such as
+  `libxkbcommon`, Wayland or X11 libraries, and OpenGL.
+
+### Build and run
+
+```sh
+git clone https://github.com/akanil18/Ferrite.git
+cd Ferrite
+cargo run -p ferrite --release              # opens the current folder
+cargo run -p ferrite --release -- ~/Projects # or a folder of your choice
+```
+
+### PDF previews (optional)
+
+```sh
+cargo run -p ferrite --release --features pdf
+```
+
+PDF previews need the [pdfium](https://github.com/bblanchon/pdfium-binaries)
+library next to the executable or installed system-wide. Without it, the
+preview pane explains what is missing.
+
+---
+
+## Keyboard shortcuts
+
+Every shortcut can be changed in [`keys.toml`](#keystoml).
+
+| Key | Action |
+|---|---|
+| `j` / `k`, arrows | Move down / up |
+| `h` / `l`, `Backspace` / `Enter` | Parent folder / open |
+| `PageUp` / `PageDown`, `Home` / `End`, `Shift+G` | Jump by page, to the first item, to the last item |
+| `Space` | Toggle preview |
+| `Ctrl+K` | Command palette |
+| `f` | Hint-mode jump |
+| `z` / `Ctrl+P` | Frecency jump |
+| `/` | Search |
+| `Shift+T` | Timeline |
+| `Ctrl+L` | Edit path bar |
+| `v` | Visual (range) mode |
+| `m<x>` / `'<x>` | Set / jump to mark |
+| `Esc` | Cancel / leave mode |
+
+**Files**
+
+| Key | Action |
+|---|---|
+| `y` / `Ctrl+C` | Copy |
+| `x` / `Ctrl+X` | Cut |
+| `p` / `Ctrl+V` | Paste |
+| `Delete` / `Shift+D` | Move to trash |
+| `Ctrl+R` / `F2` | Bulk rename |
+| `Ctrl+Shift+N` | New folder |
+| `Ctrl+Z` / `u` | Undo |
+| `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |
+| `F5` | Refresh |
+
+**Tabs, panes and workspaces**
+
+| Key | Action |
+|---|---|
+| `Ctrl+N` / `Ctrl+Shift+W` | New tab / close tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+\` / `Ctrl+Shift+\` | Split side by side / stacked |
+| `Ctrl+W` | Close pane |
+| `Ctrl+]` / `Ctrl+[` | Focus next / previous pane |
+| `F7` / `F8` | Copy / move to the other pane |
+| `Ctrl+Shift+S` | Save workspace |
+| `Ctrl+1..9` | Restore workspace |
+
+**Tools**
+
+| Key | Action |
+|---|---|
+| `Ctrl+T` | Toggle terminal (focus it if it's open but unfocused) |
+| `Shift+M` | Disk map |
+| `Shift+S` | Toggle size bars |
+| `F12` | Show frame times |
+
+---
+
+## Configuration
+
+On first run, Ferrite writes default config files to its config folder:
+
+| Platform | Config folder |
+|---|---|
+| Windows | `%APPDATA%\Ferrite\config` |
+| macOS | `~/Library/Application Support/Ferrite` |
+| Linux | `~/.config/ferrite` |
+
+| File | What it does | Reloads |
+|---|---|---|
+| `theme.toml` | Every color token, as `"#RRGGBB"` | As soon as you save it |
+| `keys.toml` | Every action and its key chords | As soon as you save it |
+| `config.toml` | The folders to index (`[index] roots`) | On restart |
+| `plugins/*.lua` | Lua plugins | When any plugin file changes |
+| `frecency.toml`, `workspaces.toml` | Saved state (written by Ferrite) | — |
+
+If a file has a mistake, an error toast tells you, and the rest of the file
+still applies.
+
+### `theme.toml`
+
+```toml
+[colors]
+ember = "#E8743B"      # accent: logo, current path, focus rings
+selection = "#B7410E"  # selected row
+teal = "#2F6F73"       # mode badge, chips, terminal border
+```
+
+Delete a line to go back to its default.
+
+### `keys.toml`
+
+```toml
+[keys]
+search = ["/", "ctrl+f"]  # a list of chords
+hint_jump = "g"           # or a single chord
+visual_mode = []          # an empty list unbinds the action
+```
+
+Actions you don't list keep their default keys. Action ids are listed in the
+generated file.
+
+### `config.toml`
+
+```toml
+[index]
+roots = ["D:/work", "E:/photos"]  # empty = your home folder
+```
+
+The indexer skips `.git`, `node_modules`, `target`, `AppData` and other noisy
+folders. Folder sizes for skipped folders are still measured on demand.
+
+---
+
+## Plugins
+
+Plugins are Lua 5.4 files in the `plugins` folder of the config dir.
+Ferrite ships an [example plugin](assets/plugins/example.lua). It previews
+CSV/TSV files as an aligned table and adds two palette commands.
+
+```lua
+-- Show .log files with the newest lines first.
+ferrite.previewer {
+  name = "Log",
+  extensions = { "log" },
+  preview = function(path, text)       -- text: the first 256 KB of the file
+    local lines = {}
+    for line in text:gmatch("[^\r\n]+") do table.insert(lines, 1, line) end
+    return lines                         -- or nil to use the built-in preview
+  end,
+}
+
+-- A command in the palette (Ctrl+K).
+ferrite.command {
+  id = "count_selected",
+  title = "Count selected items",
+  run = function(ctx)                    -- ctx.dir, ctx.selected
+    return #ctx.selected .. " selected" -- a string shows as a toast
+    -- or: return { navigate = "/some/folder" }
+  end,
+}
+```
+
+Plugins run on their own thread, so they never freeze the UI. A call that
+runs longer than 2 seconds is stopped. Errors show as toasts, and a broken
+plugin doesn't affect the others.
+
+---
+
+## Architecture
+
+Ferrite is a Cargo workspace. The core crates know nothing about the GUI, so
+they can be tested headless.
+
+```
+ferrite/
+├── app/                     eframe binary that wires everything together
+├── assets/
+│   ├── fonts/               Host Grotesk and DM Mono (SIL OFL)
+│   └── plugins/             the example plugin
+└── crates/
+    ├── ferrite-core/        file ops + undo log, rename, config, frecency,
+    │                        pane layout, workspaces, treemap, config watcher
+    ├── ferrite-index/       crawler, watcher, in-memory index, search,
+    │                        folder sizes, git status
+    ├── ferrite-preview/     previews: text/code, Markdown, image, archive, PDF
+    ├── ferrite-plugins/     Lua plugin host
+    └── ferrite-ui/          egui widgets, theme, keymap, overlays, terminal
+```
+
+Design rules:
+- **The UI thread never touches the disk.** Listing, previews, git status,
+  sizes and file operations run on workers. The UI and workers exchange
+  `Command` and `Event` messages.
+- **Every slow job can be cancelled.** Moving the selection drops the old
+  job.
+- **Only visible rows are laid out.** The cost per frame doesn't depend on
+  folder size.
+- **Every file operation is an `Op` with an inverse,** so undo and redo work
+  for everything.
+
+**Built with:**
+- `eframe`/`egui` (GUI) and `crossbeam-channel` (messages between threads);
+- `jwalk` (directory walking) and `notify` (file watching);
+- `nucleo` (fuzzy matching) and `syntect` (syntax highlighting);
+- `image`, `pulldown-cmark`, `zip`/`tar` and `pdfium-render` (previews);
+- `gix` (git), `portable-pty` + `vt100` (terminal) and `mlua` (plugins);
+- `trash` (safe delete) and `serde` + `toml` (config).
+
+---
+
+## Development
+
+Run these before sending a change:
+
+```sh
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Useful extras:
+
+```sh
+# Frame-time benchmarks (must stay under 16 ms per frame)
+cargo test --release -p ferrite-ui -- navigation_frame_budget frame_time_with_100k_rows
+
+# Search benchmark on 1M synthetic records
+cargo test --release -p ferrite-index -- --ignored --nocapture
+
+# Generate a 100,000-file folder to try out
+cargo run -p ferrite-core --release --example gen_big_folder -- <dir>
+```
+
+Debug builds accept these environment variables for scripted checks:
+- `FERRITE_ACTIONS=id,id`: run actions at startup;
+- `FERRITE_INDEX_ROOT`: the folder to index;
+- `FERRITE_CONFIG_DIR`: the config folder to use.
+
+[`CLAUDE.md`](CLAUDE.md) is the design spec and project guide: colors,
+layout, motion, features and the status of each build phase.
+
+---
+
+## Roadmap and known limitations
+
+Open work is tracked in
+[GitHub issues](https://github.com/akanil18/Ferrite/issues).
+
+**Known limitations** ([`limitation`](https://github.com/akanil18/Ferrite/issues?q=is%3Aissue+is%3Aopen+label%3Alimitation)):
+- On macOS, undoing a delete can't restore from the trash
+  ([#1](https://github.com/akanil18/Ferrite/issues/1)).
+- PDF previews need the pdfium library
+  ([#2](https://github.com/akanil18/Ferrite/issues/2)).
+- Folder sizes outside the indexed folders don't update live
+  ([#4](https://github.com/akanil18/Ferrite/issues/4)).
+- `config.toml` changes need a restart
+  ([#5](https://github.com/akanil18/Ferrite/issues/5)).
+- Split panes are always 50/50 and can't be resized
+  ([#7](https://github.com/akanil18/Ferrite/issues/7)).
+- You can't select text in the terminal
+  ([#8](https://github.com/akanil18/Ferrite/issues/8)).
+
+**Planned features** ([`enhancement`](https://github.com/akanil18/Ferrite/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement)):
+- open files with their default app;
+- a copy/move conflict dialog with progress;
+- marks that are saved between sessions;
+- type-to-filter in the current folder;
+- a thumbnail grid view;
+- search inside file contents;
+- comparing the folders in two panes;
+- automatic checks on every push (CI) and release installers;
+- a richer plugin API.
+
+---
+
+## License
+
+Ferrite is dual-licensed under **MIT or Apache-2.0**, at your option. The
+bundled fonts, Host Grotesk and DM Mono, are under the SIL Open Font License
+(see [`assets/fonts`](assets/fonts)).
