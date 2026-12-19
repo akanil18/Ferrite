@@ -376,7 +376,47 @@ Open work is tracked in
 - search inside file contents;
 - comparing the folders in two panes;
 - automatic checks on every push (CI) and release installers;
-- a richer plugin API.
+- a richer plugin API;
+- sorting by name, size, date or type
+  ([#30](https://github.com/akanil18/Ferrite/issues/30));
+- back/forward history
+  ([#31](https://github.com/akanil18/Ferrite/issues/31));
+- browsing into archives and extracting them
+  ([#32](https://github.com/akanil18/Ferrite/issues/32));
+- find and replace, regex and numbering in bulk rename
+  ([#33](https://github.com/akanil18/Ferrite/issues/33));
+- colored tags
+  ([#34](https://github.com/akanil18/Ferrite/issues/34));
+- checksums
+  ([#35](https://github.com/akanil18/Ferrite/issues/35));
+- remote locations: SFTP, S3 and network shares
+  ([#36](https://github.com/akanil18/Ferrite/issues/36));
+- accessibility: zoom, high contrast and screen readers
+  ([#38](https://github.com/akanil18/Ferrite/issues/38)).
+
+**Storage analyzer** ([`storage`](https://github.com/akanil18/Ferrite/issues?q=is%3Aissue+is%3Aopen+label%3Astorage),
+tracked in [#39](https://github.com/akanil18/Ferrite/issues/39)). The goal is
+to match WizTree and go further:
+- a nested treemap colored by file type
+  ([#21](https://github.com/akanil18/Ferrite/issues/21));
+- a breakdown of space by file type
+  ([#22](https://github.com/akanil18/Ferrite/issues/22));
+- a list of the largest files
+  ([#23](https://github.com/akanil18/Ferrite/issues/23));
+- scanning a whole drive
+  ([#24](https://github.com/akanil18/Ferrite/issues/24));
+- detail columns
+  ([#25](https://github.com/akanil18/Ferrite/issues/25));
+- cleanup suggestions
+  ([#26](https://github.com/akanil18/Ferrite/issues/26));
+- a duplicate file finder
+  ([#27](https://github.com/akanil18/Ferrite/issues/27));
+- space history: what grew since last time
+  ([#28](https://github.com/akanil18/Ferrite/issues/28));
+- exporting results to CSV
+  ([#29](https://github.com/akanil18/Ferrite/issues/29));
+- a drives view
+  ([#37](https://github.com/akanil18/Ferrite/issues/37)).
 
 ---
 
