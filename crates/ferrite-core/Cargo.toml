@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+trash.workspace = true
+zip.workspace = true
+# Selects flate2's pure-Rust backend for zip's deflate support.
+flate2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
