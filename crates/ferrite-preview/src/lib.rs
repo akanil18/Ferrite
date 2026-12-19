@@ -1,3 +1,5 @@
 //! Preview workers: text/code, image, archive and PDF.
 //!
-//! Populated from Phase 1 (plain text) and Phase 5 (rich previews).
+//! Phase 1 provides plain text; rich previews arrive in Phase 5.
+
+pub mod text;
