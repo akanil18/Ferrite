@@ -12,5 +12,6 @@ pub mod paths;
 pub mod rename;
 pub mod testdata;
 pub mod time;
+pub mod treemap;
 pub mod undo;
 pub mod workspace;

@@ -19,6 +19,11 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+
+    /// The raw flag, for libraries that poll an `AtomicBool` themselves.
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
 }
 
 /// Owner side of a running job: cancels the job when dropped, so replacing a
