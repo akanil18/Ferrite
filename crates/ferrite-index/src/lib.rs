@@ -1,3 +1,9 @@
-//! Crawler, watcher, in-memory index, search and disk-usage sizes.
+//! Crawler, watcher, in-memory index and search.
 //!
-//! Populated from Phase 4 onward.
+//! [`service::IndexHandle`] runs everything on background threads; the UI
+//! sends requests and polls responses.
+
+pub mod crawl;
+pub mod filter;
+pub mod index;
+pub mod service;

@@ -6,6 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ferrite-core.workspace = true
+crossbeam-channel.workspace = true
+jwalk.workspace = true
+notify.workspace = true
+nucleo.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

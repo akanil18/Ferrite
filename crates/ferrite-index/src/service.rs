@@ -1,0 +1,446 @@
+//! The index service: one thread owns the [`Index`], crawls the roots, keeps
+//! it live with `notify`, and answers requests by message. The UI never
+//! touches the index directly, so it never waits on it.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::{Receiver, Sender, select};
+use ferrite_core::jobs::CancelToken;
+use notify::{RecursiveMode, Watcher};
+
+use crate::crawl::{self, CrawlOptions};
+use crate::filter::Query;
+use crate::index::{Index, Record};
+
+/// Requests to the service.
+#[derive(Clone, Debug)]
+pub enum Request {
+    /// Search; a newer search cancels an older one still running.
+    Search {
+        id: u64,
+        query: String,
+        limit: usize,
+    },
+    /// Files modified since `since` (unix seconds), newest first.
+    Recent { id: u64, since: i64, limit: usize },
+}
+
+/// One result row, self-contained so the UI needs no index access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub path: PathBuf,
+    pub name: String,
+    pub parent: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: i64,
+    /// Matched character indices in `name`.
+    pub matched: Vec<u32>,
+}
+
+#[derive(Debug)]
+pub enum Response {
+    /// Crawl progress: records so far, and whether the first crawl is done.
+    Progress {
+        records: usize,
+        done: bool,
+    },
+    Search {
+        id: u64,
+        hits: Vec<Found>,
+        total: usize,
+        elapsed: Duration,
+    },
+    Recent {
+        id: u64,
+        files: Vec<Found>,
+    },
+}
+
+enum Internal {
+    Crawled(Vec<Record>),
+    CrawlDone,
+}
+
+/// The UI's side of the service.
+pub struct IndexHandle {
+    tx: Sender<Request>,
+    rx: Receiver<Response>,
+    latest_search: Arc<AtomicU64>,
+    next_id: u64,
+    stop: CancelToken,
+}
+
+impl IndexHandle {
+    /// Starts crawling `options.roots` and watching them. `waker` is called
+    /// whenever a response is ready.
+    pub fn start(options: CrawlOptions, waker: impl Fn() + Send + Sync + 'static) -> Self {
+        let (tx, requests) = crossbeam_channel::unbounded();
+        let (responses, rx) = crossbeam_channel::unbounded();
+        let latest_search = Arc::new(AtomicU64::new(0));
+        let stop = CancelToken::new();
+        let service = Service {
+            index: Index::default(),
+            options,
+            responses,
+            waker: Arc::new(waker),
+            latest_search: Arc::clone(&latest_search),
+            stop: stop.clone(),
+            crawled: false,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-index".into())
+            .spawn(move || service.run(requests));
+        if let Err(err) = spawned {
+            eprintln!("ferrite: could not start the index: {err}");
+        }
+        Self {
+            tx,
+            rx,
+            latest_search,
+            next_id: 0,
+            stop,
+        }
+    }
+
+    /// Sends a search; returns its id. Older searches are abandoned.
+    pub fn search(&mut self, query: &str, limit: usize) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.latest_search.store(id, Ordering::Relaxed);
+        let _ = self.tx.send(Request::Search {
+            id,
+            query: query.to_owned(),
+            limit,
+        });
+        id
+    }
+
+    pub fn recent(&mut self, since: i64, limit: usize) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        let _ = self.tx.send(Request::Recent { id, since, limit });
+        id
+    }
+
+    pub fn try_recv(&self) -> Option<Response> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Waits for a response. For tests and tools, never the UI.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<Response> {
+        self.rx.recv_timeout(timeout).ok()
+    }
+}
+
+impl Drop for IndexHandle {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+pub fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// File system changes are applied in batches this often.
+const DEBOUNCE: Duration = Duration::from_millis(250);
+
+struct Service {
+    index: Index,
+    options: CrawlOptions,
+    responses: Sender<Response>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+    latest_search: Arc<AtomicU64>,
+    stop: CancelToken,
+    crawled: bool,
+}
+
+impl Service {
+    fn run(mut self, requests: Receiver<Request>) {
+        let (internal_tx, internal) = crossbeam_channel::unbounded();
+        self.start_crawl(internal_tx);
+
+        let (fs_tx, fs_events) = crossbeam_channel::unbounded::<notify::Result<notify::Event>>();
+        let watcher = notify::recommended_watcher(move |e| {
+            let _ = fs_tx.send(e);
+        });
+        let _watcher = match watcher {
+            Ok(mut w) => {
+                for root in &self.options.roots {
+                    if let Err(err) = w.watch(root, RecursiveMode::Recursive) {
+                        eprintln!("ferrite: not watching {}: {err}", root.display());
+                    }
+                }
+                Some(w)
+            }
+            Err(err) => {
+                eprintln!("ferrite: file watching unavailable: {err}");
+                None
+            }
+        };
+
+        let mut changed: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut rescan = false;
+        let mut flush_at: Option<Instant> = None;
+        let tick = crossbeam_channel::tick(Duration::from_millis(100));
+        loop {
+            if self.stop.is_cancelled() {
+                return;
+            }
+            select! {
+                recv(requests) -> r => match r {
+                    Ok(request) => self.answer(request),
+                    Err(_) => return,
+                },
+                recv(internal) -> m => match m {
+                    Ok(Internal::Crawled(records)) => {
+                        self.index.extend(records);
+                        self.send(Response::Progress { records: self.index.len(), done: false });
+                    }
+                    Ok(Internal::CrawlDone) => {
+                        self.crawled = true;
+                        self.send(Response::Progress { records: self.index.len(), done: true });
+                    }
+                    Err(_) => {}
+                },
+                recv(fs_events) -> e => {
+                    match e {
+                        Ok(Ok(event)) => {
+                            rescan |= event.need_rescan();
+                            changed.extend(event.paths.into_iter().filter(|p| !self.options.is_skipped(p)));
+                        }
+                        Ok(Err(err)) => eprintln!("ferrite: watch error: {err}"),
+                        Err(_) => {}
+                    }
+                    flush_at.get_or_insert_with(|| Instant::now() + DEBOUNCE);
+                },
+                recv(tick) -> _ => {}
+            }
+            if flush_at.is_some_and(|t| Instant::now() >= t) && self.crawled {
+                flush_at = None;
+                if std::mem::take(&mut rescan) {
+                    changed.clear();
+                    self.index.clear();
+                    self.crawled = false;
+                    let (tx, rx) = crossbeam_channel::unbounded();
+                    self.start_crawl(tx);
+                    // Swap in the new crawl's channel by draining it here.
+                    for m in rx {
+                        if let Internal::Crawled(records) = m {
+                            self.index.extend(records);
+                        }
+                    }
+                    self.crawled = true;
+                } else {
+                    self.apply_changes(std::mem::take(&mut changed));
+                }
+            }
+        }
+    }
+
+    fn start_crawl(&self, tx: Sender<Internal>) {
+        let options = self.options.clone();
+        let stop = self.stop.clone();
+        let waker = Arc::clone(&self.waker);
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-crawl".into())
+            .spawn(move || {
+                for root in &options.roots {
+                    crawl::crawl(root, &options, &stop, |batch| {
+                        let _ = tx.send(Internal::Crawled(batch));
+                        waker();
+                    });
+                }
+                let _ = tx.send(Internal::CrawlDone);
+            });
+        if let Err(err) = spawned {
+            eprintln!("ferrite: could not start crawling: {err}");
+        }
+    }
+
+    /// Re-reads each changed path: gone paths (and their contents) leave the
+    /// index, new folders are crawled, the rest are refreshed.
+    fn apply_changes(&mut self, changed: BTreeSet<PathBuf>) {
+        if changed.is_empty() {
+            return;
+        }
+        let mut gone = Vec::new();
+        let mut fresh = Vec::new();
+        // Sorted, so a new folder comes before its contents, which its
+        // crawl already covers.
+        let mut crawled: Vec<&Path> = Vec::new();
+        for path in &changed {
+            if crawled.iter().any(|dir| path.starts_with(dir)) {
+                continue;
+            }
+            match crawl::record_for(path) {
+                None => gone.push(path.clone()),
+                Some(record) if record.is_dir && !self.contains(path) => {
+                    // A new (or moved-in) folder: index everything in it.
+                    gone.push(path.clone());
+                    crawled.push(path);
+                    crawl::crawl(path, &self.options, &self.stop, |batch| fresh.extend(batch));
+                }
+                Some(record) => fresh.push(record),
+            }
+        }
+        self.index.update(&gone, fresh);
+        self.send(Response::Progress {
+            records: self.index.len(),
+            done: true,
+        });
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let text = path.to_string_lossy();
+        self.index.records().iter().any(|r| *r.path == *text)
+    }
+
+    fn answer(&mut self, request: Request) {
+        match request {
+            Request::Search { id, query, limit } => {
+                // Skip searches already replaced by a newer one.
+                if self.latest_search.load(Ordering::Relaxed) != id {
+                    return;
+                }
+                let start = Instant::now();
+                let query = Query::parse(&query);
+                let latest = &self.latest_search;
+                let superseded = || latest.load(Ordering::Relaxed) != id;
+                let Some(result) = self.index.search(&query, now_secs(), limit, &superseded) else {
+                    return;
+                };
+                let hits = result
+                    .hits
+                    .iter()
+                    .filter_map(|h| {
+                        let matched = if query.text.is_empty() {
+                            Vec::new()
+                        } else {
+                            self.index.match_indices(&query, h.id)
+                        };
+                        self.index.get(h.id).map(|r| found(r, matched))
+                    })
+                    .collect();
+                let elapsed = start.elapsed();
+                if cfg!(debug_assertions) {
+                    eprintln!(
+                        "ferrite: search {:?}: {} of {} records in {elapsed:?}",
+                        query.text,
+                        result.total,
+                        self.index.len()
+                    );
+                }
+                self.send(Response::Search {
+                    id,
+                    hits,
+                    total: result.total,
+                    elapsed,
+                });
+            }
+            Request::Recent { id, since, limit } => {
+                let files = self
+                    .index
+                    .recent_files(since, limit)
+                    .into_iter()
+                    .filter_map(|i| self.index.get(i).map(|r| found(r, Vec::new())))
+                    .collect();
+                self.send(Response::Recent { id, files });
+            }
+        }
+    }
+
+    fn send(&self, response: Response) {
+        if self.responses.send(response).is_ok() {
+            (self.waker)();
+        }
+    }
+}
+
+fn found(r: &Record, matched: Vec<u32>) -> Found {
+    Found {
+        path: r.path_buf(),
+        name: r.name().to_owned(),
+        parent: r.parent().to_owned(),
+        is_dir: r.is_dir,
+        size: r.size,
+        modified: r.modified,
+        matched,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn wait_for(handle: &IndexHandle, mut f: impl FnMut(&Response) -> bool) -> Response {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < deadline, "timed out");
+            if let Some(r) = handle.recv_timeout(Duration::from_millis(100))
+                && f(&r)
+            {
+                return r;
+            }
+        }
+    }
+
+    fn search(handle: &mut IndexHandle, q: &str) -> Vec<String> {
+        let id = handle.search(q, 50);
+        match wait_for(
+            handle,
+            |r| matches!(r, Response::Search { id: i, .. } if *i == id),
+        ) {
+            Response::Search { hits, .. } => hits.into_iter().map(|h| h.name).collect(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn crawls_searches_and_follows_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("docs")).unwrap();
+        fs::write(tmp.path().join("docs/report.pdf"), "pdf").unwrap();
+        let mut handle =
+            IndexHandle::start(CrawlOptions::new(vec![tmp.path().to_path_buf()]), || {});
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        assert_eq!(search(&mut handle, "report"), ["report.pdf"]);
+
+        fs::write(tmp.path().join("docs/budget.xlsx"), "x").unwrap();
+        fs::create_dir_all(tmp.path().join("new/inner")).unwrap();
+        fs::write(tmp.path().join("new/inner/deep-note.md"), "x").unwrap();
+        fs::remove_file(tmp.path().join("docs/report.pdf")).unwrap();
+        // Watcher events arrive asynchronously; poll until applied.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let budget = search(&mut handle, "budget");
+            let deep = search(&mut handle, "deep-note");
+            let report = search(&mut handle, "report.pdf");
+            if budget == ["budget.xlsx"] && deep == ["deep-note.md"] && report.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{budget:?} {deep:?} {report:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let id = handle.recent(0, 10);
+        let Response::Recent { files, .. } = wait_for(
+            &handle,
+            |r| matches!(r, Response::Recent { id: i, .. } if *i == id),
+        ) else {
+            unreachable!()
+        };
+        assert!(files.iter().all(|f| !f.is_dir));
+        assert_eq!(files.len(), 2);
+    }
+}
