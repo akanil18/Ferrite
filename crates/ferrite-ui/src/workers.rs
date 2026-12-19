@@ -12,6 +12,7 @@ use crossbeam_channel::{Receiver, Sender};
 use ferrite_core::jobs::{CancelToken, JobHandle};
 use ferrite_core::listing::{self, ListingMsg};
 use ferrite_core::ops::{self, Op, SystemTrash, TrashBackend};
+use ferrite_index::git::RepoStatus;
 use ferrite_preview::Preview;
 
 pub type JobId = u64;
@@ -29,6 +30,8 @@ pub enum Command {
         path: PathBuf,
         bytes: Vec<u8>,
     },
+    /// Git status of the repository containing a folder.
+    GitStatus(PathBuf),
     /// Plan (names that don't clash) and run a copy or move into `dest`.
     Transfer {
         sources: Vec<PathBuf>,
@@ -47,6 +50,11 @@ pub enum Event {
     Preview {
         job: JobId,
         preview: Preview,
+    },
+    /// Git status; `None` outside a repository or when git failed.
+    Git {
+        job: JobId,
+        status: Option<Arc<RepoStatus>>,
     },
     /// A `RunOps` or `Transfer` batch finished: `ops` are the ops that were
     /// attempted (`Err` carries a readable message; nothing was changed).
@@ -164,6 +172,17 @@ impl JobContext {
                 copy,
             } => {
                 self.run_ops(ops::plan_transfer(&sources, &dest, copy));
+            }
+            Command::GitStatus(dir) => {
+                let status =
+                    ferrite_index::git::status(&dir, self.token.flag()).unwrap_or_else(|err| {
+                        eprintln!("ferrite: git status failed in {}: {err}", dir.display());
+                        None
+                    });
+                self.send(Event::Git {
+                    job: self.job,
+                    status: status.map(Arc::new),
+                });
             }
             Command::Preview(path) => {
                 if let Some(preview) = ferrite_preview::load(&path, &self.token) {

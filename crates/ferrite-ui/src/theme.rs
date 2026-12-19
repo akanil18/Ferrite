@@ -65,6 +65,21 @@ pub const ACTIVE_TAB_OPACITY: f32 = 0.22;
 pub const SIZE_BAR_OPACITY: f32 = 0.13;
 /// Size bars behind rows, disk mode.
 pub const SIZE_BAR_DISK_OPACITY: f32 = 0.38;
+
+/// Fill of an inline size bar behind a row.
+pub fn size_bar() -> Color32 {
+    with_opacity(EMBER, SIZE_BAR_OPACITY)
+}
+
+/// Fill of a disk map block holding `share` of the folder: ember, stronger
+/// for bigger blocks (13% up to 38%).
+pub fn disk_block(share: f32) -> Color32 {
+    let t = share.clamp(0.0, 1.0).sqrt();
+    with_opacity(
+        EMBER,
+        SIZE_BAR_OPACITY + (SIZE_BAR_DISK_OPACITY - SIZE_BAR_OPACITY) * t,
+    )
+}
 /// Divider lines: white at 6–8%.
 pub const DIVIDER_OPACITY: f32 = 0.07;
 /// Selection pill in a column that does not have focus (the parent column).

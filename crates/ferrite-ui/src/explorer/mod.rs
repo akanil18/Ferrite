@@ -15,6 +15,8 @@ use std::sync::Arc;
 use ferrite_core::entry::Entry;
 use ferrite_core::jobs::JobHandle;
 use ferrite_core::listing::ListingMsg;
+use ferrite_index::git::RepoStatus;
+use ferrite_index::sizes::DirSizes;
 use ferrite_preview::Preview;
 
 use cache::{Cached, Key, PreviewCache};
@@ -270,6 +272,15 @@ pub struct Explorer {
     /// VISUAL mode: the row where the range started.
     visual_anchor: Option<usize>,
     workers: Workers,
+    /// Git status of the repository the current folder is in.
+    pub git: Option<Arc<RepoStatus>>,
+    git_job: Option<JobHandle>,
+    /// The folder git status was last asked for.
+    git_for: Option<PathBuf>,
+    /// Sizes of the current folder's children (from the index).
+    pub sizes: Option<Arc<DirSizes>>,
+    /// Draw size bars behind rows.
+    pub size_bars: bool,
 }
 
 impl Explorer {
@@ -288,6 +299,11 @@ impl Explorer {
             drop: None,
             visual_anchor: None,
             workers,
+            git: None,
+            git_job: None,
+            git_for: None,
+            sizes: None,
+            size_bars: true,
         }
     }
 
@@ -317,7 +333,40 @@ impl Explorer {
                 foreign.push(event);
             }
         }
+        self.sync_git();
         foreign
+    }
+
+    /// Asks for git status when the current folder moved to a place the
+    /// last status does not cover.
+    fn sync_git(&mut self) {
+        let Some(dir) = self.current.dir.clone() else {
+            return;
+        };
+        if self.git_for.as_ref() == Some(&dir) {
+            return;
+        }
+        let same_repo = self.git.as_ref().is_some_and(|g| g.contains(&dir));
+        let pending = self.git_job.is_some();
+        self.git_for = Some(dir.clone());
+        if !same_repo || pending {
+            self.git_job = Some(self.workers.submit(Command::GitStatus(dir)));
+        }
+    }
+
+    /// Recomputes git status (after file changes).
+    pub fn refresh_git(&mut self) {
+        if let Some(dir) = self.current.dir.clone() {
+            self.git_for = Some(dir.clone());
+            self.git_job = Some(self.workers.submit(Command::GitStatus(dir)));
+        }
+    }
+
+    /// Size data for the current folder, if it is for that folder.
+    pub fn current_sizes(&self) -> Option<&DirSizes> {
+        self.sizes
+            .as_deref()
+            .filter(|s| self.current.dir.as_deref() == Some(s.dir.as_path()))
     }
 
     /// Applies an event if one of our jobs sent it; otherwise hands it back.
@@ -344,6 +393,13 @@ impl Explorer {
                 }
                 _ => return Some(Event::Preview { job, preview }),
             },
+            Event::Git { job, status } => {
+                if self.git_job.as_ref().map(JobHandle::id) != Some(job) {
+                    return Some(Event::Git { job, status });
+                }
+                self.git_job = None;
+                self.git = status;
+            }
             other => return Some(other),
         }
         None
@@ -438,6 +494,7 @@ impl Explorer {
         self.parent.reload(&mut self.workers, None);
         self.current.reload(&mut self.workers, select);
         self.child.reload(&mut self.workers, None);
+        self.refresh_git();
     }
 
     /// The drop the view recorded, if any.
@@ -627,7 +684,7 @@ impl Explorer {
 
     /// Blocks until all jobs finish. For tests only; never call from the UI.
     #[cfg(test)]
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while self.is_busy() {
             assert!(std::time::Instant::now() < deadline, "jobs did not finish");

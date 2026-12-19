@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod app;
 pub mod chrome;
+pub mod disk_map;
 pub mod explorer;
 pub mod file_ops;
 pub mod finder;

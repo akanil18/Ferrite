@@ -49,6 +49,8 @@ pub enum Action {
     OpenWorkspace,
     /// Restore the workspace in slot 1–9.
     Workspace(u8),
+    ToggleSizeBars,
+    DiskMap,
 }
 
 impl Action {
@@ -72,6 +74,8 @@ impl Action {
         Action::MoveToPane,
         Action::SaveWorkspace,
         Action::OpenWorkspace,
+        Action::DiskMap,
+        Action::ToggleSizeBars,
         Action::Workspace(1),
         Action::Workspace(2),
         Action::Workspace(3),
@@ -154,6 +158,8 @@ impl Action {
             Action::MoveToPane => "move_to_pane",
             Action::SaveWorkspace => "save_workspace",
             Action::OpenWorkspace => "open_workspace",
+            Action::ToggleSizeBars => "toggle_size_bars",
+            Action::DiskMap => "disk_map",
             Action::Workspace(n) => match n {
                 1 => "workspace_1",
                 2 => "workspace_2",
@@ -214,6 +220,8 @@ impl Action {
             Action::MoveToPane => "Move to the other pane",
             Action::SaveWorkspace => "Save workspace",
             Action::OpenWorkspace => "Open workspace",
+            Action::ToggleSizeBars => "Toggle size bars",
+            Action::DiskMap => "Disk map (treemap of this folder)",
             Action::Workspace(n) => match n {
                 1 => "Restore workspace 1",
                 2 => "Restore workspace 2",

@@ -4,12 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::{Context, Key, Modifiers, Order, Rect, Ui, UiBuilder, pos2, vec2};
 use ferrite_core::format::format_count;
 
 use crate::actions::Action;
 use crate::chrome::{self, Mode, Shell};
+use crate::disk_map;
 use crate::explorer::view::{self, DropZone};
 use crate::explorer::{ColumnRole, ColumnStatus, Explorer, VisibleRow};
 use crate::file_ops::{FileOps, Finished, Request};
@@ -109,6 +111,12 @@ pub struct FerriteApp {
     workspaces_file: Option<PathBuf>,
     prompt: Option<Prompt>,
     workspace_picker: Option<Picker<usize>>,
+    /// The folder whose sizes were last asked of the index.
+    sizes_for: Option<PathBuf>,
+    size_bars: bool,
+    disk_map_active: bool,
+    /// When git status was last refreshed (app time, seconds).
+    git_checked_at: f64,
     pub keymap: Keymap,
     pub shell: Shell,
     pub toasts: Toasts,
@@ -162,6 +170,10 @@ impl FerriteApp {
             workspaces_file: None,
             prompt: None,
             workspace_picker: None,
+            sizes_for: None,
+            size_bars: true,
+            disk_map_active: false,
+            git_checked_at: 0.0,
             workers: workers.sibling(),
             explorer: Explorer::new(workers, start),
             keymap: Keymap::default(),
@@ -273,6 +285,16 @@ impl FerriteApp {
                 self.timeline_active = false;
                 self.explorer.reveal(&path);
             }
+        } else if self.disk_map_active {
+            let measuring = self.index.is_some();
+            match disk_map::show(&mut body, panes_rect, &self.explorer, measuring) {
+                disk_map::Outcome::None => {}
+                disk_map::Outcome::Open(dir) => self.explorer.navigate_to(dir, None),
+                disk_map::Outcome::Reveal(path) => {
+                    self.disk_map_active = false;
+                    self.explorer.reveal(&path);
+                }
+            }
         } else {
             let active = self.draw_panes(&mut body, panes_rect);
             self.rename_ui(&mut body, active);
@@ -289,6 +311,7 @@ impl FerriteApp {
         self.jump_ui(&ctx, ui.max_rect());
         self.workspace_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
+        self.refresh_git_every(ctx.input(|i| i.time));
         self.toasts.show(&ctx, layout.body);
     }
 
@@ -353,6 +376,12 @@ impl FerriteApp {
 
     fn pump_index(&mut self) {
         let Some(index) = &mut self.index else { return };
+        if let Some(dir) = &self.explorer.current.dir
+            && self.sizes_for.as_ref() != Some(dir)
+        {
+            index.sizes(dir);
+            self.sizes_for = Some(dir.clone());
+        }
         while let Some(response) = index.try_recv() {
             match response {
                 Response::Progress { records, done } => {
@@ -363,6 +392,10 @@ impl FerriteApp {
                     }
                     if let (Some(timeline), true) = (&mut self.timeline, done) {
                         timeline.request(index, today_start());
+                    }
+                    if done {
+                        // Files changed (or the crawl finished): sizes are stale.
+                        self.sizes_for = None;
                     }
                 }
                 Response::Search {
@@ -380,7 +413,14 @@ impl FerriteApp {
                         timeline.receive(id, files);
                     }
                 }
-                Response::Sizes { .. } => {}
+                Response::Sizes { sizes, .. } => {
+                    let sizes = Arc::new(sizes);
+                    for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
+                        if ex.current.dir.as_ref() == Some(&sizes.dir) {
+                            ex.sizes = Some(Arc::clone(&sizes));
+                        }
+                    }
+                }
             }
         }
     }
@@ -396,6 +436,7 @@ impl FerriteApp {
             for pane in self.panes.values_mut() {
                 pane.refresh(None);
             }
+            self.sizes_for = None;
         }
     }
 
@@ -512,6 +553,7 @@ impl FerriteApp {
             Action::SetMark => self.pending = Some(Pending::SetMark),
             Action::JumpToMark => self.pending = Some(Pending::JumpToMark),
             Action::Cancel => {
+                self.disk_map_active = false;
                 self.explorer.exit_visual();
                 self.pending = None;
                 self.hints = None;
@@ -550,6 +592,16 @@ impl FerriteApp {
             Action::SaveWorkspace => self.prompt_workspace_name(),
             Action::OpenWorkspace => self.open_workspace_picker(),
             Action::Workspace(slot) => self.restore_slot(usize::from(slot)),
+            Action::ToggleSizeBars => {
+                self.size_bars = !self.size_bars;
+                for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
+                    ex.size_bars = self.size_bars;
+                }
+            }
+            Action::DiskMap => {
+                self.disk_map_active = !self.disk_map_active;
+                self.timeline_active = false;
+            }
             other => self.explorer.perform(other),
         }
     }
@@ -1054,7 +1106,21 @@ impl FerriteApp {
     }
 
     fn new_explorer(&self, dir: PathBuf) -> Explorer {
-        Explorer::new(self.workers.sibling(), dir)
+        let mut ex = Explorer::new(self.workers.sibling(), dir);
+        ex.size_bars = self.size_bars;
+        ex
+    }
+
+    /// Git status goes stale as files change outside Ferrite: recheck the
+    /// focused pane's repository now and then.
+    fn refresh_git_every(&mut self, time: f64) {
+        const GIT_EVERY_SECS: f64 = 10.0;
+        if time - self.git_checked_at >= GIT_EVERY_SECS {
+            self.git_checked_at = time;
+            if self.explorer.git.is_some() {
+                self.explorer.refresh_git();
+            }
+        }
     }
 
     fn start_dir(&self) -> PathBuf {
@@ -1380,11 +1446,14 @@ impl FerriteApp {
             Mode::Normal
         };
         self.shell.path_editing = self.path_edit.is_some();
+        self.shell.path_extra = self.explorer.git.as_ref().and_then(|g| g.summary());
         self.shell.busy = self.explorer.is_busy() || self.file_ops.is_busy();
 
         let count = format_count(current.entries.len(), "item", "items");
         self.shell.status = if let (true, Some(t)) = (self.timeline_active, &self.timeline) {
             t.status()
+        } else if self.disk_map_active {
+            "Disk map   ·   click a folder to zoom in   ·   h up   ·   Esc closes".to_owned()
         } else if self.rename.is_some() {
             "Bulk rename   ·   :w or Ctrl+S applies   ·   Esc, :q cancels".to_owned()
         } else if self.file_ops.is_busy() {
@@ -1886,5 +1955,66 @@ mod tests {
         });
         app.dispatch(Action::ToggleTerminal);
         assert!(!app.terminal_open, "focused terminal closes on Ctrl+T");
+    }
+
+    fn frames(app: &mut FerriteApp, n: usize) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+            ..Default::default()
+        };
+        for _ in 0..n {
+            let _ = ctx.run_ui(input.clone(), |ui| app.ui(ui));
+        }
+    }
+
+    #[test]
+    fn sizes_feed_size_bars_and_the_disk_map() {
+        let (tmp, mut app) = indexed_app();
+        fs::write(tmp.path().join("beta/blob.bin"), [0u8; 2000]).unwrap();
+        pump_until(&mut app, |a| {
+            a.explorer
+                .current_sizes()
+                .is_some_and(|s| s.get("beta") == Some(2000))
+        });
+        let sizes = app.explorer.current_sizes().unwrap();
+        assert_eq!(sizes.get("alpha"), Some(3));
+        assert_eq!(sizes.get("readme.md"), Some(2));
+
+        app.dispatch(Action::DiskMap);
+        frames(&mut app, 2);
+        let blocks = disk_map::blocks(&app.explorer).unwrap();
+        assert_eq!(blocks[0].name, "beta");
+        app.dispatch(Action::ToggleSizeBars);
+        assert!(!app.explorer.size_bars);
+        app.dispatch(Action::Cancel);
+        assert!(!app.disk_map_active);
+        frames(&mut app, 1);
+    }
+
+    #[test]
+    fn git_status_reaches_badges_and_the_path_bar() {
+        let tmp = tree();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q", "-b", "trunk"]) {
+            return; // git not installed
+        }
+        let mut app = app_at(tmp.path());
+        pump_until(&mut app, |a| a.explorer.git.is_some());
+        let git = app.explorer.git.clone().unwrap();
+        assert_eq!(
+            git.badge(&tmp.path().join("readme.md")),
+            Some(ferrite_index::git::Badge::Added)
+        );
+        app.sync_shell();
+        assert_eq!(app.shell.path_extra.as_deref(), Some("trunk"));
+        frames(&mut app, 1);
     }
 }

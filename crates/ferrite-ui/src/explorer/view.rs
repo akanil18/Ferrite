@@ -7,6 +7,8 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Painter, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use ferrite_core::entry::{Entry, EntryKind};
 use ferrite_core::format::format_count;
+use ferrite_index::git::{Badge, RepoStatus};
+use ferrite_index::sizes::DirSizes;
 
 use std::path::PathBuf;
 
@@ -88,6 +90,11 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
     let mut columns = Vec::new();
     ex.visible.clear();
     let visual = ex.visual_range();
+    let git = ex.git.clone();
+    let sizes = ex
+        .sizes
+        .clone()
+        .filter(|s| ex.size_bars && ex.current.dir.as_deref() == Some(s.dir.as_path()));
 
     for &(role, rect) in &layout.columns {
         let column = match role {
@@ -101,12 +108,17 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
             None
         };
         columns.push((rect, column.dir.clone()));
+        let info = RowInfo {
+            visual: range,
+            git: git.as_deref(),
+            sizes: sizes.as_deref().filter(|_| role == ColumnRole::Current),
+        };
         if let Some((index, double)) = column_view(
             ui,
             rect,
             column,
             role,
-            range,
+            &info,
             &mut ex.visible,
             &mut drag_start,
         ) {
@@ -180,7 +192,7 @@ fn column_view(
     rect: Rect,
     column: &mut Column,
     role: ColumnRole,
-    visual: Option<std::ops::RangeInclusive<usize>>,
+    info: &RowInfo,
     visible: &mut Vec<VisibleRow>,
     drag_start: &mut Option<(ColumnRole, usize)>,
 ) -> Option<(usize, bool)> {
@@ -206,17 +218,34 @@ fn column_view(
 
     let selected = column.selected;
     let entries = &column.entries;
+    let dir = column.dir.as_deref();
+    let total = info.sizes.map_or(0, DirSizes::total);
     let output = area.show_rows(&mut ui, theme::ROW_HEIGHT, entries.len(), |ui, rows| {
         let mut clicked = None;
         for i in rows {
             let style = if selected == Some(i) {
                 RowStyle::Selected
-            } else if visual.as_ref().is_some_and(|r| r.contains(&i)) {
+            } else if info.visual.as_ref().is_some_and(|r| r.contains(&i)) {
                 RowStyle::InRange
             } else {
                 RowStyle::Plain
             };
-            let (rect, click, dragged) = row(ui, &entries[i], style, role);
+            let entry = &entries[i];
+            let extra = RowExtra {
+                badge: match (info.git, dir) {
+                    (Some(git), Some(dir)) => git.badge(&dir.join(&entry.name)),
+                    _ => None,
+                },
+                share: info.sizes.filter(|_| total > 0).map(|sizes| {
+                    let size = if entry.is_dir() {
+                        sizes.get(&entry.name).unwrap_or(0)
+                    } else {
+                        entry.size
+                    };
+                    (size as f64 / total as f64).min(1.0) as f32
+                }),
+            };
+            let (rect, click, dragged) = row(ui, entry, style, role, extra);
             if dragged {
                 *drag_start = Some((role, i));
             }
@@ -256,6 +285,22 @@ fn column_placeholder(ui: &Ui, rect: Rect, status: &ColumnStatus) {
     ui.painter().galley(pos, galley, theme::text_dim());
 }
 
+/// What rows of one column can show besides the name.
+struct RowInfo<'a> {
+    /// The VISUAL range (current column only).
+    visual: Option<std::ops::RangeInclusive<usize>>,
+    git: Option<&'a RepoStatus>,
+    /// Sizes of the column's children, for size bars.
+    sizes: Option<&'a DirSizes>,
+}
+
+/// Per-row extras: a git badge and the share of the parent's size.
+#[derive(Clone, Copy, Default)]
+struct RowExtra {
+    badge: Option<Badge>,
+    share: Option<f32>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowStyle {
     Selected,
@@ -271,6 +316,7 @@ fn row(
     entry: &Entry,
     style: RowStyle,
     role: ColumnRole,
+    extra: RowExtra,
 ) -> (Rect, Option<bool>, bool) {
     let selected = style == RowStyle::Selected;
     let (rect, response) = ui.allocate_exact_size(
@@ -278,8 +324,15 @@ fn row(
         Sense::click_and_drag(),
     );
     let pill = rect.shrink2(vec2(theme::ROW_PILL_INSET_X, theme::ROW_PILL_INSET_Y));
-    let painter = ui.painter();
+    let mut painter = ui.painter().clone();
 
+    // Bars too thin to read are left out rather than drawn as slivers.
+    let bar_width = pill.width() * extra.share.unwrap_or(0.0);
+    if bar_width >= 4.0 {
+        let bar = Rect::from_min_size(pill.min, vec2(bar_width, pill.height()));
+        let radius = (bar_width / 2.0).min(f32::from(theme::ROW_RADIUS));
+        painter.rect_filled(bar, radius, theme::size_bar());
+    }
     let fill = match (style, role) {
         (RowStyle::Selected, ColumnRole::Current) => Some(theme::SELECTION),
         (RowStyle::Selected, ColumnRole::Parent) => Some(theme::inactive_selection()),
@@ -290,6 +343,10 @@ fn row(
     if let Some(fill) = fill {
         painter.rect_filled(pill, theme::ROW_RADIUS, fill);
     }
+    if extra.badge == Some(Badge::Ignored) && !selected {
+        painter.multiply_opacity(theme::GIT_IGNORED_OPACITY);
+    }
+    let painter = &painter;
 
     let icon = Rect::from_center_size(
         pos2(
@@ -301,7 +358,21 @@ fn row(
     paint_icon(painter, icon, entry);
 
     let name_left = icon.right() + 12.0;
-    let chevron_space = if entry.is_dir() { 22.0 } else { 12.0 };
+    let mut chevron_space = if entry.is_dir() { 22.0 } else { 12.0 };
+    if let Some((letter, color)) = extra.badge.and_then(badge_style) {
+        let galley = painter.layout_no_wrap(
+            letter.to_owned(),
+            theme::mono_medium_font(theme::BADGE_FONT_SIZE),
+            color,
+        );
+        let x = pill.right() - chevron_space - 6.0 - galley.size().x;
+        painter.galley(
+            pos2(x, pill.center().y - galley.size().y / 2.0),
+            galley.clone(),
+            color,
+        );
+        chevron_space += galley.size().x + 12.0;
+    }
     let color = if entry.hidden && !selected {
         theme::text_dim()
     } else {
@@ -329,6 +400,15 @@ fn row(
         None
     };
     (rect, click, response.drag_started())
+}
+
+/// Letter and color of a git badge (ignored rows are dimmed instead).
+fn badge_style(badge: Badge) -> Option<(&'static str, egui::Color32)> {
+    match badge {
+        Badge::Modified => Some((badge.letter(), theme::GIT_MODIFIED)),
+        Badge::Added => Some((badge.letter(), theme::SUCCESS)),
+        Badge::Ignored => None,
+    }
 }
 
 /// Drop target under `pointer`: rows come before columns in `zones`.

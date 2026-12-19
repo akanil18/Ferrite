@@ -155,6 +155,8 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::FrecencyJump, &["z", "ctrl+p"]),
     (Action::Timeline, &["shift+t"]),
     (Action::ToggleTerminal, &["ctrl+t"]),
+    (Action::DiskMap, &["shift+m"]),
+    (Action::ToggleSizeBars, &["shift+s"]),
     (Action::NewTab, &["ctrl+n"]),
     (Action::CloseTab, &["ctrl+shift+w"]),
     (Action::NextTab, &["ctrl+tab"]),
