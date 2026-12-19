@@ -3,28 +3,34 @@
 //! an `eframe::App`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Context, Key, Modifiers, Order, Rect, Ui, UiBuilder, pos2, vec2};
 use ferrite_core::format::format_count;
 
 use crate::actions::Action;
 use crate::chrome::{self, Mode, Shell};
-use crate::explorer::{ColumnStatus, Explorer, VisibleRow, view};
+use crate::explorer::view::{self, DropZone};
+use crate::explorer::{ColumnRole, ColumnStatus, Explorer, VisibleRow};
 use crate::file_ops::{FileOps, Finished, Request};
+use crate::finder;
 use crate::hints::{self, HintInput};
 use crate::jump_view::{self, JumpView};
 use crate::keymap::Keymap;
 use crate::palette::{self, Outcome as PickerOutcome, Picker};
 use crate::path_edit::{self, PathEdit};
+use crate::prompt::{self, Prompt};
 use crate::rename_view::{self, RenameSession};
 use crate::search_view::{self, IndexStatus, SearchView};
+use crate::terminal::Terminal;
 use crate::theme;
 use crate::timeline_view::TimelineView;
 use crate::toast::Toasts;
 use crate::workers::{Command, Workers};
 use ferrite_core::frecency::Frecency;
+use ferrite_core::layout::{Axis, Node};
 use ferrite_core::ops::{Op, unique_destination};
+use ferrite_core::workspace::{TabLayout, Workspace, Workspaces};
 use ferrite_index::service::{IndexHandle, Response};
 
 /// Waiting for the letter after `m` or `'`.
@@ -48,6 +54,24 @@ struct HintMode {
     typed: String,
 }
 
+pub type PaneId = u32;
+
+/// A tab: a tree of panes and the one with focus.
+#[derive(Clone, Debug)]
+struct Tab {
+    root: Node<PaneId>,
+    focus: PaneId,
+}
+
+impl Tab {
+    fn single(pane: PaneId) -> Self {
+        Self {
+            root: Node::leaf(pane),
+            focus: pane,
+        }
+    }
+}
+
 fn now_secs() -> i64 {
     ferrite_index::service::now_secs()
 }
@@ -66,7 +90,25 @@ fn same_name(a: &str, b: &str) -> bool {
 }
 
 pub struct FerriteApp {
+    /// The focused pane of the active tab.
     pub explorer: Explorer,
+    /// Every other pane, of every tab.
+    panes: BTreeMap<PaneId, Explorer>,
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    next_pane: PaneId,
+    /// Each pane's drop zones from the last frame (drag between panes).
+    zones: Vec<(PaneId, Vec<DropZone>)>,
+    /// App-level jobs: file operations, path completion, saving state.
+    workers: Workers,
+    terminal: Option<Terminal>,
+    terminal_open: bool,
+    /// The next folder change is a pane switch, not a visit.
+    skip_visit: bool,
+    pub workspaces: Workspaces,
+    workspaces_file: Option<PathBuf>,
+    prompt: Option<Prompt>,
+    workspace_picker: Option<Picker<usize>>,
     pub keymap: Keymap,
     pub shell: Shell,
     pub toasts: Toasts,
@@ -108,6 +150,19 @@ impl FerriteApp {
     /// Like [`FerriteApp::new`] with prepared workers (tests use a fake trash).
     pub fn with_workers(workers: Workers, start: PathBuf, home: Option<PathBuf>) -> Self {
         Self {
+            panes: BTreeMap::new(),
+            tabs: vec![Tab::single(0)],
+            active_tab: 0,
+            next_pane: 1,
+            zones: Vec::new(),
+            terminal: None,
+            terminal_open: false,
+            skip_visit: false,
+            workspaces: Workspaces::default(),
+            workspaces_file: None,
+            prompt: None,
+            workspace_picker: None,
+            workers: workers.sibling(),
             explorer: Explorer::new(workers, start),
             keymap: Keymap::default(),
             shell: Shell::default(),
@@ -147,6 +202,12 @@ impl FerriteApp {
         self.frecency_file = file;
     }
 
+    /// Uses saved workspaces (loaded at startup), saving changes to `file`.
+    pub fn set_workspaces(&mut self, workspaces: Workspaces, file: Option<PathBuf>) {
+        self.workspaces = workspaces;
+        self.workspaces_file = file;
+    }
+
     /// Writes state that is saved lazily. Called on exit (blocking is fine).
     pub fn save_now(&mut self) {
         if let (true, Some(file)) = (self.frecency_dirty, &self.frecency_file) {
@@ -167,11 +228,7 @@ impl FerriteApp {
         }
         if let Some(path) = self.frecency_file.clone() {
             let bytes = self.frecency.to_toml().into_bytes();
-            drop(
-                self.explorer
-                    .workers_mut()
-                    .submit(Command::WriteFile { path, bytes }),
-            );
+            drop(self.workers.submit(Command::WriteFile { path, bytes }));
         }
         self.frecency_dirty = false;
         self.frecency_saved_at = time;
@@ -199,22 +256,30 @@ impl FerriteApp {
             self.dispatch(Action::EditPath);
         }
         match layout.tab_clicked {
-            Some(0) => self.timeline_active = false,
+            Some(i) if i < self.tabs.len() => {
+                self.timeline_active = false;
+                self.switch_tab(i);
+            }
             Some(_) => self.timeline_active = self.timeline.is_some(),
             None => {}
         }
         self.path_bar(ui, layout.path_bar);
 
+        let (panes_rect, terminal_rect) = self.split_body(layout.body);
         let mut body = ui.new_child(UiBuilder::new().max_rect(layout.body));
         body.set_clip_rect(layout.body);
         if let (true, Some(timeline)) = (self.timeline_active, &mut self.timeline) {
-            if let Some(path) = timeline.ui(&mut body, layout.body, self.home.as_deref()) {
+            if let Some(path) = timeline.ui(&mut body, panes_rect, self.home.as_deref()) {
                 self.timeline_active = false;
                 self.explorer.reveal(&path);
             }
         } else {
-            view::show(&mut body, &mut self.explorer);
-            self.rename_ui(&mut body, layout.body);
+            let active = self.draw_panes(&mut body, panes_rect);
+            self.rename_ui(&mut body, active);
+        }
+        if let (Some(rect), Some(term)) = (terminal_rect, &mut self.terminal) {
+            let mut area = body.new_child(UiBuilder::new().max_rect(rect));
+            term.ui(&mut area, rect);
         }
         self.paint_hints(&ctx);
         chrome::end(ui, &layout);
@@ -222,13 +287,21 @@ impl FerriteApp {
         self.palette_ui(&ctx, ui.max_rect());
         self.search_ui(&ctx, ui.max_rect());
         self.jump_ui(&ctx, ui.max_rect());
+        self.workspace_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.toasts.show(&ctx, layout.body);
     }
 
     /// Applies worker results and starts queued file operations.
     fn pump(&mut self) {
-        for event in self.explorer.poll() {
+        let mut events = self.explorer.poll();
+        for pane in self.panes.values_mut() {
+            events.extend(pane.poll());
+        }
+        while let Some(event) = self.workers.try_recv() {
+            events.push(event);
+        }
+        for event in events {
             let event = match self.file_ops.handle(event) {
                 Ok(done) => {
                     self.finished(done, true);
@@ -240,17 +313,42 @@ impl FerriteApp {
                 let _ = edit.handle(event);
             }
         }
-        if let Some(drop) = self.explorer.take_drop() {
+        let drops = std::iter::once(&mut self.explorer)
+            .chain(self.panes.values_mut())
+            .filter_map(Explorer::take_drop)
+            .collect::<Vec<_>>();
+        for drop in drops {
             self.file_ops.request(Request::Transfer {
                 sources: drop.paths,
                 dest: drop.dest,
                 copy: drop.copy,
             });
         }
-        if let Some(done) = self.file_ops.pump(self.explorer.workers_mut()) {
+        if let Some(done) = self.file_ops.pump(&mut self.workers) {
             self.finished(done, false);
         }
         self.pump_index();
+        self.pump_terminal();
+    }
+
+    /// Two-way folder sync: the shell's `cd` moves the explorer, and the
+    /// explorer's moves are sent to the shell.
+    fn pump_terminal(&mut self) {
+        let Some(term) = &mut self.terminal else {
+            return;
+        };
+        if let Some(dir) = term.pump()
+            && self.explorer.current.dir.as_ref() != Some(&dir)
+        {
+            self.explorer.navigate_to(dir, None);
+        }
+        if term.exited {
+            self.terminal = None;
+            self.terminal_open = false;
+            self.toasts.info("The terminal's shell exited");
+        } else if let Some(dir) = &self.explorer.current.dir {
+            term.follow(dir);
+        }
     }
 
     fn pump_index(&mut self) {
@@ -294,6 +392,9 @@ impl FerriteApp {
         if changed {
             self.explorer.exit_visual();
             self.explorer.refresh(done.select);
+            for pane in self.panes.values_mut() {
+                pane.refresh(None);
+            }
         }
     }
 
@@ -304,8 +405,27 @@ impl FerriteApp {
             || self.path_edit.is_some()
             || self.search.is_some()
             || self.jump.is_some()
+            || self.prompt.is_some()
+            || self.workspace_picker.is_some()
         {
             return; // they read their own keys while drawing
+        }
+        if let (true, Some(term)) = (self.terminal_open, &mut self.terminal)
+            && term.focused
+        {
+            // The shell gets every key but the terminal toggle.
+            let keep: Vec<(Key, Modifiers)> = self
+                .keymap
+                .bindings()
+                .iter()
+                .filter(|b| b.action == Action::ToggleTerminal)
+                .map(|b| (b.chord.key, b.chord.modifiers))
+                .collect();
+            term.handle_input(ctx, &keep);
+            for action in ctx.input_mut(|i| self.keymap.take_actions(i)) {
+                self.dispatch(action);
+            }
+            return;
         }
         if let Some(session) = &mut self.rename {
             let outcome = session.handle_input(ctx);
@@ -414,6 +534,21 @@ impl FerriteApp {
             }
             Action::FrecencyJump => self.jump = Some(JumpView::default()),
             Action::Timeline => self.open_timeline(),
+            Action::ToggleTerminal => self.toggle_terminal(),
+            Action::NewTab => self.new_tab(),
+            Action::CloseTab => self.close_tab(),
+            Action::NextTab => self.cycle_tab(1),
+            Action::PrevTab => self.cycle_tab(-1),
+            Action::SplitVertical => self.split(Axis::Vertical),
+            Action::SplitHorizontal => self.split(Axis::Horizontal),
+            Action::ClosePane => self.close_pane(),
+            Action::NextPane => self.cycle_pane(1),
+            Action::PrevPane => self.cycle_pane(-1),
+            Action::CopyToPane => self.transfer_to_pane(true),
+            Action::MoveToPane => self.transfer_to_pane(false),
+            Action::SaveWorkspace => self.prompt_workspace_name(),
+            Action::OpenWorkspace => self.open_workspace_picker(),
+            Action::Workspace(slot) => self.restore_slot(usize::from(slot)),
             other => self.explorer.perform(other),
         }
     }
@@ -549,8 +684,14 @@ impl FerriteApp {
         let Some(session) = &mut self.rename else {
             return;
         };
-        let col_w = view::column_width(body.width());
-        let rect = Rect::from_min_max(pos2(body.left() + 2.0 * col_w, body.top()), body.max);
+        let layout = view::columns_layout(body, true);
+        let left = layout
+            .columns
+            .iter()
+            .find(|(role, _)| *role == ColumnRole::Child)
+            .or(layout.columns.last())
+            .map_or(body.left(), |(_, rect)| rect.left());
+        let rect = Rect::from_min_max(pos2(left, body.top()), body.max);
         session.ui(ui, rect);
     }
 
@@ -659,7 +800,7 @@ impl FerriteApp {
         let Some(edit) = &mut self.path_edit else {
             return;
         };
-        let outcome = edit.ui(ui, bar, self.explorer.workers_mut(), self.home.as_deref());
+        let outcome = edit.ui(ui, bar, &mut self.workers, self.home.as_deref());
         match outcome {
             path_edit::Outcome::Editing => {}
             path_edit::Outcome::Cancel => self.path_edit = None,
@@ -750,12 +891,469 @@ impl FerriteApp {
         }
     }
 
+    // -- Tabs and panes ------------------------------------------------------
+
+    /// The panes' area and, when the terminal is open, the terminal's.
+    fn split_body(&self, body: Rect) -> (Rect, Option<Rect>) {
+        if !self.terminal_open || self.terminal.is_none() {
+            return (body, None);
+        }
+        let height = (body.height() * theme::TERMINAL_SHARE).clamp(
+            120.0_f32.min(body.height()),
+            (body.height() - 160.0).max(120.0),
+        );
+        let top = body.bottom() - height;
+        let panes = Rect::from_min_max(body.min, pos2(body.right(), top));
+        let term = Rect::from_min_max(pos2(body.left(), top), body.max);
+        (panes, Some(term))
+    }
+
+    fn pane(&self, id: PaneId) -> Option<&Explorer> {
+        if id == self.tabs[self.active_tab].focus {
+            Some(&self.explorer)
+        } else {
+            self.panes.get(&id)
+        }
+    }
+
+    fn pane_dir(&self, id: PaneId) -> Option<PathBuf> {
+        self.pane(id).and_then(|ex| ex.current.dir.clone())
+    }
+
+    fn dir_label(&self, dir: Option<&Path>) -> String {
+        dir.map(|d| ferrite_core::paths::breadcrumb(d, self.home.as_deref()))
+            .and_then(|crumbs| crumbs.last().cloned())
+            .unwrap_or_default()
+    }
+
+    fn tab_title(&self, i: usize) -> String {
+        let tab = &self.tabs[i];
+        let name = self.dir_label(self.pane_dir(tab.focus).as_deref());
+        match tab.root.leaves().len() {
+            1 => name,
+            n => format!("{name} +{}", n - 1),
+        }
+    }
+
+    /// Draws the active tab's panes; returns the focused pane's body.
+    fn draw_panes(&mut self, ui: &mut Ui, area: Rect) -> Rect {
+        let tab = &self.tabs[self.active_tab];
+        let focus = tab.focus;
+        let multi = tab.root.leaves().len() > 1;
+        let gap = if multi { theme::PANE_GAP } else { 0.0 };
+        let placed = tab
+            .root
+            .layout([area.left(), area.top(), area.width(), area.height()], gap);
+        let pressed = ui.input(|i| {
+            i.pointer
+                .primary_pressed()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        });
+        let mut zones = Vec::new();
+        let mut clicked = None;
+        let mut active = area;
+        for (id, [x, y, w, h]) in placed {
+            let rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
+            let body = if multi {
+                let label = match self.pane_dir(id) {
+                    Some(dir) => finder::tilde(&dir.to_string_lossy(), self.home.as_deref()),
+                    None => String::new(),
+                };
+                pane_header(ui, rect, &label, id == focus);
+                rect.with_min_y(rect.top() + theme::PANE_HEADER_HEIGHT)
+            } else {
+                rect
+            };
+            let others: Vec<DropZone> = self
+                .zones
+                .iter()
+                .filter(|(pane, _)| *pane != id)
+                .flat_map(|(_, z)| z.iter().cloned())
+                .collect();
+            let ex = if id == focus {
+                &mut self.explorer
+            } else {
+                match self.panes.get_mut(&id) {
+                    Some(ex) => ex,
+                    None => continue,
+                }
+            };
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("ferrite_pane", id))
+                    .max_rect(body),
+            );
+            child.set_clip_rect(body.intersect(ui.clip_rect()));
+            zones.push((id, view::show(&mut child, ex, &others)));
+            if id == focus {
+                active = body;
+            }
+            if pressed.is_some_and(|p| rect.contains(p)) {
+                clicked = Some(id);
+            }
+            if multi {
+                let (stroke, color) = if id == focus {
+                    (1.5, theme::EMBER)
+                } else {
+                    (1.0, theme::with_opacity(theme::TEXT, 0.08))
+                };
+                ui.painter().rect_stroke(
+                    rect,
+                    theme::CHIP_RADIUS,
+                    egui::Stroke::new(stroke, color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        self.zones = zones;
+        if let Some(id) = clicked {
+            self.focus_pane(id);
+        }
+        active
+    }
+
+    /// Makes `pane` of tab `tab` the focused explorer.
+    fn activate(&mut self, tab: usize, pane: PaneId) {
+        let current = self.tabs[self.active_tab].focus;
+        if (tab, pane) == (self.active_tab, current) {
+            return;
+        }
+        let Some(next) = self.panes.remove(&pane) else {
+            return;
+        };
+        let previous = std::mem::replace(&mut self.explorer, next);
+        self.panes.insert(current, previous);
+        self.active_tab = tab;
+        self.tabs[tab].focus = pane;
+        self.after_switch();
+    }
+
+    /// Modes tied to the previous pane end; its folder is not a new visit.
+    fn after_switch(&mut self) {
+        self.rename = None;
+        self.hints = None;
+        self.pending = None;
+        self.skip_visit = true;
+        if let Some(term) = &mut self.terminal {
+            term.focused = false;
+        }
+    }
+
+    fn focus_pane(&mut self, pane: PaneId) {
+        if self.rename.is_none() {
+            self.activate(self.active_tab, pane);
+        }
+    }
+
+    fn switch_tab(&mut self, tab: usize) {
+        if let Some(focus) = self.tabs.get(tab).map(|t| t.focus) {
+            self.activate(tab, focus);
+        }
+    }
+
+    fn new_explorer(&self, dir: PathBuf) -> Explorer {
+        Explorer::new(self.workers.sibling(), dir)
+    }
+
+    fn start_dir(&self) -> PathBuf {
+        self.explorer
+            .current
+            .dir
+            .clone()
+            .or_else(|| self.home.clone())
+            .unwrap_or_default()
+    }
+
+    fn new_tab(&mut self) {
+        let id = self.next_pane;
+        self.next_pane += 1;
+        let ex = self.new_explorer(self.start_dir());
+        self.panes.insert(id, ex);
+        self.tabs.push(Tab::single(id));
+        self.timeline_active = false;
+        self.activate(self.tabs.len() - 1, id);
+    }
+
+    fn close_tab(&mut self) {
+        if self.tabs.len() == 1 {
+            self.toasts.error("This is the last tab");
+            return;
+        }
+        let closing = self.tabs.remove(self.active_tab);
+        for id in closing.root.leaves() {
+            self.panes.remove(&id);
+        }
+        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        let focus = self.tabs[self.active_tab].focus;
+        if let Some(ex) = self.panes.remove(&focus) {
+            self.explorer = ex;
+        }
+        self.after_switch();
+    }
+
+    fn cycle_tab(&mut self, step: isize) {
+        self.timeline_active = false;
+        let n = self.tabs.len() as isize;
+        self.switch_tab((self.active_tab as isize + step).rem_euclid(n) as usize);
+    }
+
+    fn split(&mut self, axis: Axis) {
+        let id = self.next_pane;
+        self.next_pane += 1;
+        let ex = self.new_explorer(self.start_dir());
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.root.split(&tab.focus, axis, id) {
+            self.panes.insert(id, ex);
+            self.timeline_active = false;
+            self.activate(self.active_tab, id);
+        }
+    }
+
+    fn close_pane(&mut self) {
+        let tab = &mut self.tabs[self.active_tab];
+        let leaves = tab.root.leaves();
+        if leaves.len() == 1 {
+            if self.tabs.len() > 1 {
+                self.close_tab();
+            } else {
+                self.toasts.error("This is the last pane");
+            }
+            return;
+        }
+        let at = leaves.iter().position(|&p| p == tab.focus).unwrap_or(0);
+        let next = if at + 1 < leaves.len() {
+            leaves[at + 1]
+        } else {
+            leaves[at - 1]
+        };
+        tab.root.remove(&tab.focus);
+        tab.focus = next;
+        if let Some(ex) = self.panes.remove(&next) {
+            self.explorer = ex;
+        }
+        self.after_switch();
+    }
+
+    /// The pane after the focused one in the active tab, if split.
+    fn other_pane(&self, step: isize) -> Option<PaneId> {
+        let tab = &self.tabs[self.active_tab];
+        let leaves = tab.root.leaves();
+        if leaves.len() < 2 {
+            return None;
+        }
+        let at = leaves.iter().position(|&p| p == tab.focus).unwrap_or(0) as isize;
+        Some(leaves[(at + step).rem_euclid(leaves.len() as isize) as usize])
+    }
+
+    fn cycle_pane(&mut self, step: isize) {
+        if let Some(pane) = self.other_pane(step) {
+            self.focus_pane(pane);
+        }
+    }
+
+    /// Dual-pane copy/move: the targets go to the next pane's folder.
+    fn transfer_to_pane(&mut self, copy: bool) {
+        let Some(dest) = self.other_pane(1).and_then(|p| self.pane_dir(p)) else {
+            self.toasts
+                .error("There is no other pane: split with Ctrl+\\ first");
+            return;
+        };
+        let sources = self.explorer.targets();
+        if sources.is_empty() {
+            return;
+        }
+        self.explorer.exit_visual();
+        self.file_ops.request(Request::Transfer {
+            sources,
+            dest,
+            copy,
+        });
+    }
+
+    // -- Terminal ------------------------------------------------------------
+
+    /// Ctrl+T: open and focus the terminal; again to close it. When it is
+    /// open but the explorer has focus, Ctrl+T focuses it.
+    fn toggle_terminal(&mut self) {
+        match (&mut self.terminal, self.terminal_open) {
+            (Some(term), true) if term.focused => {
+                term.focused = false;
+                self.terminal_open = false;
+            }
+            (Some(term), _) => {
+                term.focused = true;
+                self.terminal_open = true;
+            }
+            (None, _) => {
+                let dir = self.start_dir();
+                let waker = self.workers.waker();
+                match Terminal::spawn(&dir, move || waker()) {
+                    Ok(term) => {
+                        self.terminal = Some(term);
+                        self.terminal_open = true;
+                    }
+                    Err(err) => self
+                        .toasts
+                        .error(format!("Could not start the terminal: {err}")),
+                }
+            }
+        }
+    }
+
+    // -- Workspaces ----------------------------------------------------------
+
+    /// The current tabs and panes as a workspace named `name`.
+    pub fn snapshot(&self, name: &str) -> Workspace {
+        let fallback = self.start_dir();
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let panes = tab.root.map(&mut |&id| {
+                    self.pane_dir(id)
+                        .unwrap_or_else(|| fallback.clone())
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                let focus = tab
+                    .root
+                    .leaves()
+                    .iter()
+                    .position(|&p| p == tab.focus)
+                    .unwrap_or(0);
+                TabLayout { panes, focus }
+            })
+            .collect();
+        Workspace {
+            name: name.to_owned(),
+            tabs,
+            active_tab: self.active_tab,
+        }
+    }
+
+    /// Replaces all tabs and panes with `workspace`'s.
+    pub fn restore(&mut self, workspace: &Workspace) {
+        let mut panes = BTreeMap::new();
+        let mut tabs = Vec::new();
+        let mut next = self.next_pane;
+        for layout in &workspace.tabs {
+            let root = layout.panes.map(&mut |path: &String| {
+                let id = next;
+                next += 1;
+                panes.insert(
+                    id,
+                    Explorer::new(self.workers.sibling(), PathBuf::from(path)),
+                );
+                id
+            });
+            let leaves = root.leaves();
+            let focus = *leaves.get(layout.focus).unwrap_or(&leaves[0]);
+            tabs.push(Tab { root, focus });
+        }
+        if tabs.is_empty() {
+            return;
+        }
+        self.next_pane = next;
+        self.active_tab = workspace.active_tab.min(tabs.len() - 1);
+        if let Some(ex) = panes.remove(&tabs[self.active_tab].focus) {
+            self.explorer = ex;
+        }
+        self.panes = panes;
+        self.tabs = tabs;
+        self.zones.clear();
+        self.timeline_active = false;
+        self.after_switch();
+        self.skip_visit = false;
+    }
+
+    fn restore_slot(&mut self, slot: usize) {
+        match self.workspaces.slot(slot).cloned() {
+            Some(workspace) => {
+                self.restore(&workspace);
+                self.toasts.info(format!(
+                    "Restored workspace \u{201c}{}\u{201d}",
+                    workspace.name
+                ));
+            }
+            None => self.toasts.error(format!(
+                "No workspace in slot {slot}: save one with Ctrl+Shift+S"
+            )),
+        }
+    }
+
+    fn prompt_workspace_name(&mut self) {
+        let name = format!("Workspace {}", self.workspaces.list.len() + 1);
+        self.prompt = Some(Prompt::new(
+            "Name this workspace…",
+            name,
+            "Enter saves the tabs and panes · a known name is replaced".to_owned(),
+        ));
+    }
+
+    /// Saves the current layout as `name` and writes `workspaces.toml`.
+    pub fn save_workspace(&mut self, name: &str) {
+        let slot = self.workspaces.save(self.snapshot(name));
+        let key = if slot <= 9 {
+            format!(" (Ctrl+{slot})")
+        } else {
+            String::new()
+        };
+        self.toasts
+            .info(format!("Saved workspace \u{201c}{name}\u{201d}{key}"));
+        if let Some(path) = self.workspaces_file.clone() {
+            let bytes = self.workspaces.to_toml().into_bytes();
+            drop(self.workers.submit(Command::WriteFile { path, bytes }));
+        }
+    }
+
+    fn open_workspace_picker(&mut self) {
+        if self.workspaces.list.is_empty() {
+            self.toasts
+                .error("No saved workspaces yet: save one with Ctrl+Shift+S");
+            return;
+        }
+        self.workspace_picker = Some(Picker::new("Open a workspace…"));
+    }
+
+    fn workspace_ui(&mut self, ctx: &Context, screen: Rect) {
+        if let Some(prompt) = &mut self.prompt {
+            match prompt.ui(ctx, screen) {
+                prompt::Outcome::Open => {}
+                prompt::Outcome::Close => self.prompt = None,
+                prompt::Outcome::Submit(name) => {
+                    self.prompt = None;
+                    self.save_workspace(&name);
+                }
+            }
+        }
+        let Some(picker) = &mut self.workspace_picker else {
+            return;
+        };
+        let items: Vec<(usize, String)> = self
+            .workspaces
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (i + 1, w.name.clone()))
+            .collect();
+        let detail = |slot: &usize| (*slot <= 9).then(|| format!("Ctrl+{slot}"));
+        match picker.ui(ctx, screen, &items, detail) {
+            PickerOutcome::Open => {}
+            PickerOutcome::Close => self.workspace_picker = None,
+            PickerOutcome::Run(slot) => {
+                self.workspace_picker = None;
+                self.restore_slot(slot);
+            }
+        }
+    }
+
     /// Mirrors state into the title, path and status bars.
     fn sync_shell(&mut self) {
         let current = &self.explorer.current;
         if current.dir != self.shown_dir {
             self.shown_dir = current.dir.clone();
-            if let Some(dir) = &current.dir {
+            if let (false, Some(dir)) = (std::mem::take(&mut self.skip_visit), &current.dir) {
                 self.frecency.visit(&dir.to_string_lossy(), now_secs());
                 self.frecency_dirty = true;
             }
@@ -764,14 +1362,17 @@ impl FerriteApp {
                 .as_deref()
                 .map(|d| ferrite_core::paths::breadcrumb(d, self.home.as_deref()))
                 .unwrap_or_default();
-            self.shell.tabs = vec![crumbs.last().cloned().unwrap_or_default()];
             self.shell.breadcrumb = crumbs;
         }
-        self.shell.tabs.truncate(1);
+        self.shell.tabs = (0..self.tabs.len()).map(|i| self.tab_title(i)).collect();
         if self.timeline.is_some() {
             self.shell.tabs.push("Timeline".to_owned());
         }
-        self.shell.active_tab = usize::from(self.timeline_active && self.timeline.is_some());
+        self.shell.active_tab = if self.timeline_active && self.timeline.is_some() {
+            self.tabs.len()
+        } else {
+            self.active_tab
+        };
         self.shell.mode = if self.explorer.is_visual() {
             Mode::Visual
         } else {
@@ -813,7 +1414,8 @@ impl FerriteApp {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             self.pump();
-            if !self.explorer.is_busy() && !self.file_ops.is_busy() {
+            let panes_busy = self.panes.values().any(Explorer::is_busy);
+            if !self.explorer.is_busy() && !panes_busy && !self.file_ops.is_busy() {
                 break;
             }
             assert!(std::time::Instant::now() < deadline);
@@ -822,9 +1424,43 @@ impl FerriteApp {
     }
 }
 
+/// The strip above a split pane: its folder, in ember when focused.
+fn pane_header(ui: &Ui, rect: Rect, label: &str, focused: bool) {
+    let header = Rect::from_min_size(rect.min, vec2(rect.width(), theme::PANE_HEADER_HEIGHT));
+    let painter = ui.painter();
+    painter.rect_filled(
+        header,
+        egui::CornerRadius {
+            nw: theme::CHIP_RADIUS,
+            ne: theme::CHIP_RADIUS,
+            sw: 0,
+            se: 0,
+        },
+        theme::BAR,
+    );
+    let color = if focused {
+        theme::EMBER
+    } else {
+        theme::text_dim()
+    };
+    let job = view::single_line(
+        label.to_owned(),
+        theme::mono_font(theme::STATUS_FONT_SIZE),
+        color,
+        header.width() - 24.0,
+    );
+    let galley = painter.layout_job(job);
+    let pos = pos2(
+        header.left() + 12.0,
+        header.center().y - galley.size().y / 2.0,
+    );
+    painter.galley(pos, galley, color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal;
     use std::fs;
 
     fn tree() -> tempfile::TempDir {
@@ -1082,5 +1718,172 @@ mod tests {
         frame(&mut app);
         frame(&mut app);
         assert!(app.jump.is_some());
+    }
+
+    fn dir_of(app: &FerriteApp) -> PathBuf {
+        app.explorer.current.dir.clone().unwrap()
+    }
+
+    #[test]
+    fn panes_split_focus_and_close() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::SplitVertical);
+        app.settle();
+        assert_eq!(app.tabs[0].root.leaves().len(), 2);
+        assert_eq!(app.panes.len(), 1, "the other pane is stashed");
+        app.explorer.navigate_to(tmp.path().join("alpha"), None);
+        app.settle();
+        app.dispatch(Action::NextPane);
+        assert_eq!(dir_of(&app), tmp.path());
+        app.dispatch(Action::PrevPane);
+        assert_eq!(dir_of(&app), tmp.path().join("alpha"));
+
+        app.dispatch(Action::SplitHorizontal);
+        app.settle();
+        assert_eq!(app.tabs[0].root.leaves().len(), 3);
+        app.dispatch(Action::ClosePane);
+        app.dispatch(Action::ClosePane);
+        assert_eq!(app.tabs[0].root.leaves().len(), 1);
+        assert!(app.panes.is_empty());
+        app.dispatch(Action::ClosePane);
+        assert_eq!(app.tabs[0].root.leaves().len(), 1, "last pane stays");
+    }
+
+    #[test]
+    fn tabs_open_cycle_and_close() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::NewTab);
+        app.settle();
+        app.explorer.navigate_to(tmp.path().join("beta"), None);
+        app.settle();
+        app.sync_shell();
+        assert_eq!(app.shell.tabs.len(), 2);
+        assert_eq!(app.shell.active_tab, 1);
+        assert_eq!(app.shell.tabs[1], "beta");
+        app.dispatch(Action::NextTab);
+        assert_eq!(dir_of(&app), tmp.path());
+        app.dispatch(Action::PrevTab);
+        assert_eq!(dir_of(&app), tmp.path().join("beta"));
+        app.dispatch(Action::CloseTab);
+        assert_eq!(
+            (app.tabs.len(), dir_of(&app)),
+            (1, tmp.path().to_path_buf())
+        );
+        app.dispatch(Action::CloseTab);
+        assert_eq!(app.tabs.len(), 1, "last tab stays");
+    }
+
+    #[test]
+    fn copy_and_move_to_the_other_pane() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        app.dispatch(Action::SplitVertical);
+        app.settle();
+        app.explorer.navigate_to(tmp.path().join("alpha"), None);
+        app.settle();
+        app.dispatch(Action::PrevPane);
+        app.explorer.perform(Action::Last); // readme.md
+        app.dispatch(Action::CopyToPane);
+        app.settle();
+        assert!(tmp.path().join("alpha/readme.md").exists());
+        assert!(tmp.path().join("readme.md").exists());
+        assert!(
+            app.panes
+                .values()
+                .any(|p| p.current.entries.iter().any(|e| e.name == "readme.md")),
+            "the other pane refreshed"
+        );
+        app.explorer.perform(Action::First); // alpha... pick beta
+        app.explorer.perform(Action::MoveDown);
+        app.dispatch(Action::MoveToPane);
+        app.settle();
+        assert!(tmp.path().join("alpha/beta").is_dir());
+        assert!(!tmp.path().join("beta").exists());
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(tmp.path().join("beta").is_dir());
+    }
+
+    #[test]
+    fn workspaces_save_and_restore_layouts() {
+        let tmp = tree();
+        let cfg = tempfile::tempdir().unwrap();
+        let mut app = app_at(tmp.path());
+        let file = cfg.path().join("workspaces.toml");
+        app.set_workspaces(Workspaces::default(), Some(file.clone()));
+        app.dispatch(Action::SplitVertical);
+        app.settle();
+        app.explorer.navigate_to(tmp.path().join("alpha"), None);
+        app.settle();
+        app.dispatch(Action::NewTab);
+        app.settle();
+        app.save_workspace("Work");
+        pump_until(&mut app, |_| file.exists());
+        let saved = Workspaces::from_toml(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved.list[0].tabs.len(), 2);
+
+        app.dispatch(Action::CloseTab);
+        app.dispatch(Action::ClosePane);
+        assert_eq!((app.tabs.len(), app.panes.len()), (1, 0));
+        app.dispatch(Action::Workspace(1));
+        app.settle();
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.tabs[0].root.leaves().len(), 2);
+        app.dispatch(Action::PrevTab);
+        assert_eq!(dir_of(&app), tmp.path().join("alpha"));
+        app.dispatch(Action::Workspace(5));
+        assert_eq!(app.tabs.len(), 2, "an empty slot changes nothing");
+    }
+
+    #[test]
+    fn renders_split_panes() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::SplitVertical);
+        app.dispatch(Action::SplitHorizontal);
+        app.settle();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let _ = ctx.run_ui(input.clone(), |ui| app.ui(ui));
+        }
+        assert_eq!(app.zones.len(), 3);
+        assert!(app.zones.iter().all(|(_, z)| !z.is_empty()));
+        app.dispatch(Action::SaveWorkspace);
+        let _ = ctx.run_ui(input.clone(), |ui| app.ui(ui));
+        assert!(app.prompt.is_some());
+    }
+
+    #[test]
+    fn terminal_and_explorer_follow_each_other() {
+        let tmp = tree();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = PathBuf::from(
+            root.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_owned(),
+        );
+        let mut app = app_at(&root);
+        app.dispatch(Action::ToggleTerminal);
+        assert!(app.terminal_open && app.terminal.is_some());
+        app.explorer.navigate_to(root.join("alpha"), None);
+        pump_until(&mut app, |a| {
+            a.terminal.as_ref().unwrap().cwd.as_deref() == Some(&root.join("alpha"))
+        });
+        app.terminal
+            .as_ref()
+            .unwrap()
+            .send(terminal::cd_command(&root.join("beta")));
+        pump_until(&mut app, |a| {
+            a.explorer.current.dir.as_deref() == Some(&root.join("beta"))
+        });
+        app.dispatch(Action::ToggleTerminal);
+        assert!(!app.terminal_open, "focused terminal closes on Ctrl+T");
     }
 }

@@ -222,6 +222,10 @@ pub enum ColumnRole {
     Child,
 }
 
+impl ColumnRole {
+    pub const ALL: [ColumnRole; 3] = [ColumnRole::Parent, ColumnRole::Current, ColumnRole::Child];
+}
+
 /// A row drawn in the last frame (for hint labels).
 #[derive(Clone, Copy, Debug)]
 pub struct VisibleRow {
@@ -763,7 +767,9 @@ mod tests {
             ex.settle();
             assert!(ex.preview.as_ref().unwrap().content.is_some());
             for _ in 0..2 {
-                let _ = ctx.run_ui(input.clone(), |ui| view::show(ui, &mut ex));
+                let _ = ctx.run_ui(input.clone(), |ui| {
+                    view::show(ui, &mut ex, &[]);
+                });
             }
         }
         // The image got a texture, which the cache keeps.

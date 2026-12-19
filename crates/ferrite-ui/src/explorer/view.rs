@@ -17,24 +17,79 @@ use super::{
 };
 use crate::theme;
 
-/// Draws the explorer into the body area and applies mouse input.
-pub fn show(ui: &mut Ui, ex: &mut Explorer) {
+/// A place another pane can drop dragged files: a folder row or a column.
+#[derive(Clone, Debug)]
+pub struct DropZone {
+    pub rect: Rect,
+    pub dir: PathBuf,
+    /// A folder row (highlighted as the target) rather than a whole column.
+    pub row: bool,
+}
+
+/// Where the columns and the preview go in a body of a given size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnsLayout {
+    pub columns: Vec<(ColumnRole, Rect)>,
+    pub preview: Option<Rect>,
+}
+
+/// Lays out the columns: three of up to 310 px plus the preview when there
+/// is room; narrower panes drop the preview, then the parent, then the
+/// child column.
+pub fn columns_layout(body: Rect, show_preview: bool) -> ColumnsLayout {
+    let w = body.width();
+    let min = theme::MIN_COLUMN_WIDTH;
+    let preview_room = if show_preview {
+        theme::MIN_PREVIEW_WIDTH
+    } else {
+        0.0
+    };
+    let (roles, preview): (&[ColumnRole], bool) = if w >= 3.0 * min + preview_room {
+        (&ColumnRole::ALL, show_preview)
+    } else if w >= 3.0 * min {
+        (&ColumnRole::ALL, false)
+    } else if w >= 2.0 * min {
+        (&[ColumnRole::Current, ColumnRole::Child], false)
+    } else {
+        (&[ColumnRole::Current], false)
+    };
+    let n = roles.len() as f32;
+    let col_w = if preview {
+        ((w - theme::MIN_PREVIEW_WIDTH) / n).clamp(min, theme::COLUMN_WIDTH)
+    } else if show_preview || roles.len() < 3 {
+        w / n
+    } else {
+        (w / n).min(theme::COLUMN_WIDTH)
+    };
+    let columns = roles
+        .iter()
+        .enumerate()
+        .map(|(i, role)| {
+            let rect = Rect::from_min_size(
+                pos2(body.left() + i as f32 * col_w, body.top()),
+                vec2(col_w, body.height()),
+            );
+            (*role, rect)
+        })
+        .collect();
+    let preview =
+        preview.then(|| Rect::from_min_max(pos2(body.left() + n * col_w, body.top()), body.max));
+    ColumnsLayout { columns, preview }
+}
+
+/// Draws the explorer into the body area and applies mouse input. `others`
+/// are drop zones of the other panes (from the last frame), so files can be
+/// dragged between panes. Returns this pane's drop zones.
+pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone> {
     let body = ui.max_rect();
-    let col_w = column_width(body.width());
+    let layout = columns_layout(body, ex.show_preview);
     let mut click = None;
     let mut drag_start = None;
     let mut columns = Vec::new();
     ex.visible.clear();
     let visual = ex.visual_range();
 
-    for (i, role) in [ColumnRole::Parent, ColumnRole::Current, ColumnRole::Child]
-        .into_iter()
-        .enumerate()
-    {
-        let rect = Rect::from_min_size(
-            pos2(body.left() + i as f32 * col_w, body.top()),
-            vec2(col_w, body.height()),
-        );
+    for &(role, rect) in &layout.columns {
         let column = match role {
             ColumnRole::Parent => &mut ex.parent,
             ColumnRole::Current => &mut ex.current,
@@ -70,12 +125,14 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer) {
             });
         }
     }
+    let mut zones = drop_zones(ex, &columns);
     if ex.drag.is_some() {
-        drag_and_drop(ui, ex, &columns);
+        zones.extend(others.iter().cloned());
+        drag_and_drop(ui, ex, &zones);
+        zones = drop_zones(ex, &columns);
     }
 
-    if ex.show_preview {
-        let preview = Rect::from_min_max(pos2(body.left() + 3.0 * col_w, body.top()), body.max);
+    if let Some(preview) = layout.preview {
         super::preview_view::show(ui, preview, ex);
     }
 
@@ -88,13 +145,33 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer) {
             ex.open();
         }
     }
+    zones
 }
 
-/// Column width for a body of `width`: the design's 310 px when there is room,
-/// shrinking (down to a minimum) to keep the preview pane usable.
-pub fn column_width(width: f32) -> f32 {
-    let fit = (width - theme::MIN_PREVIEW_WIDTH) / 3.0;
-    fit.clamp(theme::MIN_COLUMN_WIDTH, theme::COLUMN_WIDTH)
+/// Folder rows first (they win over the column behind them), then columns.
+fn drop_zones(ex: &Explorer, columns: &[(Rect, Option<PathBuf>)]) -> Vec<DropZone> {
+    let rows = ex.visible.iter().filter(|r| r.is_dir).filter_map(|row| {
+        let column = match row.role {
+            ColumnRole::Parent => &ex.parent,
+            ColumnRole::Current => &ex.current,
+            ColumnRole::Child => &ex.child,
+        };
+        let dir = column.dir.as_ref()?;
+        let entry = column.entries.get(row.index)?;
+        Some(DropZone {
+            rect: row.rect,
+            dir: dir.join(&entry.name),
+            row: true,
+        })
+    });
+    let cols = columns.iter().filter_map(|(rect, dir)| {
+        Some(DropZone {
+            rect: *rect,
+            dir: dir.clone()?,
+            row: false,
+        })
+    });
+    rows.chain(cols).collect()
 }
 
 /// One column. Returns `(row, double_clicked)` when a row was clicked.
@@ -254,48 +331,31 @@ fn row(
     (rect, click, response.drag_started())
 }
 
-/// Drop target under `pointer`: a folder row, else the column's folder.
-fn drop_target(
-    ex: &Explorer,
-    columns: &[(Rect, Option<PathBuf>)],
-    pointer: Pos2,
-) -> Option<(PathBuf, Option<Rect>)> {
-    if let Some(row) = ex
-        .visible
-        .iter()
-        .find(|r| r.is_dir && r.rect.contains(pointer))
-    {
-        let column = match row.role {
-            ColumnRole::Parent => &ex.parent,
-            ColumnRole::Current => &ex.current,
-            ColumnRole::Child => &ex.child,
-        };
-        if let (Some(dir), Some(entry)) = (&column.dir, column.entries.get(row.index)) {
-            return Some((dir.join(&entry.name), Some(row.rect)));
-        }
-    }
-    columns
-        .iter()
-        .find(|(rect, _)| rect.contains(pointer))
-        .and_then(|(_, dir)| dir.clone().map(|d| (d, None)))
+/// Drop target under `pointer`: rows come before columns in `zones`.
+fn drop_target(zones: &[DropZone], pointer: Pos2) -> Option<&DropZone> {
+    let rows = zones.iter().filter(|z| z.row);
+    let cols = zones.iter().filter(|z| !z.row);
+    rows.chain(cols).find(|z| z.rect.contains(pointer))
 }
 
 /// While dragging: highlight the target, draw a label by the pointer, and
 /// record the drop on release (Ctrl held = copy).
-fn drag_and_drop(ui: &Ui, ex: &mut Explorer, columns: &[(Rect, Option<PathBuf>)]) {
+fn drag_and_drop(ui: &Ui, ex: &mut Explorer, zones: &[DropZone]) {
     let ctx = ui.ctx().clone();
     let Some(pointer) = ctx.pointer_latest_pos() else {
         return;
     };
-    let target = drop_target(ex, columns, pointer);
+    let target = drop_target(zones, pointer);
     let copy = ctx.input(|i| i.modifiers.command);
     let layer = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
         egui::Id::new("ferrite_drag"),
     ));
 
-    if let Some((_, Some(row_rect))) = &target {
-        let pill = row_rect.shrink2(vec2(theme::ROW_PILL_INSET_X, theme::ROW_PILL_INSET_Y));
+    if let Some(zone) = target.filter(|z| z.row) {
+        let pill = zone
+            .rect
+            .shrink2(vec2(theme::ROW_PILL_INSET_X, theme::ROW_PILL_INSET_Y));
         layer.rect_stroke(
             pill,
             theme::ROW_RADIUS,
@@ -304,7 +364,7 @@ fn drag_and_drop(ui: &Ui, ex: &mut Explorer, columns: &[(Rect, Option<PathBuf>)]
         );
     }
     let Some(drag) = &mut ex.drag else { return };
-    drag.hover_dir = target.as_ref().map(|(d, _)| d.clone());
+    drag.hover_dir = target.map(|z| z.dir.clone());
     let what = match drag.paths.as_slice() {
         [one] => one
             .file_name()
@@ -336,8 +396,12 @@ fn drag_and_drop(ui: &Ui, ex: &mut Explorer, columns: &[(Rect, Option<PathBuf>)]
     if ctx.input(|i| i.pointer.any_released()) {
         let paths = std::mem::take(&mut drag.paths);
         ex.drag = None;
-        if let Some((dest, _)) = target {
-            ex.drop = Some(DropRequest { paths, dest, copy });
+        if let Some(zone) = target {
+            ex.drop = Some(DropRequest {
+                paths,
+                dest: zone.dir.clone(),
+                copy,
+            });
         }
     } else {
         ctx.request_repaint();
@@ -479,7 +543,9 @@ mod tests {
 
         let frame = |ex: &mut Explorer| {
             let start = Instant::now();
-            let out = ctx.run_ui(input.clone(), |ui| show(ui, ex));
+            let out = ctx.run_ui(input.clone(), |ui| {
+                show(ui, ex, &[]);
+            });
             let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
             start.elapsed()
         };
@@ -507,15 +573,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn columns_use_design_width_when_there_is_room() {
-        assert_eq!(column_width(1400.0), theme::COLUMN_WIDTH);
+    fn layout(width: f32, preview: bool) -> ColumnsLayout {
+        columns_layout(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 500.0)),
+            preview,
+        )
     }
 
     #[test]
-    fn columns_shrink_but_not_below_minimum() {
-        let w = column_width(900.0);
+    fn columns_use_design_width_when_there_is_room() {
+        let l = layout(1400.0, true);
+        assert_eq!(l.columns.len(), 3);
+        assert_eq!(l.columns[0].1.width(), theme::COLUMN_WIDTH);
+        assert_eq!(l.preview.unwrap().left(), 3.0 * theme::COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn narrow_panes_drop_preview_then_columns() {
+        let l = layout(900.0, true);
+        let w = l.columns[0].1.width();
         assert!((theme::MIN_COLUMN_WIDTH..theme::COLUMN_WIDTH).contains(&w));
-        assert_eq!(column_width(300.0), theme::MIN_COLUMN_WIDTH);
+        assert!(l.preview.is_some());
+
+        let l = layout(3.0 * theme::MIN_COLUMN_WIDTH + 10.0, true);
+        assert_eq!((l.columns.len(), l.preview), (3, None));
+        let l = layout(2.0 * theme::MIN_COLUMN_WIDTH + 10.0, true);
+        let roles: Vec<_> = l.columns.iter().map(|c| c.0).collect();
+        assert_eq!(roles, [ColumnRole::Current, ColumnRole::Child]);
+        let l = layout(200.0, true);
+        assert_eq!(l.columns.len(), 1);
+        assert_eq!(l.columns[0].1.width(), 200.0);
     }
 }

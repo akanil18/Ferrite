@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use ferrite_core::config;
 use ferrite_core::frecency::Frecency;
+use ferrite_core::workspace::Workspaces;
 use ferrite_index::crawl::CrawlOptions;
 use ferrite_index::service::IndexHandle;
 use ferrite_ui::app::FerriteApp;
@@ -39,8 +40,10 @@ fn main() -> eframe::Result {
             let index =
                 IndexHandle::start(CrawlOptions::new(roots), move || waker.request_repaint());
             app.set_index(index);
-            let (frecency, file) = load_frecency();
+            let (frecency, file) = load_state("frecency.toml", Frecency::from_toml);
             app.set_frecency(frecency, file);
+            let (workspaces, file) = load_state("workspaces.toml", Workspaces::from_toml);
+            app.set_workspaces(workspaces, file);
             if cfg!(debug_assertions)
                 && let Ok(ids) = std::env::var("FERRITE_ACTIONS")
             {
@@ -80,19 +83,25 @@ fn index_roots(home: Option<&PathBuf>, start: &std::path::Path) -> Vec<PathBuf> 
 
 /// Frecency from the config dir. Read once at startup, before the first
 /// frame, so it never blocks the UI loop.
-fn load_frecency() -> (Frecency, Option<PathBuf>) {
+/// Reads `name` from the config dir (startup only, before the first
+/// frame). A missing or broken file gives the default; the path is returned
+/// so the app can save there.
+fn load_state<T: Default, E: std::fmt::Display>(
+    name: &str,
+    parse: impl Fn(&str) -> Result<T, E>,
+) -> (T, Option<PathBuf>) {
     let dir = debug_env("CONFIG_DIR").or_else(config::config_dir);
-    let Some(file) = dir.map(|d| d.join("frecency.toml")) else {
-        return (Frecency::default(), None);
+    let Some(file) = dir.map(|d| d.join(name)) else {
+        return (T::default(), None);
     };
-    let frecency = match std::fs::read_to_string(&file) {
-        Ok(text) => Frecency::from_toml(&text).unwrap_or_else(|err| {
+    let value = match std::fs::read_to_string(&file) {
+        Ok(text) => parse(&text).unwrap_or_else(|err| {
             eprintln!("ferrite: ignoring {}: {err}", file.display());
-            Frecency::default()
+            T::default()
         }),
-        Err(_) => Frecency::default(),
+        Err(_) => T::default(),
     };
-    (frecency, Some(file))
+    (value, Some(file))
 }
 
 struct App(FerriteApp);

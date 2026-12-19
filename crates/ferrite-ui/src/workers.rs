@@ -86,6 +86,24 @@ impl Workers {
         self
     }
 
+    /// New workers with their own event channel, sharing the waker and trash
+    /// (one per pane, plus one for app-level jobs).
+    pub fn sibling(&self) -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Self {
+            tx,
+            rx,
+            waker: Arc::clone(&self.waker),
+            next_id: 0,
+            trash: Arc::clone(&self.trash),
+        }
+    }
+
+    /// The function that wakes the UI (shared with other background work).
+    pub fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        Arc::clone(&self.waker)
+    }
+
     /// Starts a job. Keep the handle for as long as the result is wanted.
     pub fn submit(&mut self, command: Command) -> JobHandle {
         self.next_id += 1;

@@ -259,8 +259,10 @@ mod tests {
     fn fuzzy_query_finds_actions() {
         let items = action_items(Action::ALL);
         let mut m = Matcher::new(Config::DEFAULT);
-        let r = filter("prev", &items, &mut m);
+        let r = filter("preview", &items, &mut m);
         assert_eq!(r[0].value, Action::TogglePreview);
+        let r = filter("split", &items, &mut m);
+        assert!(titles(&r).iter().any(|t| t.contains("vertically")));
         assert!(titles(&filter("zzzz", &items, &mut m)).is_empty());
         let r = filter("hint", &items, &mut m);
         assert_eq!(r[0].value, Action::HintJump);
