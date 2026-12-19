@@ -1,6 +1,7 @@
 //! File operations, undo log, paths, config and frecency. No GUI dependencies.
 
 pub mod config;
+pub mod config_watch;
 pub mod entry;
 pub mod format;
 pub mod frecency;
