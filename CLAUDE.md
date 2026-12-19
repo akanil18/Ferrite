@@ -156,7 +156,7 @@ All of these must be overridable in `keys.toml`.
 
 - [x] Phase 0: Workspace setup (eframe/egui pinned to 0.35, the newest release that supports Rust 1.92; frameless window with custom chrome)
 - [x] Phase 1: Core explorer (columns, preview, virtualized lists, theme). 100k-file folder: first rows after ~16 ms (release), ~0.2 ms CPU per frame. Test folder: `cargo run -p ferrite-core --release --example gen_big_folder -- <dir>`
-- [ ] Phase 2: Keyboard layer (palette, hints, path bar, vim modes, marks)
+- [x] Phase 2: Keyboard layer (palette, hints, path bar, vim modes, marks). Debug builds accept `FERRITE_ACTIONS=id,id` to run actions at startup (for scripted checks).
 - [ ] Phase 3: File operations + undo/redo + bulk rename
 - [ ] Phase 4: Index + search + frecency + timeline
 - [ ] Phase 5: Rich previews
