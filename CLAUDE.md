@@ -154,7 +154,7 @@ All of these must be overridable in `keys.toml`.
 
 ## 7. Status
 
-- [ ] Phase 0: Workspace setup
+- [x] Phase 0: Workspace setup (eframe/egui pinned to 0.35, the newest release that supports Rust 1.92; frameless window with custom chrome)
 - [ ] Phase 1: Core explorer (columns, preview, virtualized lists, theme)
 - [ ] Phase 2: Keyboard layer (palette, hints, path bar, vim modes, marks)
 - [ ] Phase 3: File operations + undo/redo + bulk rename
