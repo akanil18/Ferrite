@@ -9,8 +9,13 @@ use ferrite_core::entry::{Entry, EntryKind};
 use ferrite_core::format::{format_count, format_size};
 use ferrite_preview::text::Preview;
 
+use std::path::PathBuf;
+
+use egui::Pos2;
+
 use super::{
-    Column, ColumnRole, ColumnStatus, Explorer, FilePreview, VisibleRow, scroll_into_view,
+    Column, ColumnRole, ColumnStatus, Drag, DropRequest, Explorer, FilePreview, VisibleRow,
+    scroll_into_view,
 };
 use crate::theme;
 
@@ -19,6 +24,8 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer) {
     let body = ui.max_rect();
     let col_w = column_width(body.width());
     let mut click = None;
+    let mut drag_start = None;
+    let mut columns = Vec::new();
     ex.visible.clear();
     let visual = ex.visual_range();
 
@@ -40,11 +47,33 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer) {
         } else {
             None
         };
-        if let Some((index, double)) = column_view(ui, rect, column, role, range, &mut ex.visible) {
+        columns.push((rect, column.dir.clone()));
+        if let Some((index, double)) = column_view(
+            ui,
+            rect,
+            column,
+            role,
+            range,
+            &mut ex.visible,
+            &mut drag_start,
+        ) {
             click = Some((role, index, double));
         }
         ui.painter()
             .vline(rect.right(), rect.y_range(), theme::divider());
+    }
+
+    if let Some((role, index)) = drag_start {
+        let paths = ex.drag_paths(role, index);
+        if !paths.is_empty() {
+            ex.drag = Some(Drag {
+                paths,
+                hover_dir: None,
+            });
+        }
+    }
+    if ex.drag.is_some() {
+        drag_and_drop(ui, ex, &columns);
     }
 
     if ex.show_preview {
@@ -78,6 +107,7 @@ fn column_view(
     role: ColumnRole,
     visual: Option<std::ops::RangeInclusive<usize>>,
     visible: &mut Vec<VisibleRow>,
+    drag_start: &mut Option<(ColumnRole, usize)>,
 ) -> Option<(usize, bool)> {
     let mut ui = ui.new_child(UiBuilder::new().max_rect(rect));
     ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -111,12 +141,16 @@ fn column_view(
             } else {
                 RowStyle::Plain
             };
-            let (rect, click) = row(ui, &entries[i], style, role);
+            let (rect, click, dragged) = row(ui, &entries[i], style, role);
+            if dragged {
+                *drag_start = Some((role, i));
+            }
             if ui.clip_rect().contains(rect.center()) {
                 visible.push(VisibleRow {
                     role,
                     index: i,
                     rect,
+                    is_dir: entries[i].is_dir(),
                 });
             }
             if let Some(double) = click {
@@ -155,12 +189,18 @@ enum RowStyle {
     Plain,
 }
 
-/// One 52 px row. Returns its rect and `Some(double_clicked)` when clicked.
-fn row(ui: &mut Ui, entry: &Entry, style: RowStyle, role: ColumnRole) -> (Rect, Option<bool>) {
+/// One 52 px row. Returns its rect, `Some(double_clicked)` when clicked, and
+/// whether a drag started on it.
+fn row(
+    ui: &mut Ui,
+    entry: &Entry,
+    style: RowStyle,
+    role: ColumnRole,
+) -> (Rect, Option<bool>, bool) {
     let selected = style == RowStyle::Selected;
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::ROW_HEIGHT),
-        Sense::click(),
+        Sense::click_and_drag(),
     );
     let pill = rect.shrink2(vec2(theme::ROW_PILL_INSET_X, theme::ROW_PILL_INSET_Y));
     let painter = ui.painter();
@@ -213,7 +253,97 @@ fn row(ui: &mut Ui, entry: &Entry, style: RowStyle, role: ColumnRole) -> (Rect, 
     } else {
         None
     };
-    (rect, click)
+    (rect, click, response.drag_started())
+}
+
+/// Drop target under `pointer`: a folder row, else the column's folder.
+fn drop_target(
+    ex: &Explorer,
+    columns: &[(Rect, Option<PathBuf>)],
+    pointer: Pos2,
+) -> Option<(PathBuf, Option<Rect>)> {
+    if let Some(row) = ex
+        .visible
+        .iter()
+        .find(|r| r.is_dir && r.rect.contains(pointer))
+    {
+        let column = match row.role {
+            ColumnRole::Parent => &ex.parent,
+            ColumnRole::Current => &ex.current,
+            ColumnRole::Child => &ex.child,
+        };
+        if let (Some(dir), Some(entry)) = (&column.dir, column.entries.get(row.index)) {
+            return Some((dir.join(&entry.name), Some(row.rect)));
+        }
+    }
+    columns
+        .iter()
+        .find(|(rect, _)| rect.contains(pointer))
+        .and_then(|(_, dir)| dir.clone().map(|d| (d, None)))
+}
+
+/// While dragging: highlight the target, draw a label by the pointer, and
+/// record the drop on release (Ctrl held = copy).
+fn drag_and_drop(ui: &Ui, ex: &mut Explorer, columns: &[(Rect, Option<PathBuf>)]) {
+    let ctx = ui.ctx().clone();
+    let Some(pointer) = ctx.pointer_latest_pos() else {
+        return;
+    };
+    let target = drop_target(ex, columns, pointer);
+    let copy = ctx.input(|i| i.modifiers.command);
+    let layer = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("ferrite_drag"),
+    ));
+
+    if let Some((_, Some(row_rect))) = &target {
+        let pill = row_rect.shrink2(vec2(theme::ROW_PILL_INSET_X, theme::ROW_PILL_INSET_Y));
+        layer.rect_stroke(
+            pill,
+            theme::ROW_RADIUS,
+            Stroke::new(2.0, theme::EMBER),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let Some(drag) = &mut ex.drag else { return };
+    drag.hover_dir = target.as_ref().map(|(d, _)| d.clone());
+    let what = match drag.paths.as_slice() {
+        [one] => one
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        many => format_count(many.len(), "item", "items"),
+    };
+    let verb = if copy { "Copy" } else { "Move" };
+    let label = match &drag.hover_dir {
+        Some(dir) => format!(
+            "{verb} {what} to {}",
+            dir.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.display().to_string())
+        ),
+        None => what,
+    };
+    let galley = layer.layout_no_wrap(label, theme::ui_font(theme::STATUS_FONT_SIZE), theme::TEXT);
+    let rect = Rect::from_min_size(pointer + vec2(16.0, 12.0), galley.size() + vec2(20.0, 12.0));
+    layer.rect_filled(rect, theme::CHIP_RADIUS, theme::POPUP);
+    layer.rect_stroke(
+        rect,
+        theme::CHIP_RADIUS,
+        Stroke::new(1.0, theme::with_opacity(theme::EMBER, 0.6)),
+        egui::StrokeKind::Inside,
+    );
+    layer.galley(rect.min + vec2(10.0, 6.0), galley, theme::TEXT);
+
+    if ctx.input(|i| i.pointer.any_released()) {
+        let paths = std::mem::take(&mut drag.paths);
+        ex.drag = None;
+        if let Some((dest, _)) = target {
+            ex.drop = Some(DropRequest { paths, dest, copy });
+        }
+    } else {
+        ctx.request_repaint();
+    }
 }
 
 /// A one-line layout that ends in `…` when it does not fit.

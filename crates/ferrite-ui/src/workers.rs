@@ -11,6 +11,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 use ferrite_core::jobs::{CancelToken, JobHandle};
 use ferrite_core::listing::{self, ListingMsg};
+use ferrite_core::ops::{self, Op, SystemTrash, TrashBackend};
 use ferrite_preview::text::{self, Preview};
 
 pub type JobId = u64;
@@ -20,13 +21,34 @@ pub type JobId = u64;
 pub enum Command {
     ListDir(PathBuf),
     PreviewText(PathBuf),
+    /// Run file operations as one transaction.
+    RunOps(Vec<Op>),
+    /// Plan (names that don't clash) and run a copy or move into `dest`.
+    Transfer {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        copy: bool,
+    },
 }
 
 /// Results coming back to the UI.
 #[derive(Debug)]
 pub enum Event {
-    Listing { job: JobId, msg: ListingMsg },
-    Preview { job: JobId, preview: Preview },
+    Listing {
+        job: JobId,
+        msg: ListingMsg,
+    },
+    Preview {
+        job: JobId,
+        preview: Preview,
+    },
+    /// A `RunOps` or `Transfer` batch finished: `ops` are the ops that were
+    /// attempted (`Err` carries a readable message; nothing was changed).
+    OpsDone {
+        job: JobId,
+        ops: Vec<Op>,
+        result: Result<(), String>,
+    },
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -36,6 +58,7 @@ pub struct Workers {
     rx: Receiver<Event>,
     waker: Waker,
     next_id: JobId,
+    trash: Arc<dyn TrashBackend>,
 }
 
 impl Workers {
@@ -47,7 +70,14 @@ impl Workers {
             rx,
             waker: Arc::new(waker),
             next_id: 0,
+            trash: Arc::new(SystemTrash),
         }
+    }
+
+    /// Uses `trash` for deletes instead of the system trash (tests).
+    pub fn with_trash(mut self, trash: impl TrashBackend + 'static) -> Self {
+        self.trash = Arc::new(trash);
+        self
     }
 
     /// Starts a job. Keep the handle for as long as the result is wanted.
@@ -60,6 +90,7 @@ impl Workers {
             token: token.clone(),
             tx: self.tx.clone(),
             waker: Arc::clone(&self.waker),
+            trash: Arc::clone(&self.trash),
         };
         let spawned = std::thread::Builder::new()
             .name(format!("ferrite-job-{job}"))
@@ -86,6 +117,7 @@ struct JobContext {
     token: CancelToken,
     tx: Sender<Event>,
     waker: Waker,
+    trash: Arc<dyn TrashBackend>,
 }
 
 impl JobContext {
@@ -96,6 +128,14 @@ impl JobContext {
                     self.send(Event::Listing { job: self.job, msg });
                 });
             }
+            Command::RunOps(batch) => self.run_ops(batch),
+            Command::Transfer {
+                sources,
+                dest,
+                copy,
+            } => {
+                self.run_ops(ops::plan_transfer(&sources, &dest, copy));
+            }
             Command::PreviewText(path) => {
                 if let Some(preview) = text::load_text(&path, &self.token, Default::default()) {
                     self.send(Event::Preview {
@@ -105,6 +145,18 @@ impl JobContext {
                 }
             }
         }
+    }
+
+    /// Not cancellable once started: a half-done batch is worse. Always
+    /// reports back, even if the handle was dropped.
+    fn run_ops(&self, batch: Vec<Op>) {
+        let result = ops::execute(&batch, self.trash.as_ref()).map_err(|e| e.to_string());
+        let _ = self.tx.send(Event::OpsDone {
+            job: self.job,
+            ops: batch,
+            result,
+        });
+        (self.waker)();
     }
 
     fn send(&self, event: Event) {

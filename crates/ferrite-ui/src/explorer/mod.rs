@@ -46,6 +46,10 @@ pub struct Column {
     want: Option<String>,
     /// The user picked the selection, so it survives the final sort.
     user_moved: bool,
+    /// Re-listing in place: ignore chunks, swap entries on `Done`.
+    reloading: bool,
+    /// Row to fall back to if the wanted name disappeared (after a delete).
+    fallback: Option<usize>,
 }
 
 impl Column {
@@ -88,6 +92,7 @@ impl Column {
     fn apply(&mut self, msg: ListingMsg) -> bool {
         let before = self.selected_name().map(str::to_owned);
         match msg {
+            ListingMsg::Chunk(_) if self.reloading => return false,
             ListingMsg::Chunk(chunk) => {
                 let start = self.entries.len();
                 self.entries.extend(chunk);
@@ -114,8 +119,16 @@ impl Column {
                     .take()
                     .or_else(|| before.clone().filter(|_| self.user_moved));
                 let found = keep.and_then(|name| self.position_of(&name));
-                self.selected = found.or((!self.entries.is_empty()).then_some(0));
-                self.scroll_to_selected = true;
+                let fallback = self
+                    .fallback
+                    .take()
+                    .filter(|_| !self.entries.is_empty())
+                    .map(|i| i.min(self.entries.len() - 1));
+                self.selected = found
+                    .or(fallback)
+                    .or((!self.entries.is_empty()).then_some(0));
+                self.scroll_to_selected = !self.reloading;
+                self.reloading = false;
             }
             ListingMsg::Failed(err) => {
                 self.entries.clear();
@@ -125,6 +138,20 @@ impl Column {
             }
         }
         self.selected_name() != before.as_deref()
+    }
+
+    /// Lists the folder again in place, keeping the selection (by name, or
+    /// `select` if given) and showing the old rows until the new ones arrive.
+    fn reload(&mut self, workers: &mut Workers, select: Option<String>) {
+        let Some(dir) = self.dir.clone() else { return };
+        self.want = select.or_else(|| self.selected_name().map(str::to_owned));
+        self.fallback = self.selected;
+        self.user_moved = true;
+        self.reloading = !self.entries.is_empty();
+        if !self.reloading {
+            self.status = ColumnStatus::Loading;
+        }
+        self.job = Some(workers.submit(Command::ListDir(dir)));
     }
 
     /// Moves the selection by `delta` rows, clamped. Returns true if it moved.
@@ -185,6 +212,23 @@ pub struct VisibleRow {
     pub role: ColumnRole,
     pub index: usize,
     pub rect: egui::Rect,
+    pub is_dir: bool,
+}
+
+/// Files being dragged with the mouse.
+#[derive(Clone, Debug)]
+pub struct Drag {
+    pub paths: Vec<PathBuf>,
+    /// Folder the drag would drop into right now (for highlighting).
+    pub hover_dir: Option<PathBuf>,
+}
+
+/// A finished drag: move (or copy, with Ctrl held) `paths` into `dest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropRequest {
+    pub paths: Vec<PathBuf>,
+    pub dest: PathBuf,
+    pub copy: bool,
 }
 
 pub struct Explorer {
@@ -198,6 +242,10 @@ pub struct Explorer {
     /// Rows drawn in the last frame, written by the view.
     pub visible: Vec<VisibleRow>,
     pub show_preview: bool,
+    /// Mouse drag in progress.
+    pub drag: Option<Drag>,
+    /// Drop waiting for the app to turn into file operations.
+    pub drop: Option<DropRequest>,
     /// VISUAL mode: the row where the range started.
     visual_anchor: Option<usize>,
     workers: Workers,
@@ -214,6 +262,8 @@ impl Explorer {
             page_rows: 10,
             visible: Vec::new(),
             show_preview: true,
+            drag: None,
+            drop: None,
             visual_anchor: None,
             workers,
         }
@@ -272,6 +322,7 @@ impl Explorer {
                 }
                 _ => return Some(Event::Preview { job, preview }),
             },
+            other => return Some(other),
         }
         None
     }
@@ -357,6 +408,38 @@ impl Explorer {
             .filter_map(|i| self.current.entries.get(i))
             .map(|e| dir.join(&e.name))
             .collect()
+    }
+
+    /// Re-lists all three columns in place (after file operations), keeping
+    /// selections; `select` picks a new name in the current folder.
+    pub fn refresh(&mut self, select: Option<String>) {
+        self.parent.reload(&mut self.workers, None);
+        self.current.reload(&mut self.workers, select);
+        self.child.reload(&mut self.workers, None);
+    }
+
+    /// The drop the view recorded, if any.
+    pub fn take_drop(&mut self) -> Option<DropRequest> {
+        self.drop.take()
+    }
+
+    /// Paths a drag starting on `role`/`index` carries: the VISUAL range if
+    /// the row is in it, else just that row.
+    pub fn drag_paths(&self, role: ColumnRole, index: usize) -> Vec<PathBuf> {
+        let column = match role {
+            ColumnRole::Parent => &self.parent,
+            ColumnRole::Current => &self.current,
+            ColumnRole::Child => &self.child,
+        };
+        let in_range =
+            role == ColumnRole::Current && self.visual_range().is_some_and(|r| r.contains(&index));
+        if in_range {
+            return self.targets();
+        }
+        match (&column.dir, column.entries.get(index)) {
+            (Some(dir), Some(e)) => vec![dir.join(&e.name)],
+            _ => Vec::new(),
+        }
     }
 
     // -- Jumping -------------------------------------------------------------
@@ -485,10 +568,11 @@ impl Explorer {
     }
 
     /// True while any column or the preview is still loading.
+    /// True while any listing (including an in-place reload) or preview runs.
     pub fn is_busy(&self) -> bool {
-        self.parent.is_loading()
-            || self.current.is_loading()
-            || self.child.is_loading()
+        self.parent.job.is_some()
+            || self.current.job.is_some()
+            || self.child.job.is_some()
             || self.preview.as_ref().is_some_and(|p| p.content.is_none())
     }
 
@@ -727,5 +811,52 @@ mod tests {
         ex.settle();
         assert_eq!(ex.current.dir.as_deref(), Some(tmp.path()));
         assert_eq!(ex.current.selected_entry().unwrap().name, "readme.md");
+    }
+
+    #[test]
+    fn refresh_keeps_selection_and_follows_renames() {
+        let tmp = tree();
+        let mut ex = explorer_at(tmp.path());
+        ex.perform(Action::Last);
+        assert_eq!(ex.current.selected_entry().unwrap().name, "readme.md");
+        fs::rename(tmp.path().join("readme.md"), tmp.path().join("README.txt")).unwrap();
+        ex.refresh(Some("README.txt".into()));
+        // Old rows stay visible while re-listing.
+        assert_eq!(ex.current.entries.len(), 3);
+        ex.settle();
+        assert_eq!(ex.current.selected_entry().unwrap().name, "README.txt");
+    }
+
+    #[test]
+    fn refresh_after_delete_falls_back_to_a_neighbour() {
+        let tmp = tree();
+        let mut ex = explorer_at(tmp.path());
+        ex.perform(Action::MoveDown);
+        assert_eq!(ex.current.selected_entry().unwrap().name, "beta");
+        // Let the child listing of beta finish first: on Windows a folder
+        // still open in a worker lingers as "delete pending".
+        ex.settle();
+        fs::remove_dir(tmp.path().join("beta")).unwrap();
+        ex.refresh(None);
+        ex.settle();
+        assert_eq!(names(&ex.current), ["alpha", "readme.md"]);
+        assert_eq!(ex.current.selected_entry().unwrap().name, "readme.md");
+    }
+
+    #[test]
+    fn drag_carries_the_visual_range() {
+        let tmp = tree();
+        let mut ex = explorer_at(tmp.path());
+        assert_eq!(
+            ex.drag_paths(ColumnRole::Current, 2),
+            [tmp.path().join("readme.md")]
+        );
+        ex.toggle_visual();
+        ex.perform(Action::MoveDown);
+        assert_eq!(ex.drag_paths(ColumnRole::Current, 1).len(), 2);
+        assert_eq!(
+            ex.drag_paths(ColumnRole::Current, 2),
+            [tmp.path().join("readme.md")]
+        );
     }
 }
