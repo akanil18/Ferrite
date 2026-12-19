@@ -1,0 +1,427 @@
+//! Window chrome: the frameless window body, title bar, path bar and status bar.
+//!
+//! Ferrite draws its own title bar (logo, tabs, mode badge, window buttons),
+//! so the OS window is undecorated and this module also handles dragging,
+//! double-click maximize and edge resizing.
+
+use egui::{
+    Align2, CentralPanel, CornerRadius, CursorIcon, Frame, Id, Panel, Rect, ResizeDirection, Sense,
+    Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2,
+};
+
+use crate::theme;
+
+/// Vim-style editing mode shown in the title bar badge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Normal,
+    Visual,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Normal => "NORMAL",
+            Mode::Visual => "VISUAL",
+        }
+    }
+
+    fn color(self) -> egui::Color32 {
+        match self {
+            Mode::Normal => theme::TEAL,
+            Mode::Visual => theme::SELECTION,
+        }
+    }
+}
+
+/// What the chrome displays. Owned by the app, read-only here.
+#[derive(Clone, Debug, Default)]
+pub struct Shell {
+    pub tabs: Vec<String>,
+    pub active_tab: usize,
+    pub breadcrumb: Vec<String>,
+    pub mode: Mode,
+    pub item_count: usize,
+}
+
+/// Draws the whole window frame and calls `body` for the area between the
+/// path bar and the status bar.
+pub fn show(ui: &mut Ui, shell: &Shell, body: impl FnOnce(&mut Ui)) {
+    let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+    let radius = if maximized { 0 } else { theme::WINDOW_RADIUS };
+    let window = ui.max_rect();
+
+    ui.painter().rect_filled(window, radius, theme::PANEL);
+
+    Panel::top("ferrite_title_bar")
+        .exact_size(theme::TITLE_BAR_HEIGHT)
+        .frame(Frame::new().fill(theme::BAR).corner_radius(top(radius)))
+        .show(ui, |ui| title_bar(ui, shell, maximized));
+
+    Panel::top("ferrite_path_bar")
+        .exact_size(theme::PATH_BAR_HEIGHT)
+        .frame(Frame::new().fill(theme::BAR))
+        .show(ui, |ui| path_bar(ui, &shell.breadcrumb));
+
+    Panel::bottom("ferrite_status_bar")
+        .exact_size(theme::STATUS_BAR_HEIGHT)
+        .frame(
+            Frame::new()
+                .fill(theme::STATUS)
+                .corner_radius(bottom(radius)),
+        )
+        .show(ui, |ui| status_bar(ui, shell.item_count));
+
+    CentralPanel::no_frame().show(ui, body);
+
+    ui.painter().rect_stroke(
+        window,
+        radius,
+        Stroke::new(1.0, theme::BG_APP),
+        StrokeKind::Inside,
+    );
+    if !maximized {
+        resize_handles(ui, window);
+    }
+}
+
+fn top(r: u8) -> CornerRadius {
+    CornerRadius {
+        nw: r,
+        ne: r,
+        sw: 0,
+        se: 0,
+    }
+}
+
+fn bottom(r: u8) -> CornerRadius {
+    CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: r,
+        se: r,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Title bar
+// ---------------------------------------------------------------------------
+
+fn title_bar(ui: &mut Ui, shell: &Shell, maximized: bool) {
+    let bar = ui.max_rect();
+
+    // Registered first so every widget drawn afterwards sits on top of it.
+    let drag = ui.interact(bar, Id::new("ferrite_title_drag"), Sense::click_and_drag());
+    if drag.double_clicked() {
+        ui.ctx()
+            .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    } else if drag.drag_started() {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+
+    let mut x = bar.left() + theme::BAR_PADDING_X;
+    x = logo_mark(ui, x, bar.center().y) + 12.0;
+    let title = ui.painter().text(
+        pos2(x, bar.center().y),
+        Align2::LEFT_CENTER,
+        "Ferrite",
+        theme::ui_bold_font(theme::TITLE_FONT_SIZE),
+        theme::TEXT,
+    );
+    x = title.right() + 22.0;
+    for (i, tab) in shell.tabs.iter().enumerate() {
+        x = tab_pill(ui, x, bar.center().y, tab, i == shell.active_tab) + 6.0;
+    }
+
+    let right = window_buttons(ui, bar, maximized);
+    mode_badge(ui, right - 14.0, bar.center().y, shell.mode);
+}
+
+/// Rounded ember square with a darker `selection` bottom edge. Returns its right edge.
+fn logo_mark(ui: &Ui, left: f32, cy: f32) -> f32 {
+    let size = theme::LOGO_SIZE;
+    let rect = Rect::from_min_size(pos2(left, cy - size / 2.0), Vec2::splat(size));
+    let face = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - theme::LOGO_EDGE));
+    let painter = ui.painter();
+    painter.rect_filled(rect, theme::ROW_RADIUS, theme::SELECTION);
+    painter.rect_filled(face, theme::ROW_RADIUS, theme::EMBER);
+    rect.right()
+}
+
+/// Draws one tab pill and returns its right edge.
+fn tab_pill(ui: &Ui, left: f32, cy: f32, label: &str, active: bool) -> f32 {
+    let color = if active {
+        theme::TEXT
+    } else {
+        theme::text_dim()
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        theme::ui_font(theme::TITLE_FONT_SIZE),
+        color,
+    );
+    let rect = Rect::from_min_size(pos2(left, cy - 15.0), vec2(galley.size().x + 28.0, 30.0));
+    if active {
+        ui.painter().rect_filled(
+            rect,
+            theme::CHIP_RADIUS,
+            theme::with_opacity(theme::EMBER, theme::ACTIVE_TAB_OPACITY),
+        );
+    }
+    let text_pos = rect.center() - galley.size() / 2.0;
+    ui.painter().galley(text_pos, galley, color);
+    rect.right()
+}
+
+/// Draws the NORMAL / VISUAL badge right-aligned at `right`.
+fn mode_badge(ui: &Ui, right: f32, cy: f32, mode: Mode) {
+    let galley = ui.painter().layout_no_wrap(
+        mode.label().to_owned(),
+        theme::mono_medium_font(theme::BADGE_FONT_SIZE),
+        theme::TEXT,
+    );
+    let size = vec2(galley.size().x + 20.0, 24.0);
+    let rect = Rect::from_min_size(pos2(right - size.x, cy - size.y / 2.0), size);
+    ui.painter()
+        .rect_filled(rect, theme::ROW_RADIUS, mode.color());
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, theme::TEXT);
+}
+
+#[derive(Clone, Copy)]
+enum WindowButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Draws minimize / maximize / close and returns the left edge of the group.
+fn window_buttons(ui: &mut Ui, bar: Rect, maximized: bool) -> f32 {
+    let size = vec2(36.0, 30.0);
+    let mut right = bar.right() - theme::BAR_PADDING_X + 6.0;
+    for kind in [
+        WindowButton::Close,
+        WindowButton::Maximize,
+        WindowButton::Minimize,
+    ] {
+        let rect = Rect::from_min_size(pos2(right - size.x, bar.center().y - size.y / 2.0), size);
+        if window_button(ui, rect, kind) {
+            let cmd = match kind {
+                WindowButton::Minimize => ViewportCommand::Minimized(true),
+                WindowButton::Maximize => ViewportCommand::Maximized(!maximized),
+                WindowButton::Close => ViewportCommand::Close,
+            };
+            ui.ctx().send_viewport_cmd(cmd);
+        }
+        right = rect.left() - 2.0;
+    }
+    right
+}
+
+fn window_button(ui: &mut Ui, rect: Rect, kind: WindowButton) -> bool {
+    let id = Id::new(("ferrite_window_button", kind as u8));
+    let response = ui.interact(rect, id, Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        let fill = match kind {
+            WindowButton::Close => theme::SELECTION,
+            _ => theme::POPUP,
+        };
+        ui.painter().rect_filled(rect, theme::ROW_RADIUS, fill);
+    }
+    let color = if hovered {
+        theme::TEXT
+    } else {
+        theme::text_dim()
+    };
+    let stroke = Stroke::new(1.3, color);
+    let c = rect.center();
+    let h = 5.0;
+    let painter = ui.painter();
+    match kind {
+        WindowButton::Minimize => {
+            painter.hline((c.x - h)..=(c.x + h), c.y, stroke);
+        }
+        WindowButton::Maximize => {
+            let r = Rect::from_center_size(c, Vec2::splat(2.0 * h));
+            painter.rect_stroke(r, 2, stroke, StrokeKind::Middle);
+        }
+        WindowButton::Close => {
+            painter.line_segment([pos2(c.x - h, c.y - h), pos2(c.x + h, c.y + h)], stroke);
+            painter.line_segment([pos2(c.x - h, c.y + h), pos2(c.x + h, c.y - h)], stroke);
+        }
+    }
+    response.clicked()
+}
+
+// ---------------------------------------------------------------------------
+// Path bar and status bar
+// ---------------------------------------------------------------------------
+
+/// Breadcrumb in DM Mono; the last segment is drawn in ember.
+fn path_bar(ui: &mut Ui, segments: &[String]) {
+    let bar = ui.max_rect();
+    let cy = bar.center().y;
+    let font = theme::mono_font(theme::PATH_FONT_SIZE);
+    let painter = ui.painter();
+    let mut x = bar.left() + theme::BAR_PADDING_X;
+    for (i, segment) in segments.iter().enumerate() {
+        if i > 0 {
+            let sep = painter.text(
+                pos2(x + 8.0, cy),
+                Align2::LEFT_CENTER,
+                "/",
+                font.clone(),
+                theme::with_opacity(theme::TEXT, 0.35),
+            );
+            x = sep.right() + 8.0;
+        }
+        let color = if i + 1 == segments.len() {
+            theme::EMBER
+        } else {
+            theme::text_dim()
+        };
+        x = painter
+            .text(
+                pos2(x, cy),
+                Align2::LEFT_CENTER,
+                segment,
+                font.clone(),
+                color,
+            )
+            .right();
+    }
+}
+
+fn status_bar(ui: &mut Ui, item_count: usize) {
+    let bar = ui.max_rect();
+    let cy = bar.center().y;
+    let font = theme::mono_font(theme::STATUS_FONT_SIZE);
+    let painter = ui.painter();
+    painter.text(
+        pos2(bar.left() + theme::BAR_PADDING_X, cy),
+        Align2::LEFT_CENTER,
+        item_count_label(item_count),
+        font.clone(),
+        theme::text_dim(),
+    );
+    let ready = painter.text(
+        pos2(bar.right() - theme::BAR_PADDING_X, cy),
+        Align2::RIGHT_CENTER,
+        "Ready",
+        font,
+        theme::SUCCESS,
+    );
+    painter.circle_filled(pos2(ready.left() - 9.0, cy), 3.5, theme::SUCCESS);
+}
+
+/// "1 item", "42 items".
+pub fn item_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{count} items")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resizing a frameless window
+// ---------------------------------------------------------------------------
+
+const RESIZE_MARGIN: f32 = 6.0;
+
+fn resize_handles(ui: &mut Ui, window: Rect) {
+    use ResizeDirection as D;
+    let m = RESIZE_MARGIN;
+    let (l, r, t, b) = (window.left(), window.right(), window.top(), window.bottom());
+    let zones = [
+        (
+            D::North,
+            Rect::from_min_max(pos2(l + m, t), pos2(r - m, t + m)),
+        ),
+        (
+            D::South,
+            Rect::from_min_max(pos2(l + m, b - m), pos2(r - m, b)),
+        ),
+        (
+            D::West,
+            Rect::from_min_max(pos2(l, t + m), pos2(l + m, b - m)),
+        ),
+        (
+            D::East,
+            Rect::from_min_max(pos2(r - m, t + m), pos2(r, b - m)),
+        ),
+        (
+            D::NorthWest,
+            Rect::from_min_max(pos2(l, t), pos2(l + m, t + m)),
+        ),
+        (
+            D::NorthEast,
+            Rect::from_min_max(pos2(r - m, t), pos2(r, t + m)),
+        ),
+        (
+            D::SouthWest,
+            Rect::from_min_max(pos2(l, b - m), pos2(l + m, b)),
+        ),
+        (
+            D::SouthEast,
+            Rect::from_min_max(pos2(r - m, b - m), pos2(r, b)),
+        ),
+    ];
+    for (i, (dir, rect)) in zones.into_iter().enumerate() {
+        let response = ui.interact(rect, Id::new(("ferrite_resize", i)), Sense::drag());
+        if response.hovered() || response.dragged() {
+            ui.ctx().set_cursor_icon(resize_cursor(dir));
+        }
+        if response.drag_started() {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::BeginResize(dir));
+        }
+    }
+}
+
+fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
+    use ResizeDirection as D;
+    match dir {
+        D::North | D::South => CursorIcon::ResizeVertical,
+        D::East | D::West => CursorIcon::ResizeHorizontal,
+        D::NorthWest | D::SouthEast => CursorIcon::ResizeNwSe,
+        D::NorthEast | D::SouthWest => CursorIcon::ResizeNeSw,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_count_is_pluralized() {
+        assert_eq!(item_count_label(0), "0 items");
+        assert_eq!(item_count_label(1), "1 item");
+        assert_eq!(item_count_label(100_000), "100000 items");
+    }
+
+    /// Renders one frame headlessly to make sure the chrome lays out and
+    /// paints without panicking (fonts, panels, interactions).
+    #[test]
+    fn renders_a_frame_headless() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let shell = Shell {
+            tabs: vec!["src".into(), "docs".into()],
+            active_tab: 0,
+            breadcrumb: vec!["~".into(), "projects".into(), "ferrite".into()],
+            mode: Mode::Visual,
+            item_count: 3,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let output = ctx.run_ui(input.clone(), |ui| show(ui, &shell, |_| {}));
+            assert!(!output.shapes.is_empty());
+        }
+    }
+}
