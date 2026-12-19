@@ -67,10 +67,24 @@ pub const SIZE_BAR_OPACITY: f32 = 0.13;
 pub const SIZE_BAR_DISK_OPACITY: f32 = 0.38;
 /// Divider lines: white at 6–8%.
 pub const DIVIDER_OPACITY: f32 = 0.07;
+/// Selection pill in a column that does not have focus (the parent column).
+pub const INACTIVE_SELECTION_OPACITY: f32 = 0.35;
+/// Row hover highlight.
+pub const HOVER_OPACITY: f32 = 0.045;
 
 /// Paths, sizes, hints.
 pub fn text_dim() -> Color32 {
     with_opacity(TEXT, TEXT_DIM_OPACITY)
+}
+
+/// Background of a hovered row.
+pub fn hover_fill() -> Color32 {
+    with_opacity(TEXT, HOVER_OPACITY)
+}
+
+/// Selection pill in an unfocused column.
+pub fn inactive_selection() -> Color32 {
+    with_opacity(SELECTION, INACTIVE_SELECTION_OPACITY)
 }
 
 /// 1 px divider stroke.
@@ -89,6 +103,18 @@ pub const ROW_HEIGHT: f32 = 52.0;
 pub const COLUMN_WIDTH: f32 = 310.0;
 /// Horizontal padding inside the bars.
 pub const BAR_PADDING_X: f32 = 18.0;
+/// Inset of the selection pill inside a row.
+pub const ROW_PILL_INSET_X: f32 = 8.0;
+pub const ROW_PILL_INSET_Y: f32 = 3.0;
+/// Narrowest a column may shrink to in a small window.
+pub const MIN_COLUMN_WIDTH: f32 = 170.0;
+/// Narrowest the preview pane may get before columns shrink.
+pub const MIN_PREVIEW_WIDTH: f32 = 260.0;
+/// Icon box size in rows.
+pub const ROW_ICON_SIZE: f32 = 18.0;
+pub const PREVIEW_PADDING: f32 = 22.0;
+/// Line height of code/text in the preview pane.
+pub const PREVIEW_LINE_HEIGHT: f32 = 20.0;
 
 pub const WINDOW_RADIUS: u8 = 18;
 pub const POPUP_RADIUS: u8 = 20;
@@ -109,6 +135,8 @@ pub const TITLE_FONT_SIZE: f32 = 14.0;
 pub const PATH_FONT_SIZE: f32 = 14.0;
 pub const STATUS_FONT_SIZE: f32 = 13.0;
 pub const BADGE_FONT_SIZE: f32 = 11.5;
+pub const CODE_FONT_SIZE: f32 = 13.0;
+pub const PREVIEW_TITLE_FONT_SIZE: f32 = 16.0;
 
 /// Host Grotesk at the regular weight.
 pub fn ui_font(size: f32) -> FontId {

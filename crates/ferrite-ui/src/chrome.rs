@@ -42,7 +42,10 @@ pub struct Shell {
     pub active_tab: usize,
     pub breadcrumb: Vec<String>,
     pub mode: Mode,
-    pub item_count: usize,
+    /// Left side of the status bar: item count and context.
+    pub status: String,
+    /// Shows "Loading" instead of "Ready" on the right of the status bar.
+    pub busy: bool,
 }
 
 /// Draws the whole window frame and calls `body` for the area between the
@@ -71,7 +74,7 @@ pub fn show(ui: &mut Ui, shell: &Shell, body: impl FnOnce(&mut Ui)) {
                 .fill(theme::STATUS)
                 .corner_radius(bottom(radius)),
         )
-        .show(ui, |ui| status_bar(ui, shell.item_count));
+        .show(ui, |ui| status_bar(ui, &shell.status, shell.busy));
 
     CentralPanel::no_frame().show(ui, body);
 
@@ -294,7 +297,7 @@ fn path_bar(ui: &mut Ui, segments: &[String]) {
     }
 }
 
-fn status_bar(ui: &mut Ui, item_count: usize) {
+fn status_bar(ui: &mut Ui, status: &str, busy: bool) {
     let bar = ui.max_rect();
     let cy = bar.center().y;
     let font = theme::mono_font(theme::STATUS_FONT_SIZE);
@@ -302,27 +305,23 @@ fn status_bar(ui: &mut Ui, item_count: usize) {
     painter.text(
         pos2(bar.left() + theme::BAR_PADDING_X, cy),
         Align2::LEFT_CENTER,
-        item_count_label(item_count),
+        status,
         font.clone(),
         theme::text_dim(),
     );
-    let ready = painter.text(
+    let (label, color) = if busy {
+        ("Loading", theme::EMBER)
+    } else {
+        ("Ready", theme::SUCCESS)
+    };
+    let state = painter.text(
         pos2(bar.right() - theme::BAR_PADDING_X, cy),
         Align2::RIGHT_CENTER,
-        "Ready",
+        label,
         font,
-        theme::SUCCESS,
+        color,
     );
-    painter.circle_filled(pos2(ready.left() - 9.0, cy), 3.5, theme::SUCCESS);
-}
-
-/// "1 item", "42 items".
-pub fn item_count_label(count: usize) -> String {
-    if count == 1 {
-        "1 item".to_owned()
-    } else {
-        format!("{count} items")
-    }
+    painter.circle_filled(pos2(state.left() - 9.0, cy), 3.5, color);
 }
 
 // ---------------------------------------------------------------------------
@@ -395,13 +394,6 @@ fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
 mod tests {
     use super::*;
 
-    #[test]
-    fn item_count_is_pluralized() {
-        assert_eq!(item_count_label(0), "0 items");
-        assert_eq!(item_count_label(1), "1 item");
-        assert_eq!(item_count_label(100_000), "100000 items");
-    }
-
     /// Renders one frame headlessly to make sure the chrome lays out and
     /// paints without panicking (fonts, panels, interactions).
     #[test]
@@ -413,7 +405,8 @@ mod tests {
             active_tab: 0,
             breadcrumb: vec!["~".into(), "projects".into(), "ferrite".into()],
             mode: Mode::Visual,
-            item_count: 3,
+            status: "3 items".into(),
+            busy: true,
         };
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
