@@ -107,7 +107,9 @@ fn parse_key(name: &str) -> Result<Key, String> {
         "right" => "Right",
         _ => name,
     };
-    Key::from_name(canonical).ok_or_else(|| format!("unknown key `{name}`"))
+    Key::from_name(canonical)
+        .or_else(|| Key::from_name(&canonical.to_ascii_uppercase()))
+        .ok_or_else(|| format!("unknown key `{name}`"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +142,15 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::JumpToMark, &["'"]),
     (Action::Cancel, &["esc"]),
     (Action::TogglePreview, &["space"]),
+    (Action::Undo, &["ctrl+z", "u"]),
+    (Action::Redo, &["ctrl+shift+z", "ctrl+y"]),
+    (Action::Copy, &["ctrl+c", "y"]),
+    (Action::Cut, &["ctrl+x", "x"]),
+    (Action::Paste, &["ctrl+v", "p"]),
+    (Action::Trash, &["delete", "shift+d"]),
+    (Action::BulkRename, &["ctrl+r", "f2"]),
+    (Action::NewFolder, &["ctrl+shift+n"]),
+    (Action::Refresh, &["f5"]),
 ];
 
 impl Default for Keymap {
@@ -208,6 +219,27 @@ impl Keymap {
     /// returns the actions, one per press.
     pub fn take_actions(&self, input: &mut InputState) -> Vec<Action> {
         let mut actions = Vec::new();
+        // The windowing layer turns Ctrl+C/X/V into clipboard events with no
+        // key press, so map those back to their chords.
+        input.events.retain(|e| {
+            let key = match e {
+                egui::Event::Copy => Key::C,
+                egui::Event::Cut => Key::X,
+                egui::Event::Paste(_) => Key::V,
+                _ => return true,
+            };
+            let chord = Chord {
+                key,
+                modifiers: Modifiers::COMMAND,
+            };
+            match self.bindings.iter().find(|b| b.chord == chord) {
+                Some(b) => {
+                    actions.push(b.action);
+                    false
+                }
+                None => true,
+            }
+        });
         for b in &self.bindings {
             let presses = input.count_and_consume_key(b.chord.modifiers, b.chord.key);
             actions.extend(std::iter::repeat_n(b.action, presses));
@@ -316,5 +348,24 @@ mod tests {
             "Ctrl+K"
         );
         assert!(map.shortcut(Action::MoveDown).is_some());
+    }
+
+    #[test]
+    fn clipboard_events_map_to_their_chords() {
+        let map = Keymap::default();
+        let mut input = InputState::default();
+        input.events = vec![egui::Event::Copy, egui::Event::Paste("x".into())];
+        assert_eq!(map.take_actions(&mut input), [Action::Copy, Action::Paste]);
+        assert!(input.events.is_empty());
+    }
+
+    #[test]
+    fn every_default_binding_parses() {
+        for (action, chords) in DEFAULT_BINDINGS {
+            for c in *chords {
+                assert!(Chord::parse(c).is_ok(), "{}: {c}", action.id());
+            }
+        }
+        assert_eq!(Chord::parse("f2").unwrap(), Chord::plain(Key::F2));
     }
 }

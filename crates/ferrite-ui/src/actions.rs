@@ -20,6 +20,16 @@ pub enum Action {
     JumpToMark,
     Cancel,
     TogglePreview,
+    Undo,
+    Redo,
+    Copy,
+    Cut,
+    Paste,
+    Trash,
+    BulkRename,
+    NewFolder,
+    Compress,
+    Refresh,
 }
 
 impl Action {
@@ -32,6 +42,16 @@ impl Action {
         Action::SetMark,
         Action::JumpToMark,
         Action::TogglePreview,
+        Action::Copy,
+        Action::Cut,
+        Action::Paste,
+        Action::Trash,
+        Action::BulkRename,
+        Action::NewFolder,
+        Action::Compress,
+        Action::Undo,
+        Action::Redo,
+        Action::Refresh,
         Action::Open,
         Action::Parent,
         Action::MoveDown,
@@ -62,6 +82,16 @@ impl Action {
             Action::JumpToMark => "jump_to_mark",
             Action::Cancel => "cancel",
             Action::TogglePreview => "toggle_preview",
+            Action::Undo => "undo",
+            Action::Redo => "redo",
+            Action::Copy => "copy",
+            Action::Cut => "cut",
+            Action::Paste => "paste",
+            Action::Trash => "trash",
+            Action::BulkRename => "bulk_rename",
+            Action::NewFolder => "new_folder",
+            Action::Compress => "compress",
+            Action::Refresh => "refresh",
         }
     }
 
@@ -84,6 +114,16 @@ impl Action {
             Action::JumpToMark => "Jump to mark",
             Action::Cancel => "Cancel / leave mode",
             Action::TogglePreview => "Toggle preview pane",
+            Action::Undo => "Undo",
+            Action::Redo => "Redo",
+            Action::Copy => "Copy",
+            Action::Cut => "Cut",
+            Action::Paste => "Paste here",
+            Action::Trash => "Move to trash",
+            Action::BulkRename => "Rename (bulk)",
+            Action::NewFolder => "New folder",
+            Action::Compress => "Compress to zip",
+            Action::Refresh => "Refresh",
         }
     }
 

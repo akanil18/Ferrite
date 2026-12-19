@@ -11,13 +11,16 @@ use ferrite_core::format::format_count;
 use crate::actions::Action;
 use crate::chrome::{self, Mode, Shell};
 use crate::explorer::{ColumnStatus, Explorer, VisibleRow, view};
+use crate::file_ops::{FileOps, Finished, Request};
 use crate::hints::{self, HintInput};
 use crate::keymap::Keymap;
 use crate::palette::{self, Outcome as PickerOutcome, Picker};
 use crate::path_edit::{self, PathEdit};
+use crate::rename_view::{self, RenameSession};
 use crate::theme;
 use crate::toast::Toasts;
 use crate::workers::Workers;
+use ferrite_core::ops::{Op, unique_destination};
 
 /// Waiting for the letter after `m` or `'`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,11 +29,27 @@ enum Pending {
     JumpToMark,
 }
 
+/// Files copied or cut, waiting for a paste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clipboard {
+    pub paths: Vec<PathBuf>,
+    pub cut: bool,
+}
+
 /// Hint mode: labels over every visible row.
 struct HintMode {
     labels: Vec<String>,
     rows: Vec<VisibleRow>,
     typed: String,
+}
+
+/// File name equality as the platform's file system sees it.
+fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
 }
 
 pub struct FerriteApp {
@@ -45,6 +64,9 @@ pub struct FerriteApp {
     path_edit: Option<PathEdit>,
     hints: Option<HintMode>,
     pending: Option<Pending>,
+    pub file_ops: FileOps,
+    pub clipboard: Option<Clipboard>,
+    rename: Option<RenameSession>,
     /// Actions to run on the next frame (debug startup scripting).
     queued: Vec<Action>,
 }
@@ -56,8 +78,13 @@ impl FerriteApp {
         start: PathBuf,
         home: Option<PathBuf>,
     ) -> Self {
+        Self::with_workers(Workers::new(waker), start, home)
+    }
+
+    /// Like [`FerriteApp::new`] with prepared workers (tests use a fake trash).
+    pub fn with_workers(workers: Workers, start: PathBuf, home: Option<PathBuf>) -> Self {
         Self {
-            explorer: Explorer::new(Workers::new(waker), start),
+            explorer: Explorer::new(workers, start),
             keymap: Keymap::default(),
             shell: Shell::default(),
             toasts: Toasts::default(),
@@ -68,6 +95,9 @@ impl FerriteApp {
             path_edit: None,
             hints: None,
             pending: None,
+            file_ops: FileOps::default(),
+            clipboard: None,
+            rename: None,
             queued: Vec::new(),
         }
     }
@@ -82,11 +112,7 @@ impl FerriteApp {
     /// One frame: apply results, handle input, draw.
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        for event in self.explorer.poll() {
-            if let Some(edit) = &mut self.path_edit {
-                let _ = edit.handle(event);
-            }
-        }
+        self.pump();
         for action in std::mem::take(&mut self.queued) {
             self.dispatch(action);
         }
@@ -102,6 +128,7 @@ impl FerriteApp {
         let mut body = ui.new_child(UiBuilder::new().max_rect(layout.body));
         body.set_clip_rect(layout.body);
         view::show(&mut body, &mut self.explorer);
+        self.rename_ui(&mut body, layout.body);
         self.paint_hints(&ctx);
         chrome::end(ui, &layout);
 
@@ -109,11 +136,53 @@ impl FerriteApp {
         self.toasts.show(&ctx, layout.body);
     }
 
+    /// Applies worker results and starts queued file operations.
+    fn pump(&mut self) {
+        for event in self.explorer.poll() {
+            let event = match self.file_ops.handle(event) {
+                Ok(done) => {
+                    self.finished(done, true);
+                    continue;
+                }
+                Err(event) => event,
+            };
+            if let Some(edit) = &mut self.path_edit {
+                let _ = edit.handle(event);
+            }
+        }
+        if let Some(drop) = self.explorer.take_drop() {
+            self.file_ops.request(Request::Transfer {
+                sources: drop.paths,
+                dest: drop.dest,
+                copy: drop.copy,
+            });
+        }
+        if let Some(done) = self.file_ops.pump(self.explorer.workers_mut()) {
+            self.finished(done, false);
+        }
+    }
+
+    fn finished(&mut self, done: Finished, changed: bool) {
+        match done.message {
+            Ok(text) => self.toasts.info(text),
+            Err(text) => self.toasts.error(text),
+        }
+        if changed {
+            self.explorer.exit_visual();
+            self.explorer.refresh(done.select);
+        }
+    }
+
     // -- Input ---------------------------------------------------------------
 
     fn handle_input(&mut self, ctx: &Context) {
         if self.palette.is_some() || self.path_edit.is_some() {
             return; // they read their own keys while drawing
+        }
+        if let Some(session) = &mut self.rename {
+            let outcome = session.handle_input(ctx);
+            self.rename_outcome(outcome);
+            return;
         }
         if self.hints.is_some() {
             self.hint_input(ctx);
@@ -148,8 +217,153 @@ impl FerriteApp {
                 self.pending = None;
                 self.hints = None;
             }
+            Action::Undo => self.file_ops.request(Request::Undo),
+            Action::Redo => self.file_ops.request(Request::Redo),
+            Action::Copy | Action::Cut => self.copy(action == Action::Cut),
+            Action::Paste => self.paste(),
+            Action::Trash => self.trash(),
+            Action::BulkRename => self.start_rename(),
+            Action::NewFolder => self.new_folder(),
+            Action::Compress => self.compress(),
+            Action::Refresh => self.explorer.refresh(None),
             other => self.explorer.perform(other),
         }
+    }
+
+    // -- File operations -----------------------------------------------------
+
+    /// Names in the current folder (as listed), to pick free names without
+    /// touching the disk. The worker still refuses to overwrite anything.
+    fn current_names(&self) -> Vec<String> {
+        self.explorer
+            .current
+            .entries
+            .iter()
+            .map(|e| e.name.clone())
+            .collect()
+    }
+
+    fn free_path(&self, name: &str) -> Option<PathBuf> {
+        let dir = self.explorer.current.dir.clone()?;
+        let names = self.current_names();
+        Some(unique_destination(&dir, name, |p| {
+            p.file_name()
+                .is_some_and(|n| names.iter().any(|e| same_name(e, &n.to_string_lossy())))
+        }))
+    }
+
+    fn copy(&mut self, cut: bool) {
+        let paths = self.explorer.targets();
+        if paths.is_empty() {
+            return;
+        }
+        let what = format_count(paths.len(), "item", "items");
+        self.toasts.info(if cut {
+            format!("Cut {what}: paste to move")
+        } else {
+            format!("Copied {what}: paste to copy")
+        });
+        self.clipboard = Some(Clipboard { paths, cut });
+        self.explorer.exit_visual();
+    }
+
+    fn paste(&mut self) {
+        let (Some(clip), Some(dest)) = (&self.clipboard, &self.explorer.current.dir) else {
+            return;
+        };
+        self.file_ops.request(Request::Transfer {
+            sources: clip.paths.clone(),
+            dest: dest.clone(),
+            copy: !clip.cut,
+        });
+        if clip.cut {
+            self.clipboard = None;
+        }
+    }
+
+    fn trash(&mut self) {
+        let ops: Vec<Op> = self
+            .explorer
+            .targets()
+            .into_iter()
+            .map(|path| Op::Trash { path })
+            .collect();
+        self.file_ops.request(Request::Run {
+            ops,
+            label: None,
+            select: None,
+        });
+    }
+
+    fn new_folder(&mut self) {
+        let Some(path) = self.free_path("New folder") else {
+            return;
+        };
+        let select = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.file_ops.request(Request::Run {
+            ops: vec![Op::CreateDir { path }],
+            label: None,
+            select,
+        });
+    }
+
+    fn compress(&mut self) {
+        let sources = self.explorer.targets();
+        let name = match sources.as_slice() {
+            [one] => format!(
+                "{}.zip",
+                one.file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            _ => "Archive.zip".to_owned(),
+        };
+        let Some(dest) = self.free_path(&name).filter(|_| !sources.is_empty()) else {
+            return;
+        };
+        self.file_ops.request(Request::Run {
+            ops: vec![Op::Zip { sources, dest }],
+            label: None,
+            select: None,
+        });
+    }
+
+    fn start_rename(&mut self) {
+        let current = &self.explorer.current;
+        let (Some(dir), Some(selected)) = (current.dir.clone(), current.selected) else {
+            return;
+        };
+        let range = self.explorer.visual_range().unwrap_or(selected..=selected);
+        let focus = selected - range.start();
+        let old: Vec<String> = range
+            .filter_map(|i| current.entries.get(i))
+            .map(|e| e.name.clone())
+            .collect();
+        if old.is_empty() {
+            return;
+        }
+        self.rename = Some(RenameSession::new(dir, old, self.current_names(), focus));
+    }
+
+    fn rename_outcome(&mut self, outcome: rename_view::Outcome) {
+        match outcome {
+            rename_view::Outcome::Editing => {}
+            rename_view::Outcome::Cancel => self.rename = None,
+            rename_view::Outcome::Apply { ops, count, select } => {
+                self.rename = None;
+                let label = (count > 1).then(|| format!("Renamed {count} items"));
+                self.file_ops.request(Request::Run { ops, label, select });
+            }
+        }
+    }
+
+    fn rename_ui(&mut self, ui: &mut Ui, body: Rect) {
+        let Some(session) = &mut self.rename else {
+            return;
+        };
+        let col_w = view::column_width(body.width());
+        let rect = Rect::from_min_max(pos2(body.left() + 2.0 * col_w, body.top()), body.max);
+        session.ui(ui, rect);
     }
 
     /// Typed characters since the last frame (letters, digits, symbols).
@@ -333,10 +547,14 @@ impl FerriteApp {
             Mode::Normal
         };
         self.shell.path_editing = self.path_edit.is_some();
-        self.shell.busy = self.explorer.is_busy();
+        self.shell.busy = self.explorer.is_busy() || self.file_ops.is_busy();
 
         let count = format_count(current.entries.len(), "item", "items");
-        self.shell.status = if self.hints.is_some() {
+        self.shell.status = if self.rename.is_some() {
+            "Bulk rename   ·   :w or Ctrl+S applies   ·   Esc, :q cancels".to_owned()
+        } else if self.file_ops.is_busy() {
+            "Working…".to_owned()
+        } else if self.hints.is_some() {
             "Type a hint label to jump   ·   Esc cancels".to_owned()
         } else if let Some(p) = self.pending {
             match p {
@@ -360,10 +578,13 @@ impl FerriteApp {
     #[cfg(test)]
     pub(crate) fn settle(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while self.explorer.is_busy() {
+        loop {
+            self.pump();
+            if !self.explorer.is_busy() && !self.file_ops.is_busy() {
+                break;
+            }
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
-            let _ = self.explorer.poll();
         }
     }
 }
@@ -407,6 +628,118 @@ mod tests {
         assert_eq!(app.toasts.last(), Some("No mark 'z'"));
     }
 
+    /// An app over `tree()` whose deletes go to a separate fake trash.
+    fn app_with_trash() -> (tempfile::TempDir, tempfile::TempDir, FerriteApp) {
+        let tmp = tree();
+        let trash_dir = tempfile::tempdir().unwrap();
+        let workers = Workers::new(|| {}).with_trash(ferrite_core::ops::FolderTrash {
+            dir: trash_dir.path().to_path_buf(),
+        });
+        let mut app = FerriteApp::with_workers(workers, tmp.path().to_path_buf(), None);
+        app.settle();
+        (tmp, trash_dir, app)
+    }
+
+    fn names(app: &FerriteApp) -> Vec<String> {
+        app.current_names()
+    }
+
+    fn selected(app: &FerriteApp) -> String {
+        app.explorer.current.selected_entry().unwrap().name.clone()
+    }
+
+    #[test]
+    fn trash_undo_and_redo() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        app.dispatch(Action::MoveDown); // beta
+        app.settle();
+        app.dispatch(Action::Trash);
+        app.settle();
+        assert_eq!(names(&app), ["alpha", "readme.md"]);
+        assert_eq!(app.toasts.last(), Some("Moved beta to the trash"));
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert_eq!(names(&app), ["alpha", "beta", "readme.md"]);
+        assert_eq!(selected(&app), "beta");
+        let dir = tmp
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            app.toasts.last(),
+            Some(format!("Undone: beta is back in {dir}").as_str())
+        );
+        app.dispatch(Action::Redo);
+        app.settle();
+        assert_eq!(names(&app), ["alpha", "readme.md"]);
+    }
+
+    #[test]
+    fn copy_paste_and_cut_paste() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        app.dispatch(Action::Last); // readme.md
+        app.dispatch(Action::Copy);
+        app.dispatch(Action::Paste);
+        app.settle();
+        assert_eq!(
+            names(&app),
+            ["alpha", "beta", "readme (copy).md", "readme.md"]
+        );
+        assert_eq!(selected(&app), "readme (copy).md");
+
+        app.dispatch(Action::Cut);
+        app.explorer.navigate_to(tmp.path().join("alpha"), None);
+        app.settle();
+        app.dispatch(Action::Paste);
+        app.settle();
+        assert_eq!(names(&app), ["readme (copy).md"]);
+        assert!(app.clipboard.is_none());
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(tmp.path().join("readme (copy).md").exists());
+    }
+
+    #[test]
+    fn new_folder_and_compress() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        app.dispatch(Action::NewFolder);
+        app.settle();
+        assert_eq!(selected(&app), "New folder");
+        app.dispatch(Action::NewFolder);
+        app.settle();
+        assert_eq!(selected(&app), "New folder (copy)");
+        app.dispatch(Action::Compress);
+        app.settle();
+        assert!(tmp.path().join("New folder (copy).zip").is_file());
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(!tmp.path().join("New folder (copy).zip").exists());
+    }
+
+    #[test]
+    fn bulk_rename_applies_and_undoes() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        app.dispatch(Action::ToggleVisual);
+        app.dispatch(Action::MoveDown); // alpha..beta
+        app.dispatch(Action::BulkRename);
+        let session = app.rename.as_mut().expect("rename session");
+        assert_eq!(session.old, ["alpha", "beta"]);
+        session.editor.caret_on_every_line();
+        session.editor.insert("-2");
+        let outcome = session.apply();
+        app.rename_outcome(outcome);
+        app.settle();
+        assert_eq!(names(&app), ["alpha-2", "beta-2", "readme.md"]);
+        assert_eq!(selected(&app), "beta-2");
+        assert_eq!(app.toasts.last(), Some("Renamed 2 items"));
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(tmp.path().join("alpha").is_dir());
+        assert_eq!(app.toasts.last(), Some("Undone: Renamed 2 items"));
+    }
+
     #[test]
     fn cancel_leaves_visual_mode() {
         let tmp = tree();
@@ -444,5 +777,9 @@ mod tests {
         frame(&mut app);
         frame(&mut app);
         assert!(app.path_edit.is_some());
+        app.path_edit = None;
+        app.dispatch(Action::BulkRename);
+        frame(&mut app);
+        assert!(app.rename.is_some());
     }
 }
