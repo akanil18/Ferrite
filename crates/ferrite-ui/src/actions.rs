@@ -30,12 +30,18 @@ pub enum Action {
     NewFolder,
     Compress,
     Refresh,
+    Search,
+    FrecencyJump,
+    Timeline,
 }
 
 impl Action {
     /// Every action, in palette order.
     pub const ALL: &'static [Action] = &[
         Action::CommandPalette,
+        Action::Search,
+        Action::FrecencyJump,
+        Action::Timeline,
         Action::EditPath,
         Action::HintJump,
         Action::ToggleVisual,
@@ -92,6 +98,9 @@ impl Action {
             Action::NewFolder => "new_folder",
             Action::Compress => "compress",
             Action::Refresh => "refresh",
+            Action::Search => "search",
+            Action::FrecencyJump => "frecency_jump",
+            Action::Timeline => "timeline",
         }
     }
 
@@ -124,6 +133,9 @@ impl Action {
             Action::NewFolder => "New folder",
             Action::Compress => "Compress to zip",
             Action::Refresh => "Refresh",
+            Action::Search => "Search files",
+            Action::FrecencyJump => "Jump to a frequent folder",
+            Action::Timeline => "Timeline: recently changed files",
         }
     }
 

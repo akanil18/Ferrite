@@ -13,14 +13,19 @@ use crate::chrome::{self, Mode, Shell};
 use crate::explorer::{ColumnStatus, Explorer, VisibleRow, view};
 use crate::file_ops::{FileOps, Finished, Request};
 use crate::hints::{self, HintInput};
+use crate::jump_view::{self, JumpView};
 use crate::keymap::Keymap;
 use crate::palette::{self, Outcome as PickerOutcome, Picker};
 use crate::path_edit::{self, PathEdit};
 use crate::rename_view::{self, RenameSession};
+use crate::search_view::{self, IndexStatus, SearchView};
 use crate::theme;
+use crate::timeline_view::TimelineView;
 use crate::toast::Toasts;
-use crate::workers::Workers;
+use crate::workers::{Command, Workers};
+use ferrite_core::frecency::Frecency;
 use ferrite_core::ops::{Op, unique_destination};
+use ferrite_index::service::{IndexHandle, Response};
 
 /// Waiting for the letter after `m` or `'`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +46,14 @@ struct HintMode {
     labels: Vec<String>,
     rows: Vec<VisibleRow>,
     typed: String,
+}
+
+fn now_secs() -> i64 {
+    ferrite_index::service::now_secs()
+}
+
+fn today_start() -> i64 {
+    ferrite_core::time::local_day_start(now_secs())
 }
 
 /// File name equality as the platform's file system sees it.
@@ -67,6 +80,17 @@ pub struct FerriteApp {
     pub file_ops: FileOps,
     pub clipboard: Option<Clipboard>,
     rename: Option<RenameSession>,
+    index: Option<IndexHandle>,
+    index_status: IndexStatus,
+    search: Option<SearchView>,
+    jump: Option<JumpView>,
+    timeline: Option<TimelineView>,
+    timeline_active: bool,
+    pub frecency: Frecency,
+    /// Where frecency is saved, and whether it changed since.
+    frecency_file: Option<PathBuf>,
+    frecency_dirty: bool,
+    frecency_saved_at: f64,
     /// Actions to run on the next frame (debug startup scripting).
     queued: Vec<Action>,
 }
@@ -98,8 +122,59 @@ impl FerriteApp {
             file_ops: FileOps::default(),
             clipboard: None,
             rename: None,
+            index: None,
+            index_status: IndexStatus::default(),
+            search: None,
+            jump: None,
+            timeline: None,
+            timeline_active: false,
+            frecency: Frecency::default(),
+            frecency_file: None,
+            frecency_dirty: false,
+            frecency_saved_at: 0.0,
             queued: Vec::new(),
         }
+    }
+
+    /// Connects the search index (started by the binary).
+    pub fn set_index(&mut self, index: IndexHandle) {
+        self.index = Some(index);
+    }
+
+    /// Uses `frecency` (loaded at startup), saving changes to `file`.
+    pub fn set_frecency(&mut self, frecency: Frecency, file: Option<PathBuf>) {
+        self.frecency = frecency;
+        self.frecency_file = file;
+    }
+
+    /// Writes state that is saved lazily. Called on exit (blocking is fine).
+    pub fn save_now(&mut self) {
+        if let (true, Some(file)) = (self.frecency_dirty, &self.frecency_file) {
+            if let Err(err) =
+                ferrite_core::config::write_atomic(file, self.frecency.to_toml().as_bytes())
+            {
+                eprintln!("ferrite: could not save {}: {err}", file.display());
+            }
+            self.frecency_dirty = false;
+        }
+    }
+
+    /// Saves frecency on a worker at most every few seconds.
+    fn save_later(&mut self, time: f64) {
+        const SAVE_EVERY_SECS: f64 = 5.0;
+        if !self.frecency_dirty || time - self.frecency_saved_at < SAVE_EVERY_SECS {
+            return;
+        }
+        if let Some(path) = self.frecency_file.clone() {
+            let bytes = self.frecency.to_toml().into_bytes();
+            drop(
+                self.explorer
+                    .workers_mut()
+                    .submit(Command::WriteFile { path, bytes }),
+            );
+        }
+        self.frecency_dirty = false;
+        self.frecency_saved_at = time;
     }
 
     /// Queues actions by id (comma separated) to run on the next frame.
@@ -123,16 +198,31 @@ impl FerriteApp {
         if layout.breadcrumb_clicked && self.path_edit.is_none() {
             self.dispatch(Action::EditPath);
         }
+        match layout.tab_clicked {
+            Some(0) => self.timeline_active = false,
+            Some(_) => self.timeline_active = self.timeline.is_some(),
+            None => {}
+        }
         self.path_bar(ui, layout.path_bar);
 
         let mut body = ui.new_child(UiBuilder::new().max_rect(layout.body));
         body.set_clip_rect(layout.body);
-        view::show(&mut body, &mut self.explorer);
-        self.rename_ui(&mut body, layout.body);
+        if let (true, Some(timeline)) = (self.timeline_active, &mut self.timeline) {
+            if let Some(path) = timeline.ui(&mut body, layout.body, self.home.as_deref()) {
+                self.timeline_active = false;
+                self.explorer.reveal(&path);
+            }
+        } else {
+            view::show(&mut body, &mut self.explorer);
+            self.rename_ui(&mut body, layout.body);
+        }
         self.paint_hints(&ctx);
         chrome::end(ui, &layout);
 
         self.palette_ui(&ctx, ui.max_rect());
+        self.search_ui(&ctx, ui.max_rect());
+        self.jump_ui(&ctx, ui.max_rect());
+        self.save_later(ctx.input(|i| i.time));
         self.toasts.show(&ctx, layout.body);
     }
 
@@ -160,6 +250,40 @@ impl FerriteApp {
         if let Some(done) = self.file_ops.pump(self.explorer.workers_mut()) {
             self.finished(done, false);
         }
+        self.pump_index();
+    }
+
+    fn pump_index(&mut self) {
+        let Some(index) = &mut self.index else { return };
+        while let Some(response) = index.try_recv() {
+            match response {
+                Response::Progress { records, done } => {
+                    self.index_status = IndexStatus { records, done };
+                    // Re-run what is on screen so it reflects the new data.
+                    if let Some(search) = &mut self.search {
+                        search.refresh(index, true);
+                    }
+                    if let (Some(timeline), true) = (&mut self.timeline, done) {
+                        timeline.request(index, today_start());
+                    }
+                }
+                Response::Search {
+                    id,
+                    hits,
+                    total,
+                    elapsed,
+                } => {
+                    if let Some(search) = &mut self.search {
+                        search.receive(id, hits, total, elapsed);
+                    }
+                }
+                Response::Recent { id, files } => {
+                    if let Some(timeline) = &mut self.timeline {
+                        timeline.receive(id, files);
+                    }
+                }
+            }
+        }
     }
 
     fn finished(&mut self, done: Finished, changed: bool) {
@@ -176,7 +300,11 @@ impl FerriteApp {
     // -- Input ---------------------------------------------------------------
 
     fn handle_input(&mut self, ctx: &Context) {
-        if self.palette.is_some() || self.path_edit.is_some() {
+        if self.palette.is_some()
+            || self.path_edit.is_some()
+            || self.search.is_some()
+            || self.jump.is_some()
+        {
             return; // they read their own keys while drawing
         }
         if let Some(session) = &mut self.rename {
@@ -196,13 +324,63 @@ impl FerriteApp {
             return;
         }
         let actions = ctx.input_mut(|i| self.keymap.take_actions(i));
+        if !actions.is_empty() {
+            // The key that opened a text popup ("/", "z") must not be typed
+            // into it.
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+        }
         for action in actions {
             self.dispatch(action);
         }
     }
 
+    /// Navigation inside the Timeline tab. Returns false for actions it
+    /// leaves to the explorer.
+    fn timeline_action(&mut self, action: Action) -> bool {
+        let page = self.explorer.page_rows.max(1) as isize;
+        let Some(timeline) = &mut self.timeline else {
+            return false;
+        };
+        match action {
+            Action::MoveDown => timeline.move_by(1),
+            Action::MoveUp => timeline.move_by(-1),
+            Action::PageDown => timeline.move_by(page),
+            Action::PageUp => timeline.move_by(-page),
+            Action::First => timeline.move_by(isize::MIN / 2),
+            Action::Last => timeline.move_by(isize::MAX / 2),
+            Action::Open => {
+                if let Some(path) = timeline.selected_path() {
+                    self.timeline_active = false;
+                    self.explorer.reveal(&path);
+                }
+            }
+            Action::Cancel | Action::Parent | Action::Timeline => self.close_timeline(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn open_timeline(&mut self) {
+        let Some(index) = &mut self.index else {
+            self.toasts
+                .error("The timeline needs the file index, which is off");
+            return;
+        };
+        let timeline = self.timeline.get_or_insert_with(TimelineView::default);
+        timeline.request(index, today_start());
+        self.timeline_active = true;
+    }
+
+    fn close_timeline(&mut self) {
+        self.timeline = None;
+        self.timeline_active = false;
+    }
+
     /// Runs an action (from a key, the palette, or a test).
     pub fn dispatch(&mut self, action: Action) {
+        if self.timeline_active && self.timeline_action(action) {
+            return;
+        }
         match action {
             Action::CommandPalette => self.palette = Some(Picker::new("Type a command…")),
             Action::EditPath => {
@@ -226,6 +404,16 @@ impl FerriteApp {
             Action::NewFolder => self.new_folder(),
             Action::Compress => self.compress(),
             Action::Refresh => self.explorer.refresh(None),
+            Action::Search => {
+                if self.index.is_some() {
+                    self.search = Some(SearchView::default());
+                } else {
+                    self.toasts
+                        .error("Search needs the file index, which is off");
+                }
+            }
+            Action::FrecencyJump => self.jump = Some(JumpView::default()),
+            Action::Timeline => self.open_timeline(),
             other => self.explorer.perform(other),
         }
     }
@@ -498,6 +686,40 @@ impl FerriteApp {
         }
     }
 
+    fn search_ui(&mut self, ctx: &Context, screen: Rect) {
+        let (Some(search), Some(index)) = (&mut self.search, &mut self.index) else {
+            return;
+        };
+        match search.ui(ctx, screen, index, self.index_status, self.home.as_deref()) {
+            search_view::Outcome::Open => {}
+            search_view::Outcome::Close => self.search = None,
+            search_view::Outcome::Reveal(path) => {
+                self.search = None;
+                self.timeline_active = false;
+                self.explorer.reveal(&path);
+            }
+        }
+    }
+
+    fn jump_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some(jump) = &mut self.jump else { return };
+        match jump.ui(
+            ctx,
+            screen,
+            &self.frecency,
+            now_secs(),
+            self.home.as_deref(),
+        ) {
+            jump_view::Outcome::Open => {}
+            jump_view::Outcome::Close => self.jump = None,
+            jump_view::Outcome::Jump(dir) => {
+                self.jump = None;
+                self.timeline_active = false;
+                self.explorer.navigate_to(dir, None);
+            }
+        }
+    }
+
     fn paint_hints(&self, ctx: &Context) {
         let Some(mode) = &self.hints else { return };
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -533,6 +755,10 @@ impl FerriteApp {
         let current = &self.explorer.current;
         if current.dir != self.shown_dir {
             self.shown_dir = current.dir.clone();
+            if let Some(dir) = &current.dir {
+                self.frecency.visit(&dir.to_string_lossy(), now_secs());
+                self.frecency_dirty = true;
+            }
             let crumbs = current
                 .dir
                 .as_deref()
@@ -541,6 +767,11 @@ impl FerriteApp {
             self.shell.tabs = vec![crumbs.last().cloned().unwrap_or_default()];
             self.shell.breadcrumb = crumbs;
         }
+        self.shell.tabs.truncate(1);
+        if self.timeline.is_some() {
+            self.shell.tabs.push("Timeline".to_owned());
+        }
+        self.shell.active_tab = usize::from(self.timeline_active && self.timeline.is_some());
         self.shell.mode = if self.explorer.is_visual() {
             Mode::Visual
         } else {
@@ -550,7 +781,9 @@ impl FerriteApp {
         self.shell.busy = self.explorer.is_busy() || self.file_ops.is_busy();
 
         let count = format_count(current.entries.len(), "item", "items");
-        self.shell.status = if self.rename.is_some() {
+        self.shell.status = if let (true, Some(t)) = (self.timeline_active, &self.timeline) {
+            t.status()
+        } else if self.rename.is_some() {
             "Bulk rename   ·   :w or Ctrl+S applies   ·   Esc, :q cancels".to_owned()
         } else if self.file_ops.is_busy() {
             "Working…".to_owned()
@@ -740,6 +973,69 @@ mod tests {
         assert_eq!(app.toasts.last(), Some("Undone: Renamed 2 items"));
     }
 
+    /// Pumps until `done` holds (index answers arrive asynchronously).
+    fn pump_until(app: &mut FerriteApp, mut done: impl FnMut(&FerriteApp) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done(app) {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.pump();
+        }
+    }
+
+    fn indexed_app() -> (tempfile::TempDir, FerriteApp) {
+        let tmp = tree();
+        fs::write(tmp.path().join("alpha/annual-report.pdf"), "pdf").unwrap();
+        let mut app = app_at(tmp.path());
+        let roots = vec![tmp.path().to_path_buf()];
+        app.set_index(IndexHandle::start(
+            ferrite_index::crawl::CrawlOptions::new(roots),
+            || {},
+        ));
+        pump_until(&mut app, |a| a.index_status.done);
+        (tmp, app)
+    }
+
+    #[test]
+    fn search_finds_and_reveals() {
+        let (tmp, mut app) = indexed_app();
+        app.dispatch(Action::Search);
+        let search = app.search.as_mut().unwrap();
+        search.query = "anrep ext:pdf".into();
+        search.refresh(app.index.as_mut().unwrap(), false);
+        pump_until(&mut app, |a| {
+            a.search.as_ref().is_some_and(|s| s.total == 1)
+        });
+        let found = app.search.as_ref().unwrap().results[0].path.clone();
+        assert_eq!(found, tmp.path().join("alpha").join("annual-report.pdf"));
+        app.explorer.reveal(&found);
+        app.settle();
+        assert_eq!(
+            app.explorer.current.dir.as_deref(),
+            Some(tmp.path().join("alpha").as_path())
+        );
+    }
+
+    #[test]
+    fn visits_feed_the_jump_list_and_timeline_lists_new_files() {
+        let (tmp, mut app) = indexed_app();
+        app.sync_shell();
+        app.explorer.navigate_to(tmp.path().join("beta"), None);
+        app.settle();
+        app.sync_shell();
+        let ranked = app.frecency.rank("beta", now_secs(), 10);
+        assert_eq!(ranked.len(), 1);
+        assert!(app.frecency_dirty);
+
+        app.dispatch(Action::Timeline);
+        assert!(app.timeline_active);
+        pump_until(&mut app, |a| a.timeline.as_ref().is_some_and(|t| t.loaded));
+        let files = &app.timeline.as_ref().unwrap().files;
+        assert_eq!(files.len(), 2, "readme.md and annual-report.pdf");
+        app.dispatch(Action::Cancel);
+        assert!(app.timeline.is_none());
+    }
+
     #[test]
     fn cancel_leaves_visual_mode() {
         let tmp = tree();
@@ -781,5 +1077,10 @@ mod tests {
         app.dispatch(Action::BulkRename);
         frame(&mut app);
         assert!(app.rename.is_some());
+        app.rename = None;
+        app.dispatch(Action::FrecencyJump);
+        frame(&mut app);
+        frame(&mut app);
+        assert!(app.jump.is_some());
     }
 }

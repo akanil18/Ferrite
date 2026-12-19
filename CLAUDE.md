@@ -158,7 +158,7 @@ All of these must be overridable in `keys.toml`.
 - [x] Phase 1: Core explorer (columns, preview, virtualized lists, theme). 100k-file folder: first rows after ~16 ms (release), ~0.2 ms CPU per frame. Test folder: `cargo run -p ferrite-core --release --example gen_big_folder -- <dir>`
 - [x] Phase 2: Keyboard layer (palette, hints, path bar, vim modes, marks). Debug builds accept `FERRITE_ACTIONS=id,id` to run actions at startup (for scripted checks).
 - [x] Phase 3: File operations + undo/redo + bulk rename. All ops (copy, move, rename, trash, new folder, zip) run as one transaction on a worker and roll back on failure; undo restores from the system trash (not supported by the `trash` crate on macOS). Copy/cut/paste use an internal file clipboard (`y`/`x`/`p` or Ctrl+C/X/V); drag rows onto a folder to move (Ctrl to copy).
-- [ ] Phase 4: Index + search + frecency + timeline
+- [x] Phase 4: Index + search + frecency + timeline. The index service thread crawls home (skipping `.git`, `node_modules`, `target`, `AppData`, ...) and follows changes with notify. Search on 1M synthetic records: 4-10 ms per keystroke (release, `cargo test -p ferrite-index --release -- --ignored --nocapture`). Frecency is saved to `frecency.toml` in the config dir. Timeline opens as a tab (`Shift+T`). Debug builds accept `FERRITE_INDEX_ROOT` and `FERRITE_CONFIG_DIR` overrides.
 - [ ] Phase 5: Rich previews
 - [ ] Phase 6: Panes, tabs, workspaces, terminal
 - [ ] Phase 7: Git badges, size bars, disk map

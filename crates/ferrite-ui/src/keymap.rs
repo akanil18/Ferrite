@@ -151,6 +151,9 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::BulkRename, &["ctrl+r", "f2"]),
     (Action::NewFolder, &["ctrl+shift+n"]),
     (Action::Refresh, &["f5"]),
+    (Action::Search, &["/"]),
+    (Action::FrecencyJump, &["z", "ctrl+p"]),
+    (Action::Timeline, &["shift+t"]),
 ];
 
 impl Default for Keymap {

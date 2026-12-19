@@ -23,6 +23,11 @@ pub enum Command {
     PreviewText(PathBuf),
     /// Run file operations as one transaction.
     RunOps(Vec<Op>),
+    /// Save app state (frecency, workspaces): an atomic write, errors logged.
+    WriteFile {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
     /// Plan (names that don't clash) and run a copy or move into `dest`.
     Transfer {
         sources: Vec<PathBuf>,
@@ -129,6 +134,11 @@ impl JobContext {
                 });
             }
             Command::RunOps(batch) => self.run_ops(batch),
+            Command::WriteFile { path, bytes } => {
+                if let Err(err) = ferrite_core::config::write_atomic(&path, &bytes) {
+                    eprintln!("ferrite: could not save {}: {err}", path.display());
+                }
+            }
             Command::Transfer {
                 sources,
                 dest,

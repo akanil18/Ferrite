@@ -347,7 +347,7 @@ fn drag_and_drop(ui: &Ui, ex: &mut Explorer, columns: &[(Rect, Option<PathBuf>)]
 }
 
 /// A one-line layout that ends in `…` when it does not fit.
-fn single_line(
+pub(crate) fn single_line(
     text: String,
     font: egui::FontId,
     color: egui::Color32,
@@ -376,7 +376,7 @@ fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry) {
 }
 
 /// Folder: a body with a small tab on top, in the folder color.
-fn paint_folder(painter: &Painter, rect: Rect) {
+pub(crate) fn paint_folder(painter: &Painter, rect: Rect) {
     let s = rect.width() / 18.0;
     let at = |x: f32, y: f32| pos2(rect.left() + x * s, rect.top() + y * s);
     let radius = (2.5 * s).round() as u8;
@@ -393,7 +393,7 @@ fn paint_folder(painter: &Painter, rect: Rect) {
 }
 
 /// File: a page with two text lines cut out of it.
-fn paint_file(painter: &Painter, rect: Rect, color: egui::Color32) {
+pub(crate) fn paint_file(painter: &Painter, rect: Rect, color: egui::Color32) {
     let s = rect.width() / 18.0;
     let at = |x: f32, y: f32| pos2(rect.left() + x * s, rect.top() + y * s);
     painter.rect_filled(

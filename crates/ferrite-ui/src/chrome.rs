@@ -63,6 +63,8 @@ pub struct Layout {
     pub status_bar: Rect,
     /// The breadcrumb was clicked this frame (start editing the path).
     pub breadcrumb_clicked: bool,
+    /// A tab pill was clicked this frame.
+    pub tab_clicked: Option<usize>,
     window: Rect,
     radius: u8,
     maximized: bool,
@@ -77,10 +79,11 @@ pub fn begin(ui: &mut Ui, shell: &Shell) -> Layout {
 
     ui.painter().rect_filled(window, radius, theme::PANEL);
 
-    Panel::top("ferrite_title_bar")
+    let tab_clicked = Panel::top("ferrite_title_bar")
         .exact_size(theme::TITLE_BAR_HEIGHT)
         .frame(Frame::new().fill(theme::BAR).corner_radius(top(radius)))
-        .show(ui, |ui| title_bar(ui, shell, maximized));
+        .show(ui, |ui| title_bar(ui, shell, maximized))
+        .inner;
 
     let path = Panel::top("ferrite_path_bar")
         .exact_size(theme::PATH_BAR_HEIGHT)
@@ -103,6 +106,7 @@ pub fn begin(ui: &mut Ui, shell: &Shell) -> Layout {
     Layout {
         path_bar: path.inner.0,
         breadcrumb_clicked: path.inner.1,
+        tab_clicked,
         body,
         status_bar: status.inner,
         window,
@@ -146,7 +150,8 @@ fn bottom(r: u8) -> CornerRadius {
 // Title bar
 // ---------------------------------------------------------------------------
 
-fn title_bar(ui: &mut Ui, shell: &Shell, maximized: bool) {
+/// Returns the tab clicked, if any.
+fn title_bar(ui: &mut Ui, shell: &Shell, maximized: bool) -> Option<usize> {
     let bar = ui.max_rect();
 
     // Registered first so every widget drawn afterwards sits on top of it.
@@ -168,12 +173,23 @@ fn title_bar(ui: &mut Ui, shell: &Shell, maximized: bool) {
         theme::TEXT,
     );
     x = title.right() + 22.0;
+    let mut clicked = None;
     for (i, tab) in shell.tabs.iter().enumerate() {
-        x = tab_pill(ui, x, bar.center().y, tab, i == shell.active_tab) + 6.0;
+        let rect = tab_pill(ui, x, bar.center().y, tab, i == shell.active_tab);
+        let response = ui.interact(rect, Id::new(("ferrite_tab", i)), Sense::click());
+        if response.hovered() && i != shell.active_tab {
+            ui.painter()
+                .rect_filled(rect, theme::CHIP_RADIUS, theme::hover_fill());
+        }
+        if response.clicked() {
+            clicked = Some(i);
+        }
+        x = rect.right() + 6.0;
     }
 
     let right = window_buttons(ui, bar, maximized);
     mode_badge(ui, right - 14.0, bar.center().y, shell.mode);
+    clicked
 }
 
 /// Rounded ember square with a darker `selection` bottom edge. Returns its right edge.
@@ -187,8 +203,8 @@ fn logo_mark(ui: &Ui, left: f32, cy: f32) -> f32 {
     rect.right()
 }
 
-/// Draws one tab pill and returns its right edge.
-fn tab_pill(ui: &Ui, left: f32, cy: f32, label: &str, active: bool) -> f32 {
+/// Draws one tab pill and returns its rect.
+fn tab_pill(ui: &Ui, left: f32, cy: f32, label: &str, active: bool) -> Rect {
     let color = if active {
         theme::TEXT
     } else {
@@ -209,7 +225,7 @@ fn tab_pill(ui: &Ui, left: f32, cy: f32, label: &str, active: bool) -> f32 {
     }
     let text_pos = rect.center() - galley.size() / 2.0;
     ui.painter().galley(text_pos, galley, color);
-    rect.right()
+    rect
 }
 
 /// Draws the NORMAL / VISUAL badge right-aligned at `right`.
