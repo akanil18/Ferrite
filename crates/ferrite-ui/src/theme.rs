@@ -93,6 +93,22 @@ pub fn inactive_selection() -> Color32 {
 }
 
 /// 1 px divider stroke.
+/// Code token colors, mapped onto the palette.
+pub fn token_color(tok: ferrite_preview::Tok) -> Color32 {
+    use ferrite_preview::Tok;
+    match tok {
+        Tok::Plain => TEXT,
+        Tok::Comment => with_opacity(TEXT, 0.42),
+        Tok::Keyword | Tok::Tag => PEACH,
+        Tok::String => SUCCESS,
+        Tok::Number => GIT_MODIFIED,
+        Tok::Function | Tok::Heading => EMBER,
+        Tok::Type => FILE,
+        Tok::Attribute => FOLDER,
+        Tok::Punctuation => with_opacity(TEXT, 0.6),
+    }
+}
+
 pub fn divider() -> Stroke {
     Stroke::new(1.0, with_opacity(Color32::WHITE, DIVIDER_OPACITY))
 }

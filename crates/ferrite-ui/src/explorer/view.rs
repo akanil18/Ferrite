@@ -4,18 +4,16 @@
 //! 100,000 entries costs the same per frame as one with 20.
 
 use egui::text::{LayoutJob, TextWrapping};
-use egui::{Align2, Painter, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{Painter, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use ferrite_core::entry::{Entry, EntryKind};
-use ferrite_core::format::{format_count, format_size};
-use ferrite_preview::text::Preview;
+use ferrite_core::format::format_count;
 
 use std::path::PathBuf;
 
 use egui::Pos2;
 
 use super::{
-    Column, ColumnRole, ColumnStatus, Drag, DropRequest, Explorer, FilePreview, VisibleRow,
-    scroll_into_view,
+    Column, ColumnRole, ColumnStatus, Drag, DropRequest, Explorer, VisibleRow, scroll_into_view,
 };
 use crate::theme;
 
@@ -78,7 +76,7 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer) {
 
     if ex.show_preview {
         let preview = Rect::from_min_max(pos2(body.left() + 3.0 * col_w, body.top()), body.max);
-        preview_pane(ui, preview, ex);
+        super::preview_view::show(ui, preview, ex);
     }
 
     ex.page_rows = ((body.height() / theme::ROW_HEIGHT) as usize)
@@ -367,7 +365,7 @@ pub(crate) fn single_line(
 // Icons
 // ---------------------------------------------------------------------------
 
-fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry) {
+pub(crate) fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry) {
     match entry.kind {
         EntryKind::Dir => paint_folder(painter, rect),
         EntryKind::File => paint_file(painter, rect, theme::FILE),
@@ -423,165 +421,6 @@ fn paint_chevron(painter: &Painter, center: egui::Pos2) {
         ],
         stroke,
     );
-}
-
-// ---------------------------------------------------------------------------
-// Preview pane
-// ---------------------------------------------------------------------------
-
-const PREVIEW_ICON: f32 = 30.0;
-const PREVIEW_HEADER: f32 = 64.0;
-
-fn preview_pane(ui: &mut Ui, rect: Rect, ex: &Explorer) {
-    ui.painter().rect_filled(rect, 0, theme::SUNK);
-    let Some(entry) = ex.current.selected_entry() else {
-        return;
-    };
-    let inner = rect.shrink(theme::PREVIEW_PADDING);
-    if inner.width() <= 0.0 || inner.height() <= 0.0 {
-        return;
-    }
-
-    let subtitle = if entry.is_dir() {
-        folder_summary(&ex.child)
-    } else {
-        format_size(entry.size)
-    };
-    let header = Rect::from_min_size(inner.min, vec2(inner.width(), PREVIEW_HEADER));
-    preview_header(ui, header, entry, &subtitle);
-
-    if let Some(file) = ex.preview.as_ref().filter(|p| p.entry.name == entry.name) {
-        let body = Rect::from_min_max(pos2(inner.left(), header.bottom() + 14.0), inner.max);
-        file_body(ui, body, file);
-    }
-}
-
-fn folder_summary(child: &Column) -> String {
-    match &child.status {
-        ColumnStatus::Unused | ColumnStatus::Loading => "Folder · loading…".to_owned(),
-        ColumnStatus::Streaming => format!(
-            "Folder · {} so far",
-            format_count(child.entries.len(), "item", "items")
-        ),
-        ColumnStatus::Ready => format!(
-            "Folder · {}",
-            format_count(child.entries.len(), "item", "items")
-        ),
-        ColumnStatus::Failed(err) => format!("Can't open: {err}"),
-    }
-}
-
-fn preview_header(ui: &Ui, rect: Rect, entry: &Entry, subtitle: &str) {
-    let painter = ui.painter();
-    let icon = Rect::from_min_size(
-        pos2(rect.left(), rect.top() + 4.0),
-        Vec2::splat(PREVIEW_ICON),
-    );
-    paint_icon(painter, icon, entry);
-
-    let text_left = icon.right() + 14.0;
-    let width = rect.right() - text_left;
-    let title = painter.layout_job(single_line(
-        entry.name.clone(),
-        theme::ui_bold_font(theme::PREVIEW_TITLE_FONT_SIZE),
-        theme::TEXT,
-        width,
-    ));
-    painter.galley(pos2(text_left, rect.top()), title, theme::TEXT);
-    let sub = painter.layout_job(single_line(
-        subtitle.to_owned(),
-        theme::mono_font(theme::STATUS_FONT_SIZE),
-        theme::text_dim(),
-        width,
-    ));
-    painter.galley(pos2(text_left, rect.top() + 24.0), sub, theme::text_dim());
-    painter.hline(rect.x_range(), rect.bottom(), theme::divider());
-}
-
-fn file_body(ui: &mut Ui, rect: Rect, file: &FilePreview) {
-    let message = match &file.content {
-        None => return,
-        Some(Preview::Empty) => "Empty file",
-        Some(Preview::Binary) => "Binary file · no text preview",
-        Some(Preview::Failed(err)) => err.as_str(),
-        Some(Preview::Text { lines, truncated }) => {
-            text_lines(ui, rect, file, lines, *truncated);
-            return;
-        }
-    };
-    ui.painter().text(
-        rect.left_top(),
-        Align2::LEFT_TOP,
-        message,
-        theme::ui_font(theme::STATUS_FONT_SIZE),
-        theme::text_dim(),
-    );
-}
-
-/// Virtualized text with a line-number gutter.
-fn text_lines(ui: &mut Ui, rect: Rect, file: &FilePreview, lines: &[String], truncated: bool) {
-    let footer = if truncated {
-        theme::PREVIEW_LINE_HEIGHT + 8.0
-    } else {
-        0.0
-    };
-    let area_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - footer));
-    let mut area_ui = ui.new_child(UiBuilder::new().max_rect(area_rect));
-    area_ui.set_clip_rect(area_rect.intersect(ui.clip_rect()));
-    area_ui.spacing_mut().item_spacing = Vec2::ZERO;
-
-    let font = theme::mono_font(theme::CODE_FONT_SIZE);
-    let digits = lines.len().max(1).ilog10() as usize + 1;
-    let gutter = ui
-        .painter()
-        .layout_no_wrap("0".repeat(digits), font.clone(), theme::TEXT)
-        .size()
-        .x
-        + 16.0;
-    let number_color = theme::with_opacity(theme::TEXT, 0.3);
-
-    ScrollArea::vertical()
-        .id_salt(("ferrite_preview", &file.path))
-        .auto_shrink(false)
-        .show_rows(
-            &mut area_ui,
-            theme::PREVIEW_LINE_HEIGHT,
-            lines.len(),
-            |ui, rows| {
-                for i in rows {
-                    let (row, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), theme::PREVIEW_LINE_HEIGHT),
-                        Sense::hover(),
-                    );
-                    let painter = ui.painter();
-                    let y = row.center().y;
-                    painter.text(
-                        pos2(row.left() + gutter - 16.0, y),
-                        Align2::RIGHT_CENTER,
-                        i + 1,
-                        font.clone(),
-                        number_color,
-                    );
-                    painter.text(
-                        pos2(row.left() + gutter, y),
-                        Align2::LEFT_CENTER,
-                        &lines[i],
-                        font.clone(),
-                        theme::TEXT,
-                    );
-                }
-            },
-        );
-
-    if truncated {
-        ui.painter().text(
-            pos2(rect.left(), rect.bottom()),
-            Align2::LEFT_BOTTOM,
-            "Preview shows the start of the file",
-            theme::ui_font(theme::STATUS_FONT_SIZE),
-            theme::text_dim(),
-        );
-    }
 }
 
 #[cfg(test)]

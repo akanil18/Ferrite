@@ -6,18 +6,7 @@ use std::path::Path;
 
 use ferrite_core::jobs::CancelToken;
 
-/// What the preview pane shows for a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Preview {
-    /// Text split into display lines (tabs expanded, long lines cut).
-    Text { lines: Vec<String>, truncated: bool },
-    /// The file looks binary (contains NUL bytes).
-    Binary,
-    /// Zero-length file.
-    Empty,
-    /// The file could not be read.
-    Failed(String),
-}
+use crate::Preview;
 
 /// How much of a file the text preview reads and keeps.
 #[derive(Clone, Copy, Debug)]
@@ -91,6 +80,8 @@ fn read_head(
 /// Decodes UTF-8 leniently. When the read stopped mid-file, a character cut
 /// in half at the end is dropped rather than shown as a replacement char.
 fn decode(bytes: &[u8], truncated: bool) -> String {
+    // A UTF-8 byte order mark (common on Windows) is not content.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let end = match std::str::from_utf8(bytes) {
         Err(e) if truncated && e.error_len().is_none() => e.valid_up_to(),
         _ => bytes.len(),

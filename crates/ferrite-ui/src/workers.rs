@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver, Sender};
 use ferrite_core::jobs::{CancelToken, JobHandle};
 use ferrite_core::listing::{self, ListingMsg};
 use ferrite_core::ops::{self, Op, SystemTrash, TrashBackend};
-use ferrite_preview::text::{self, Preview};
+use ferrite_preview::Preview;
 
 pub type JobId = u64;
 
@@ -20,7 +20,8 @@ pub type JobId = u64;
 #[derive(Clone, Debug)]
 pub enum Command {
     ListDir(PathBuf),
-    PreviewText(PathBuf),
+    /// Load the preview for a file (text, code, image, archive, ...).
+    Preview(PathBuf),
     /// Run file operations as one transaction.
     RunOps(Vec<Op>),
     /// Save app state (frecency, workspaces): an atomic write, errors logged.
@@ -146,8 +147,8 @@ impl JobContext {
             } => {
                 self.run_ops(ops::plan_transfer(&sources, &dest, copy));
             }
-            Command::PreviewText(path) => {
-                if let Some(preview) = text::load_text(&path, &self.token, Default::default()) {
+            Command::Preview(path) => {
+                if let Some(preview) = ferrite_preview::load(&path, &self.token) {
                     self.send(Event::Preview {
                         job: self.job,
                         preview,

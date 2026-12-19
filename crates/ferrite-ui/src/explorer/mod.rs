@@ -5,14 +5,19 @@
 //! shifts columns instead of re-listing: going up turns the parent listing
 //! into the current one, opening turns the child into the current one.
 
+pub mod cache;
+pub mod preview_view;
 pub mod view;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ferrite_core::entry::Entry;
 use ferrite_core::jobs::JobHandle;
 use ferrite_core::listing::ListingMsg;
-use ferrite_preview::text::Preview;
+use ferrite_preview::Preview;
+
+use cache::{Cached, Key, PreviewCache};
 
 use crate::keymap::Action;
 use crate::workers::{Command, Event, JobId, Workers};
@@ -188,14 +193,25 @@ impl Column {
     }
 }
 
-/// Text preview of the selected file.
-#[derive(Debug)]
+/// Preview of the selected file.
 pub struct FilePreview {
     pub path: PathBuf,
     pub entry: Entry,
     /// `None` while loading.
-    pub content: Option<Preview>,
+    pub content: Option<Arc<Preview>>,
+    /// Image previews get a texture the first time they are drawn.
+    pub texture: Option<egui::TextureHandle>,
     job: Option<JobHandle>,
+}
+
+impl FilePreview {
+    fn key(&self) -> Key {
+        Key {
+            path: self.path.clone(),
+            size: self.entry.size,
+            modified: self.entry.modified,
+        }
+    }
 }
 
 /// Which column a click landed in.
@@ -237,6 +253,7 @@ pub struct Explorer {
     pub child: Column,
     /// Set while a file is selected.
     pub preview: Option<FilePreview>,
+    preview_cache: PreviewCache,
     /// Rows visible in the current column, for PageUp/PageDown.
     pub page_rows: usize,
     /// Rows drawn in the last frame, written by the view.
@@ -259,6 +276,7 @@ impl Explorer {
             current,
             child: Column::default(),
             preview: None,
+            preview_cache: PreviewCache::default(),
             page_rows: 10,
             visible: Vec::new(),
             show_preview: true,
@@ -317,7 +335,7 @@ impl Explorer {
             }
             Event::Preview { job, preview } => match &mut self.preview {
                 Some(p) if p.job.as_ref().map(JobHandle::id) == Some(job) => {
-                    p.content = Some(preview);
+                    p.content = Some(Arc::new(preview));
                     p.job = None;
                 }
                 _ => return Some(Event::Preview { job, preview }),
@@ -458,7 +476,7 @@ impl Explorer {
         self.parent = parent;
         self.current = current;
         self.child = Column::default();
-        self.preview = None;
+        self.stash_preview();
     }
 
     /// Shows `path`'s folder with `path` selected (for files and folders).
@@ -546,28 +564,55 @@ impl Explorer {
             self.current.selected_path(),
         ) else {
             self.child = Column::default();
-            self.preview = None;
+            self.stash_preview();
             return;
         };
         if entry.is_dir() {
-            self.preview = None;
+            self.stash_preview();
             if self.child.dir.as_deref() != Some(path.as_path()) {
                 self.child = Column::load(&mut self.workers, path, None);
             }
         } else {
             self.child = Column::default();
             if self.preview.as_ref().map(|p| p.path.as_path()) != Some(path.as_path()) {
-                self.preview = Some(FilePreview {
-                    job: Some(self.workers.submit(Command::PreviewText(path.clone()))),
+                self.stash_preview();
+                let mut preview = FilePreview {
                     path,
                     entry,
                     content: None,
-                });
+                    texture: None,
+                    job: None,
+                };
+                match self.preview_cache.take(&preview.key()) {
+                    Some(hit) => {
+                        preview.content = Some(hit.preview);
+                        preview.texture = hit.texture;
+                    }
+                    None => {
+                        preview.job =
+                            Some(self.workers.submit(Command::Preview(preview.path.clone())));
+                    }
+                }
+                self.preview = Some(preview);
             }
         }
     }
 
-    /// True while any column or the preview is still loading.
+    /// Moves the current preview (if loaded) into the cache.
+    fn stash_preview(&mut self) {
+        if let Some(old) = self.preview.take()
+            && let Some(content) = old.content.clone()
+        {
+            self.preview_cache.put(
+                old.key(),
+                Cached {
+                    preview: content,
+                    texture: old.texture,
+                },
+            );
+        }
+    }
+
     /// True while any listing (including an in-place reload) or preview runs.
     pub fn is_busy(&self) -> bool {
         self.parent.job.is_some()
@@ -663,10 +708,78 @@ mod tests {
         assert_eq!(ex.child.dir, None);
         let preview = ex.preview.as_ref().unwrap();
         assert_eq!(preview.entry.name, "notes.txt");
-        let Some(Preview::Text { lines, .. }) = &preview.content else {
+        let Some(Preview::Text { lines, .. }) = preview.content.as_deref() else {
             panic!("expected text, got {:?}", preview.content);
         };
         assert_eq!(lines, &["first line", "second line"]);
+    }
+
+    #[test]
+    fn revisiting_a_file_uses_the_cached_preview() {
+        let tmp = tree();
+        let mut ex = explorer_at(&tmp.path().join("alpha"));
+        ex.perform(Action::MoveDown); // notes.txt
+        ex.settle();
+        let first = ex.preview.as_ref().unwrap().content.clone().unwrap();
+        ex.perform(Action::MoveUp); // inner (a folder)
+        ex.settle();
+        assert!(ex.preview.is_none());
+        ex.perform(Action::MoveDown);
+        let again = ex.preview.as_ref().unwrap();
+        assert!(again.job.is_none(), "served from the cache");
+        assert!(Arc::ptr_eq(again.content.as_ref().unwrap(), &first));
+    }
+
+    /// Draws every kind of preview headlessly to catch layout panics.
+    #[test]
+    fn renders_every_preview_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("a.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        fs::write(
+            dir.join("b.md"),
+            "# T\n\n- [x] item\n\n> q\n\n```\ncode\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+        )
+        .unwrap();
+        image_png(&dir.join("c.png"));
+        let mut zip = zip::ZipWriter::new(fs::File::create(dir.join("d.zip")).unwrap());
+        zip.start_file("x/y.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.finish().unwrap();
+        fs::write(dir.join("e.pdf"), "%PDF").unwrap();
+        let mut ex = explorer_at(dir);
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1240.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        for i in 0..5 {
+            ex.current.select(i);
+            ex.selection_changed();
+            ex.settle();
+            assert!(ex.preview.as_ref().unwrap().content.is_some());
+            for _ in 0..2 {
+                let _ = ctx.run_ui(input.clone(), |ui| view::show(ui, &mut ex));
+            }
+        }
+        // The image got a texture, which the cache keeps.
+        ex.current.select(2);
+        ex.selection_changed();
+        ex.current.select(0);
+        ex.selection_changed();
+        ex.current.select(2);
+        ex.selection_changed();
+        assert!(ex.preview.as_ref().unwrap().texture.is_some());
+    }
+
+    fn image_png(path: &Path) {
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([232, 116, 59, 255]))
+            .save(path)
+            .unwrap();
     }
 
     #[test]
