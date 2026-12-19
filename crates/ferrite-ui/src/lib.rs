@@ -16,6 +16,7 @@ pub mod path_edit;
 pub mod popup;
 pub mod rename_view;
 pub mod search_view;
+pub mod terminal;
 pub mod theme;
 pub mod timeline_view;
 pub mod toast;

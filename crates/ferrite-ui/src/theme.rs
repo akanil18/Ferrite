@@ -93,6 +93,42 @@ pub fn inactive_selection() -> Color32 {
 }
 
 /// 1 px divider stroke.
+/// The 16 base terminal colors, tuned to sit on the warm-dark palette.
+pub const ANSI: [Color32; 16] = [
+    hex(0x3A302A),
+    hex(0xD9614C),
+    SUCCESS,
+    GIT_MODIFIED,
+    hex(0x6F9BC8),
+    hex(0xC78BB0),
+    hex(0x5FA8A8),
+    hex(0xCFC6B8),
+    GIT_IGNORED,
+    EMBER,
+    hex(0xA8E0B4),
+    FOLDER,
+    hex(0x9CC3E6),
+    hex(0xE0A8CC),
+    hex(0x8FD0CC),
+    TEXT,
+];
+
+/// An indexed terminal color: the 16 above, the 6x6x6 cube, then grays.
+pub fn ansi_color(i: u8) -> Color32 {
+    match i {
+        0..=15 => ANSI[i as usize],
+        16..=231 => {
+            let n = i - 16;
+            let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            Color32::from_rgb(level(n / 36), level(n / 6 % 6), level(n % 6))
+        }
+        _ => {
+            let v = 8 + (i - 232) * 10;
+            Color32::from_rgb(v, v, v)
+        }
+    }
+}
+
 /// Code token colors, mapped onto the palette.
 pub fn token_color(tok: ferrite_preview::Tok) -> Color32 {
     use ferrite_preview::Tok;
@@ -130,6 +166,12 @@ pub const ROW_PILL_INSET_Y: f32 = 3.0;
 /// Narrowest a column may shrink to in a small window.
 pub const MIN_COLUMN_WIDTH: f32 = 170.0;
 /// Narrowest the preview pane may get before columns shrink.
+/// Header above each pane when the window is split.
+pub const PANE_HEADER_HEIGHT: f32 = 30.0;
+/// Space between split panes.
+pub const PANE_GAP: f32 = 6.0;
+/// Share of the body the terminal panel takes.
+pub const TERMINAL_SHARE: f32 = 0.36;
 pub const MIN_PREVIEW_WIDTH: f32 = 260.0;
 /// Command palette and pickers.
 pub const PALETTE_WIDTH: f32 = 600.0;
