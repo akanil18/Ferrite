@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 egui.workspace = true
 crossbeam-channel.workspace = true
+nucleo.workspace = true
 ferrite-core.workspace = true
 ferrite-preview.workspace = true
 

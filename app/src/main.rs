@@ -1,18 +1,18 @@
 //! Ferrite: a fast, keyboard-first file explorer.
+//!
+//! Usage: `ferrite [folder]` (defaults to the current folder).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 
 use eframe::egui;
-use ferrite_core::format::format_count;
-use ferrite_ui::chrome::{self, Shell};
-use ferrite_ui::explorer::{ColumnStatus, Explorer, view};
-use ferrite_ui::keymap::Keymap;
+use ferrite_ui::app::FerriteApp;
 use ferrite_ui::theme;
-use ferrite_ui::workers::Workers;
 
 fn main() -> eframe::Result {
+    let home = std::env::home_dir();
+    let start = start_dir(home.as_ref());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Ferrite")
@@ -26,86 +26,36 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Ferrite",
         options,
-        Box::new(|cc| Ok(Box::new(FerriteApp::new(&cc.egui_ctx)))),
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            let mut app = FerriteApp::new(move || ctx.request_repaint(), start, home);
+            if cfg!(debug_assertions)
+                && let Ok(ids) = std::env::var("FERRITE_ACTIONS")
+            {
+                app.queue_actions(&ids);
+            }
+            Ok(Box::new(App(app)))
+        }),
     )
 }
 
-struct FerriteApp {
-    shell: Shell,
-    explorer: Explorer,
-    keymap: Keymap,
-    home: Option<PathBuf>,
-    /// Folder the breadcrumb was last built for.
-    shown_dir: Option<PathBuf>,
-}
-
-impl FerriteApp {
-    fn new(ctx: &egui::Context) -> Self {
-        theme::apply(ctx);
-        let repaint = ctx.clone();
-        let workers = Workers::new(move || repaint.request_repaint());
-        let home = std::env::home_dir();
-        Self {
-            explorer: Explorer::new(workers, start_dir(home.as_ref())),
-            shell: Shell::default(),
-            keymap: Keymap::default(),
-            home,
-            shown_dir: None,
-        }
-    }
-
-    fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-        for action in ctx.input_mut(|i| self.keymap.take_actions(i)) {
-            self.explorer.perform(action);
-        }
-    }
-
-    /// Mirrors explorer state into the title, path and status bars.
-    fn sync_shell(&mut self) {
-        let current = &self.explorer.current;
-        if current.dir != self.shown_dir {
-            self.shown_dir = current.dir.clone();
-            let crumbs = current
-                .dir
-                .as_deref()
-                .map(|d| ferrite_core::paths::breadcrumb(d, self.home.as_deref()))
-                .unwrap_or_default();
-            self.shell.tabs = vec![crumbs.last().cloned().unwrap_or_default()];
-            self.shell.breadcrumb = crumbs;
-        }
-
-        let count = format_count(current.entries.len(), "item", "items");
-        self.shell.status = match &current.status {
-            ColumnStatus::Loading => "Loading…".to_owned(),
-            ColumnStatus::Streaming => format!("{count} so far…"),
-            ColumnStatus::Failed(err) => format!("Can't read this folder: {err}"),
-            ColumnStatus::Ready | ColumnStatus::Unused => {
-                format!("{count}   ·   j/k move   h/l navigate")
-            }
-        };
-        self.shell.busy = self.explorer.is_busy();
-    }
-}
-
-/// Folder Ferrite starts in: the working directory, else home. Reading the
-/// working directory is process state, not disk I/O.
+/// The folder from the command line, else the working directory, else home.
+/// (Reading the working directory is process state, not disk I/O.)
 fn start_dir(home: Option<&PathBuf>) -> PathBuf {
-    std::env::current_dir()
-        .ok()
+    std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
         .or_else(|| home.cloned())
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-impl eframe::App for FerriteApp {
+struct App(FerriteApp);
+
+impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.explorer.poll();
-        self.handle_keys(&ctx);
-        self.sync_shell();
-        chrome::show(ui, &self.shell, |body| view::show(body, &mut self.explorer));
+        self.0.ui(ui);
     }
 
     /// Fully transparent so the window's rounded corners show the desktop.

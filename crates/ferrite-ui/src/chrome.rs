@@ -46,11 +46,31 @@ pub struct Shell {
     pub status: String,
     /// Shows "Loading" instead of "Ready" on the right of the status bar.
     pub busy: bool,
+    /// The path editor is open, so the breadcrumb is not drawn.
+    pub path_editing: bool,
+    /// Right side of the path bar (git branch, ahead/behind).
+    pub path_extra: Option<String>,
 }
 
-/// Draws the whole window frame and calls `body` for the area between the
-/// path bar and the status bar.
-pub fn show(ui: &mut Ui, shell: &Shell, body: impl FnOnce(&mut Ui)) {
+/// Where things went, from [`begin`]; pass it to [`end`].
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    /// The path bar; the app draws the path editor here while editing.
+    pub path_bar: Rect,
+    /// Space between the path bar and the status bar.
+    pub body: Rect,
+    /// The status bar (toasts sit just above it).
+    pub status_bar: Rect,
+    /// The breadcrumb was clicked this frame (start editing the path).
+    pub breadcrumb_clicked: bool,
+    window: Rect,
+    radius: u8,
+    maximized: bool,
+}
+
+/// Draws the window frame, title bar, path bar and status bar, and returns
+/// where the body goes. Draw the body, then call [`end`].
+pub fn begin(ui: &mut Ui, shell: &Shell) -> Layout {
     let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
     let radius = if maximized { 0 } else { theme::WINDOW_RADIUS };
     let window = ui.max_rect();
@@ -62,30 +82,45 @@ pub fn show(ui: &mut Ui, shell: &Shell, body: impl FnOnce(&mut Ui)) {
         .frame(Frame::new().fill(theme::BAR).corner_radius(top(radius)))
         .show(ui, |ui| title_bar(ui, shell, maximized));
 
-    Panel::top("ferrite_path_bar")
+    let path = Panel::top("ferrite_path_bar")
         .exact_size(theme::PATH_BAR_HEIGHT)
         .frame(Frame::new().fill(theme::BAR))
-        .show(ui, |ui| path_bar(ui, &shell.breadcrumb));
+        .show(ui, |ui| path_bar(ui, shell));
 
-    Panel::bottom("ferrite_status_bar")
+    let status = Panel::bottom("ferrite_status_bar")
         .exact_size(theme::STATUS_BAR_HEIGHT)
         .frame(
             Frame::new()
                 .fill(theme::STATUS)
                 .corner_radius(bottom(radius)),
         )
-        .show(ui, |ui| status_bar(ui, &shell.status, shell.busy));
+        .show(ui, |ui| {
+            status_bar(ui, &shell.status, shell.busy);
+            ui.max_rect()
+        });
 
-    CentralPanel::no_frame().show(ui, body);
-
-    ui.painter().rect_stroke(
+    let body = CentralPanel::no_frame().show(ui, |ui| ui.max_rect()).inner;
+    Layout {
+        path_bar: path.inner.0,
+        breadcrumb_clicked: path.inner.1,
+        body,
+        status_bar: status.inner,
         window,
         radius,
+        maximized,
+    }
+}
+
+/// Finishes the frame: window outline and resize handles (on top of the body).
+pub fn end(ui: &mut Ui, layout: &Layout) {
+    ui.painter().rect_stroke(
+        layout.window,
+        layout.radius,
         Stroke::new(1.0, theme::BG_APP),
         StrokeKind::Inside,
     );
-    if !maximized {
-        resize_handles(ui, window);
+    if !layout.maximized {
+        resize_handles(ui, layout.window);
     }
 }
 
@@ -263,8 +298,31 @@ fn window_button(ui: &mut Ui, rect: Rect, kind: WindowButton) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Breadcrumb in DM Mono; the last segment is drawn in ember.
-fn path_bar(ui: &mut Ui, segments: &[String]) {
+/// Breadcrumb (unless editing) and the right-aligned extra text. Returns the
+/// bar rect and whether it was clicked.
+fn path_bar(ui: &mut Ui, shell: &Shell) -> (Rect, bool) {
     let bar = ui.max_rect();
+    if let Some(extra) = &shell.path_extra {
+        ui.painter().text(
+            pos2(bar.right() - theme::BAR_PADDING_X, bar.center().y),
+            Align2::RIGHT_CENTER,
+            extra,
+            theme::mono_font(theme::STATUS_FONT_SIZE),
+            theme::SUCCESS,
+        );
+    }
+    if shell.path_editing {
+        return (bar, false);
+    }
+    let clicked = ui
+        .interact(bar, Id::new("ferrite_breadcrumb"), Sense::click())
+        .on_hover_cursor(CursorIcon::Text)
+        .clicked();
+    paint_breadcrumb(ui, bar, &shell.breadcrumb);
+    (bar, clicked)
+}
+
+fn paint_breadcrumb(ui: &Ui, bar: Rect, segments: &[String]) {
     let cy = bar.center().y;
     let font = theme::mono_font(theme::PATH_FONT_SIZE);
     let painter = ui.painter();
@@ -407,13 +465,19 @@ mod tests {
             mode: Mode::Visual,
             status: "3 items".into(),
             busy: true,
+            path_extra: Some("main ↑1".into()),
+            ..Default::default()
         };
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
             ..Default::default()
         };
         for _ in 0..2 {
-            let output = ctx.run_ui(input.clone(), |ui| show(ui, &shell, |_| {}));
+            let output = ctx.run_ui(input.clone(), |ui| {
+                let layout = begin(ui, &shell);
+                assert!(layout.body.height() > 0.0);
+                end(ui, &layout);
+            });
             assert!(!output.shapes.is_empty());
         }
     }
