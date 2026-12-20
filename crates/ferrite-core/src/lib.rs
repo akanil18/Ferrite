@@ -16,5 +16,6 @@ pub mod rename;
 pub mod testdata;
 pub mod time;
 pub mod treemap;
+pub mod ui_state;
 pub mod undo;
 pub mod workspace;
