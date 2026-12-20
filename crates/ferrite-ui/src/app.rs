@@ -150,7 +150,6 @@ pub struct FerriteApp {
     pub keymap: Keymap,
     pub shell: Shell,
     pub toasts: Toasts,
-    pub marks: BTreeMap<char, PathBuf>,
     home: Option<PathBuf>,
     shown_dir: Option<PathBuf>,
     palette: Option<Picker<PaletteEntry>>,
@@ -221,7 +220,6 @@ impl FerriteApp {
             keymap: Keymap::default(),
             shell: Shell::default(),
             toasts: Toasts::default(),
-            marks: BTreeMap::new(),
             home,
             shown_dir: None,
             palette: None,
@@ -260,6 +258,11 @@ impl FerriteApp {
     }
 
     /// Uses view settings saved by the last run, saving changes to `file`.
+    /// Saves `ui.toml` soon (after a change made outside the app).
+    pub fn mark_ui_state_changed(&mut self) {
+        self.ui_state_dirty = true;
+    }
+
     pub fn set_ui_state(&mut self, state: UiState, file: Option<PathBuf>) {
         self.ui_state = state;
         self.ui_state_file = file;
@@ -1153,12 +1156,31 @@ impl FerriteApp {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             self.toasts.info(format!("Mark '{letter}' set on {name}"));
-            self.marks.insert(letter, path);
+            self.ui_state.marks.insert(letter.to_string(), path);
+            self.ui_state_dirty = true;
         }
     }
 
+    /// Status line while choosing a mark: the letters set and where they
+    /// point.
+    fn marks_hint(&self) -> String {
+        if self.ui_state.marks.is_empty() {
+            return "No marks yet (m<letter> sets one)   ·   Esc cancels".to_owned();
+        }
+        let marks: Vec<String> = self
+            .ui_state
+            .marks
+            .iter()
+            .map(|(letter, path)| {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                format!("{letter} {}", name.to_string_lossy())
+            })
+            .collect();
+        format!("Jump to mark:  {}   ·   Esc cancels", marks.join("  ·  "))
+    }
+
     pub fn jump_to_mark(&mut self, letter: char) {
-        match self.marks.get(&letter).cloned() {
+        match self.ui_state.marks.get(&letter.to_string()).cloned() {
             Some(path) => self.explorer.reveal(&path),
             None => self.toasts.error(format!("No mark '{letter}'")),
         }
@@ -1854,7 +1876,7 @@ impl FerriteApp {
         } else if let Some(p) = self.pending {
             match p {
                 Pending::SetMark => "Set mark: press a letter   ·   Esc cancels".to_owned(),
-                Pending::JumpToMark => "Jump to mark: press a letter   ·   Esc cancels".to_owned(),
+                Pending::JumpToMark => self.marks_hint(),
                 Pending::Sort => "Sort by: n name   s size   m modified   t type   r reverse   ·   again reverses   ·   Esc cancels".to_owned(),
             }
         } else if let Some(range) = self.explorer.visual_range() {
@@ -1953,7 +1975,12 @@ mod tests {
         let mut app = app_at(tmp.path());
         app.explorer.perform(Action::Last);
         app.set_mark('a');
-        assert_eq!(app.marks[&'a'], tmp.path().join("readme.md"));
+        assert_eq!(app.ui_state.marks["a"], tmp.path().join("readme.md"));
+        assert!(app.ui_state_dirty);
+        assert_eq!(
+            app.marks_hint(),
+            "Jump to mark:  a readme.md   ·   Esc cancels"
+        );
         app.explorer.navigate_to(tmp.path().join("alpha"), None);
         app.settle();
         app.jump_to_mark('a');

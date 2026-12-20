@@ -62,8 +62,16 @@ fn main() -> eframe::Result {
             app.set_frecency(frecency, file);
             let (workspaces, file) = load_state("workspaces.toml", Workspaces::from_toml);
             app.set_workspaces(workspaces, file);
-            let (ui_state, file) = load_state("ui.toml", UiState::from_toml);
+            let (mut ui_state, file) = load_state("ui.toml", UiState::from_toml);
+            let gone = ui_state.drop_missing_marks();
             app.set_ui_state(ui_state, file);
+            if !gone.is_empty() {
+                app.mark_ui_state_changed();
+                app.toasts.info(format!(
+                    "Removed marks whose files are gone: {}",
+                    gone.join(", ")
+                ));
+            }
             if let Some(report) = &crash {
                 app.toasts.error(format!(
                     "Ferrite closed unexpectedly last time. Details: {}",
