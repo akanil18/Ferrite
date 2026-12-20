@@ -74,7 +74,12 @@ pub trait TrashBackend: Send + Sync {
 pub struct SystemTrash;
 
 impl TrashBackend for SystemTrash {
+    /// On NTFS, items go straight into the Recycle Bin folder (one rename,
+    /// however big); anything else goes through the shell.
     fn trash(&self, path: &Path) -> io::Result<()> {
+        if crate::recycle_bin::recycle(path)? {
+            return Ok(());
+        }
         trash::delete(path).map_err(io::Error::other)
     }
 
@@ -88,6 +93,9 @@ impl TrashBackend for SystemTrash {
         )
     ))]
     fn restore(&self, path: &Path) -> io::Result<()> {
+        if crate::recycle_bin::restore(path)? {
+            return Ok(());
+        }
         let name = path.file_name().unwrap_or_default();
         let parent = path.parent().unwrap_or(Path::new(""));
         let item = trash::os_limited::list()
