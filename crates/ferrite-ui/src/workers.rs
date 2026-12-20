@@ -9,9 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
-use ferrite_core::entry::SortOrder;
 use ferrite_core::jobs::{CancelToken, JobHandle};
-use ferrite_core::listing::{self, ListingMsg};
+use ferrite_core::listing::{self, ListOptions, ListingMsg};
 use ferrite_core::ops::{self, Op, SystemTrash, TrashBackend};
 use ferrite_index::git::RepoStatus;
 use ferrite_plugins::Previewer;
@@ -23,7 +22,12 @@ pub type JobId = u64;
 #[derive(Clone, Debug)]
 pub enum Command {
     /// List a folder, sorted on the worker.
-    ListDir { dir: PathBuf, sort: SortOrder },
+    ListDir {
+        dir: PathBuf,
+        options: ListOptions,
+        /// Listed even if the options would leave it out.
+        keep: Option<String>,
+    },
     /// Load the preview for a file (text, code, image, archive, ...).
     Preview(PathBuf),
     /// Run file operations as one transaction.
@@ -123,8 +127,8 @@ pub struct Workers {
     trash: Arc<dyn TrashBackend>,
     /// Lua previewers, asked before the built-in ones.
     plugins: Option<Previewer>,
-    /// The order listings from [`Workers::list`] come in.
-    pub sort: SortOrder,
+    /// What listings from [`Workers::list`] include, and their order.
+    pub options: ListOptions,
 }
 
 impl Workers {
@@ -138,7 +142,7 @@ impl Workers {
             next_id: 0,
             trash: Arc::new(SystemTrash),
             plugins: None,
-            sort: SortOrder::default(),
+            options: ListOptions::default(),
         }
     }
 
@@ -164,14 +168,14 @@ impl Workers {
             next_id: 0,
             trash: Arc::clone(&self.trash),
             plugins: self.plugins.clone(),
-            sort: self.sort,
+            options: self.options,
         }
     }
 
-    /// Lists `dir` in this workers' sort order.
-    pub fn list(&mut self, dir: PathBuf) -> JobHandle {
-        let sort = self.sort;
-        self.submit(Command::ListDir { dir, sort })
+    /// Lists `dir` with these workers' options, always including `keep`.
+    pub fn list(&mut self, dir: PathBuf, keep: Option<String>) -> JobHandle {
+        let options = self.options;
+        self.submit(Command::ListDir { dir, options, keep })
     }
 
     /// The function that wakes the UI (shared with other background work).
@@ -240,8 +244,8 @@ impl JobContext {
 
     fn run_command(&self, command: Command) {
         match command {
-            Command::ListDir { dir, sort } => {
-                listing::list_dir_sorted(&dir, sort, &self.token, |msg| {
+            Command::ListDir { dir, options, keep } => {
+                listing::list_dir_opts(&dir, options, keep.as_deref(), &self.token, |msg| {
                     self.send(Event::Listing { job: self.job, msg });
                 });
             }
@@ -352,7 +356,7 @@ mod tests {
         // The next job runs normally.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("a.txt"), "x").unwrap();
-        let _list = workers.list(tmp.path().to_path_buf());
+        let _list = workers.list(tmp.path().to_path_buf(), None);
         let mut done = false;
         while let Some(event) = workers.recv_timeout(Duration::from_secs(10)) {
             if let Event::Listing {

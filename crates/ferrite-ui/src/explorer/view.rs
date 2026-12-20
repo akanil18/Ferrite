@@ -202,6 +202,7 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
             visual: range,
             git: git.as_deref(),
             sizes: sizes.as_deref().filter(|_| role == ColumnRole::Current),
+            hide_extensions: ex.hide_extensions,
         };
         if let Some((index, double)) = column_view(
             ui,
@@ -321,6 +322,7 @@ fn column_view(
             };
             let entry = &entries[i];
             let extra = RowExtra {
+                hide_extension: info.hide_extensions,
                 badge: match (info.git, dir) {
                     (Some(git), Some(dir)) => git.badge(&dir.join(&entry.name)),
                     _ => None,
@@ -381,11 +383,14 @@ struct RowInfo<'a> {
     git: Option<&'a RepoStatus>,
     /// Sizes of the column's children, for size bars.
     sizes: Option<&'a DirSizes>,
+    hide_extensions: bool,
 }
 
 /// Per-row extras: a git badge and the share of the parent's size.
 #[derive(Clone, Copy, Default)]
 struct RowExtra {
+    /// Draw the name without its extension.
+    hide_extension: bool,
     badge: Option<Badge>,
     share: Option<f32>,
 }
@@ -467,8 +472,13 @@ fn row(
     } else {
         theme::text()
     };
+    let shown = if extra.hide_extension && !entry.is_dir() {
+        without_extension(&entry.name)
+    } else {
+        &entry.name
+    };
     let job = single_line(
-        entry.name.clone(),
+        shown.to_owned(),
         theme::ui_font(theme::ROW_FONT_SIZE),
         color,
         pill.right() - chevron_space - name_left,
@@ -495,6 +505,14 @@ fn row(
         response.on_hover_text(&entry.name);
     }
     (rect, click, dragged)
+}
+
+/// `report.pdf` → `report`; dotfiles and names without a dot stay whole.
+fn without_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(i) if i > 0 => &name[..i],
+        _ => name,
+    }
 }
 
 /// Letter and color of a git badge (ignored rows are dimmed instead).
@@ -686,6 +704,7 @@ mod tests {
                 size: i as u64,
                 modified: None,
                 hidden: false,
+                system: false,
                 is_symlink: false,
             })
             .collect()
@@ -866,6 +885,14 @@ mod tests {
         assert_eq!(l.columns.len(), 3);
         assert_eq!(l.columns[0].1.width(), theme::COLUMN_WIDTH);
         assert_eq!(l.preview.unwrap().left(), 3.0 * theme::COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn hiding_extensions_keeps_dotfiles_whole() {
+        assert_eq!(without_extension("notes.txt"), "notes");
+        assert_eq!(without_extension("archive.tar.gz"), "archive.tar");
+        assert_eq!(without_extension(".gitignore"), ".gitignore");
+        assert_eq!(without_extension("Makefile"), "Makefile");
     }
 
     #[test]

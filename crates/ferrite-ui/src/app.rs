@@ -259,7 +259,7 @@ impl FerriteApp {
         self.ui_state = state;
         self.ui_state_file = file;
         self.explorer.widths = ColumnWidths(self.ui_state.columns).clamped();
-        self.apply_sort(self.ui_state.sort);
+        self.apply_list_options();
     }
 
     /// Sorts every pane by `order` and remembers it.
@@ -269,16 +269,30 @@ impl FerriteApp {
         }
         self.ui_state.sort = order;
         self.ui_state_dirty = true;
-        self.apply_sort(order);
+        self.apply_list_options();
         self.toasts.info(format!("Sorted by {}", order.label()));
     }
 
-    /// Lists every pane (and new ones) in `order`.
-    fn apply_sort(&mut self, order: SortOrder) {
-        self.workers.sort = order;
+    /// Lists every pane (and new ones) with the remembered options: sort
+    /// order and which files are shown.
+    fn apply_list_options(&mut self) {
+        let options = self.ui_state.list_options();
+        let hide_extensions = self.ui_state.hide_extensions;
+        self.workers.options = options;
         for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
-            ex.set_sort(order);
+            ex.set_list_options(options);
+            ex.hide_extensions = hide_extensions;
         }
+    }
+
+    /// Flips one of the view switches in `ui.toml` and applies it.
+    fn toggle_view(&mut self, flag: fn(&mut UiState) -> &mut bool, on: &str, off: &str) {
+        let value = flag(&mut self.ui_state);
+        *value = !*value;
+        let now = *value;
+        self.ui_state_dirty = true;
+        self.apply_list_options();
+        self.toasts.info(if now { on } else { off });
     }
 
     fn sort_by(&mut self, key: SortKey) {
@@ -787,6 +801,21 @@ impl FerriteApp {
             Action::HintJump => self.start_hints(),
             Action::SetMark => self.pending = Some(Pending::SetMark),
             Action::SortMenu => self.pending = Some(Pending::Sort),
+            Action::ToggleHidden => self.toggle_view(
+                |s| &mut s.show_hidden,
+                "Showing hidden files",
+                "Hiding hidden files",
+            ),
+            Action::ToggleSystemFiles => self.toggle_view(
+                |s| &mut s.show_system,
+                "Showing protected system files (with hidden files shown)",
+                "Hiding protected system files",
+            ),
+            Action::ToggleExtensions => self.toggle_view(
+                |s| &mut s.hide_extensions,
+                "Hiding file extensions",
+                "Showing file extensions",
+            ),
             Action::Back => {
                 self.explorer.go_back();
             }
@@ -1393,6 +1422,7 @@ impl FerriteApp {
         let mut ex = Explorer::new(self.workers.sibling(), dir);
         ex.size_bars = self.size_bars;
         ex.widths = ColumnWidths(self.ui_state.columns).clamped();
+        ex.hide_extensions = self.ui_state.hide_extensions;
         ex
     }
 
@@ -1743,7 +1773,10 @@ impl FerriteApp {
         self.shell.path_extra = self.explorer.git.as_ref().and_then(|g| g.summary());
         self.shell.busy = self.explorer.is_busy() || self.file_ops.is_busy();
 
-        let count = format_count(current.entries.len(), "item", "items");
+        let mut count = format_count(current.entries.len(), "item", "items");
+        if current.hidden > 0 {
+            count.push_str(&format!(" ({} hidden)", current.hidden));
+        }
         self.shell.status = if let (true, Some(t)) = (self.timeline_active, &self.timeline) {
             t.status()
         } else if self.disk_map_active {
@@ -2061,6 +2094,40 @@ mod tests {
             ["alpha", "beta", "big.bin", "readme.md", "small.txt"]
         );
         assert!(app.ui_state.sort.is_default());
+    }
+
+    #[test]
+    fn hidden_files_toggle_and_the_folder_we_are_in_stays_listed() {
+        let tmp = tree();
+        fs::write(tmp.path().join(".dotfile"), "").unwrap();
+        fs::create_dir(tmp.path().join(".config")).unwrap();
+        fs::write(tmp.path().join(".config").join("app.toml"), "").unwrap();
+        let mut app = app_at(tmp.path());
+        assert_eq!(names(&app), ["alpha", "beta", "readme.md"]);
+        assert_eq!(app.explorer.current.hidden, 2);
+
+        app.dispatch(Action::ToggleHidden);
+        app.settle();
+        assert_eq!(
+            names(&app),
+            [".config", "alpha", "beta", ".dotfile", "readme.md"]
+        );
+        assert_eq!(app.explorer.current.hidden, 0);
+        assert!(app.ui_state.show_hidden && app.ui_state_dirty);
+
+        // Inside a hidden folder with hidden files off, going up still
+        // selects the folder we came from.
+        app.dispatch(Action::First);
+        app.dispatch(Action::Open);
+        app.settle();
+        app.dispatch(Action::ToggleHidden);
+        app.settle();
+        app.dispatch(Action::Parent);
+        app.settle();
+        assert_eq!(selected(&app), ".config");
+
+        app.dispatch(Action::ToggleExtensions);
+        assert!(app.explorer.hide_extensions);
     }
 
     #[test]

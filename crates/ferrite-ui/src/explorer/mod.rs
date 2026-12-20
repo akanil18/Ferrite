@@ -15,6 +15,7 @@ use std::sync::Arc;
 use ferrite_core::entry::{Entry, SortKey, SortOrder, sort_entries_by};
 use ferrite_core::history::History;
 use ferrite_core::jobs::JobHandle;
+use ferrite_core::listing::ListOptions;
 use ferrite_core::listing::ListingMsg;
 use ferrite_index::git::RepoStatus;
 use ferrite_index::sizes::DirSizes;
@@ -58,12 +59,14 @@ pub struct Column {
     reloading: bool,
     /// Row to fall back to if the wanted name disappeared (after a delete).
     fallback: Option<usize>,
+    /// Entries the listing left out (hidden files).
+    pub hidden: usize,
 }
 
 impl Column {
     fn load(workers: &mut Workers, dir: PathBuf, want: Option<String>) -> Self {
         Self {
-            job: Some(workers.list(dir.clone())),
+            job: Some(workers.list(dir.clone(), want.clone())),
             dir: Some(dir),
             status: ColumnStatus::Loading,
             want,
@@ -100,6 +103,10 @@ impl Column {
     fn apply(&mut self, msg: ListingMsg) -> bool {
         let before = self.selected_name().map(str::to_owned);
         match msg {
+            ListingMsg::Hidden(n) => {
+                self.hidden = n;
+                return false;
+            }
             ListingMsg::Chunk(_) if self.reloading => return false,
             ListingMsg::Chunk(chunk) => {
                 let start = self.entries.len();
@@ -167,7 +174,7 @@ impl Column {
         if !self.reloading {
             self.status = ColumnStatus::Loading;
         }
-        self.job = Some(workers.list(dir));
+        self.job = Some(workers.list(dir, self.want.clone()));
     }
 
     /// Moves the selection by `delta` rows, clamped. Returns true if it moved.
@@ -304,6 +311,8 @@ pub struct Explorer {
     pub widths: view::ColumnWidths,
     /// The widths changed and should be saved.
     pub widths_changed: bool,
+    /// Show file names without their extension.
+    pub hide_extensions: bool,
     /// Folders visited, for back and forward.
     history: History,
     /// What was selected in the current folder as of the last poll (the
@@ -336,6 +345,7 @@ impl Explorer {
             widths_changed: false,
             history: History::default(),
             last_selected: None,
+            hide_extensions: false,
         }
     }
 
@@ -454,16 +464,30 @@ impl Explorer {
 
     /// How this pane sorts its folders.
     pub fn sort(&self) -> SortOrder {
-        self.workers.sort
+        self.workers.options.sort
+    }
+
+    /// What this pane lists, and in which order.
+    pub fn list_options(&self) -> ListOptions {
+        self.workers.options
+    }
+
+    /// Lists every column again with `options` (sort, hidden files).
+    pub fn set_list_options(&mut self, options: ListOptions) {
+        if self.workers.options == options {
+            return;
+        }
+        self.workers.options = options;
+        self.refresh(None);
     }
 
     /// Sorts every column by `order` (listed again, in place).
     pub fn set_sort(&mut self, order: SortOrder) {
-        if self.workers.sort == order {
-            return;
-        }
-        self.workers.sort = order;
-        self.refresh(None);
+        let options = ListOptions {
+            sort: order,
+            ..self.workers.options
+        };
+        self.set_list_options(options);
     }
 
     /// Sets the current folder's sizes; in size order, its folders are then
@@ -477,7 +501,7 @@ impl Explorer {
     fn sort_by_known_sizes(&mut self) {
         /// Above this, re-sorting on the UI thread could cost a frame.
         const MAX_RESORT: usize = 50_000;
-        let order = self.workers.sort;
+        let order = self.workers.options.sort;
         if order.key != SortKey::Size
             || self.current.entries.len() > MAX_RESORT
             || self.current.is_loading()

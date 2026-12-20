@@ -70,6 +70,7 @@ impl PathEdit {
                         self.entries.clear();
                         self.job = None;
                     }
+                    ListingMsg::Hidden(_) => {}
                 }
                 None
             }
@@ -186,7 +187,7 @@ impl PathEdit {
             return;
         }
         self.entries.clear();
-        self.job = dir.clone().map(|d| workers.list(d));
+        self.job = dir.clone().map(|d| workers.list(d, None));
         self.dir = dir;
     }
 
@@ -341,6 +342,7 @@ mod tests {
             size: 0,
             modified: None,
             hidden: false,
+            system: false,
             is_symlink: false,
         }
     }
