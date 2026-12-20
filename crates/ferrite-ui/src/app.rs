@@ -507,8 +507,8 @@ impl FerriteApp {
                 self.explorer.reveal(&path);
             }
         } else if self.disk_map_active {
-            let measuring = self.index.is_some();
-            match disk_map::show(&mut body, panes_rect, &self.explorer, measuring) {
+            let index_on = self.index.is_some();
+            match disk_map::show(&mut body, panes_rect, &self.explorer, index_on) {
                 disk_map::Outcome::None => {}
                 disk_map::Outcome::Open(dir) => self.explorer.navigate_to(dir, None),
                 disk_map::Outcome::Reveal(path) => {
@@ -2362,6 +2362,7 @@ mod tests {
         let sizes = ferrite_index::sizes::DirSizes {
             dir: tmp.path().to_path_buf(),
             children: [("beta".to_owned(), 5000), ("alpha".to_owned(), 10)].into(),
+            ..Default::default()
         };
         app.explorer.set_sizes(Arc::new(sizes));
         assert_eq!(

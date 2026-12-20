@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use egui::{Rect, Sense, Stroke, Ui, pos2, vec2};
-use ferrite_core::format::format_size;
+use ferrite_core::format::{format_count, format_size};
 use ferrite_core::treemap::squarify;
 
 use crate::explorer::Explorer;
@@ -33,6 +33,8 @@ pub struct Block {
     pub is_dir: bool,
     /// Merged small items; not clickable.
     pub rest: usize,
+    /// A folder still being measured (its size may grow).
+    pub measuring: bool,
 }
 
 /// The blocks for the explorer's current folder, biggest first, or `None`
@@ -52,6 +54,7 @@ pub fn blocks(ex: &Explorer) -> Option<Vec<Block>> {
             name: e.name.clone(),
             is_dir: e.is_dir(),
             rest: 0,
+            measuring: sizes.measuring.contains(&e.name),
         })
         .filter(|b| b.size > 0)
         .collect();
@@ -63,13 +66,19 @@ pub fn blocks(ex: &Explorer) -> Option<Vec<Block>> {
             size: tail.iter().map(|b| b.size).sum(),
             is_dir: false,
             rest: tail.len(),
+            measuring: tail.iter().any(|b| b.measuring),
         });
     }
     Some(blocks)
 }
 
-/// Draws the map into `rect`. `measuring` says sizes are on their way.
-pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, measuring: bool) -> Outcome {
+/// Draws the map into `rect`. `index_on` says sizes can come at all.
+/// Blocks show as soon as the index's totals arrive; folders still being
+/// measured fill in as they finish.
+pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool) -> Outcome {
+    let sizes = ex.current_sizes();
+    let measuring = sizes.map_or(index_on, |s| !s.complete);
+    let pending = sizes.map_or(0, |s| s.measuring.len());
     let painter = ui.painter().clone();
     painter.rect_filled(rect, 0, theme::sunk());
     let blocks = blocks(ex);
@@ -82,9 +91,18 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, measuring: bool) -> Outcome 
         .and_then(|d| d.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let title = match &blocks {
-        Some(_) => format!("Disk map · {name} · {}", format_size(total)),
-        None => format!("Disk map · {name}"),
+    let title = match (&blocks, pending) {
+        (Some(_), 0) if !measuring => format!("Disk map · {name} · {}", format_size(total)),
+        (Some(_), 0) => format!(
+            "Disk map · {name} · {} so far · measuring…",
+            format_size(total)
+        ),
+        (Some(_), n) => format!(
+            "Disk map · {name} · {} so far · measuring {}…",
+            format_size(total),
+            format_count(n, "folder", "folders")
+        ),
+        (None, _) => format!("Disk map · {name}"),
     };
     let font = theme::mono_font(theme::STATUS_FONT_SIZE);
     painter.text(
@@ -102,7 +120,7 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, measuring: bool) -> Outcome 
     let Some(blocks) = blocks.filter(|b| !b.is_empty()) else {
         let text = if measuring {
             "Measuring…"
-        } else if ex.current_sizes().is_some() {
+        } else if sizes.is_some() {
             "Nothing here takes up space"
         } else {
             "The disk map needs the file index, which is off"
@@ -181,8 +199,13 @@ fn paint_label(painter: &egui::Painter, cell: Rect, block: &Block) {
     let galley = painter.layout_job(job);
     painter.galley(pos2(left, top), galley, theme::text());
     if cell.height() >= 48.0 {
+        let size = format_size(block.size);
         let job = single_line(
-            format_size(block.size),
+            if block.measuring {
+                format!("{size}…")
+            } else {
+                size
+            },
             theme::mono_font(theme::BADGE_FONT_SIZE + 0.5),
             theme::text_dim(),
             width,
@@ -216,10 +239,13 @@ mod tests {
         ex.sizes = Some(Arc::new(DirSizes {
             dir: tmp.path().to_path_buf(),
             children,
+            measuring: ["big".to_owned()].into(),
+            ..Default::default()
         }));
         let blocks = blocks(&ex).unwrap();
         assert_eq!(blocks.len(), MAX_BLOCKS);
         assert_eq!((blocks[0].name.as_str(), blocks[0].is_dir), ("big", true));
+        assert!(blocks[0].measuring && !blocks[1].measuring);
         let last = blocks.last().unwrap();
         assert_eq!(last.rest, 22);
         assert_eq!(last.size, 220);

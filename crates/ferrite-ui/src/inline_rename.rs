@@ -86,10 +86,8 @@ impl InlineRename {
         // One line of text, centred in the row.
         let font = theme::mono_font(theme::ROW_FONT_SIZE);
         let line = ui.fonts_mut(|f| f.row_height(&font));
-        let text_rect = Rect::from_center_size(
-            rect.center(),
-            egui::vec2(rect.width() - 24.0, line),
-        );
+        let text_rect =
+            Rect::from_center_size(rect.center(), egui::vec2(rect.width() - 24.0, line));
         let mut area = ui.new_child(UiBuilder::new().max_rect(text_rect));
         area.visuals_mut().text_cursor.stroke.color = theme::ember();
         let id = ui.id().with("ferrite_inline_rename");
