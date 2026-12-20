@@ -155,9 +155,10 @@ Every shortcut can be changed in [`keys.toml`](#keystoml).
 
 | Key | Action |
 |---|---|
-| `y` / `Ctrl+C` | Copy |
+| `y` / `Ctrl+C` | Copy (on Windows also to the system clipboard, so Explorer, Outlook or Teams can paste) |
 | `x` / `Ctrl+X` | Cut |
-| `p` / `Ctrl+V` | Paste |
+| `p` / `Ctrl+V` | Paste (on Windows also files copied in other apps; a copied image or text becomes a new file) |
+| `Ctrl+Shift+C` | Copy as path (palette: "Copy name") |
 | `Delete` / `Shift+D` | Move to trash |
 | `F2` | Rename in place (name selected without its extension; Tab / Shift+Tab apply and move on). With several items selected, bulk rename |
 | `Ctrl+R` | Bulk rename |

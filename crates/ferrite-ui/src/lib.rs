@@ -21,6 +21,7 @@ pub mod popup;
 pub mod prompt;
 pub mod rename_view;
 pub mod search_view;
+pub mod sys_clip;
 pub mod terminal;
 pub mod theme;
 pub mod timeline_view;

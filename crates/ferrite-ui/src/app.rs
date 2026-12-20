@@ -28,6 +28,7 @@ use crate::perf::FrameStats;
 use crate::prompt::{self, Prompt};
 use crate::rename_view::{self, RenameSession};
 use crate::search_view::{self, IndexStatus, SearchView};
+use crate::sys_clip::{ClipEvent, PasteTarget, SysClip};
 use crate::terminal::Terminal;
 use crate::theme;
 use crate::timeline_view::TimelineView;
@@ -163,6 +164,10 @@ pub struct FerriteApp {
     inline_rename: Option<InlineRename>,
     pub file_ops: FileOps,
     pub clipboard: Option<Clipboard>,
+    /// The system clipboard (Windows), next to Ferrite's own.
+    sys_clip: SysClip,
+    /// Text to put on the clipboard at the next frame (Copy as path).
+    copy_text: Option<String>,
     rename: Option<RenameSession>,
     index: Option<IndexHandle>,
     index_status: IndexStatus,
@@ -217,6 +222,7 @@ impl FerriteApp {
             config: None,
             dir_watch: DirWatcher::start(workers.waker()).ok(),
             launcher: Launcher::new(workers.waker()),
+            sys_clip: SysClip::new(workers.waker()),
             config_texts: BTreeMap::new(),
             visuals_dirty: false,
             frames: FrameStats::default(),
@@ -235,6 +241,7 @@ impl FerriteApp {
             inline_rename: None,
             file_ops: FileOps::default(),
             clipboard: None,
+            copy_text: None,
             rename: None,
             index: None,
             index_status: IndexStatus::default(),
@@ -482,6 +489,9 @@ impl FerriteApp {
             self.dispatch(action);
         }
         self.handle_input(&ctx);
+        if let Some(text) = self.copy_text.take() {
+            ctx.copy_text(text);
+        }
         self.sync_shell();
 
         let layout = chrome::begin(ui, &self.shell);
@@ -582,6 +592,7 @@ impl FerriteApp {
         self.pump_config();
         self.pump_dir_watch();
         self.pump_launches();
+        self.pump_clipboard();
     }
 
     /// Opens files the explorers asked to open, and reports launches.
@@ -603,6 +614,34 @@ impl FerriteApp {
                         name.to_string_lossy()
                     ));
                 }
+            }
+        }
+    }
+
+    /// Results of system clipboard work.
+    fn pump_clipboard(&mut self) {
+        while let Some(event) = self.sys_clip.try_recv() {
+            match event {
+                ClipEvent::Wrote(seq) => self.sys_clip.ours = Some(seq),
+                ClipEvent::Paste { paths, cut, dest } => {
+                    // A cut from elsewhere moves once; the clipboard is ours now.
+                    self.sys_clip.ours = Some(ferrite_core::sys_clipboard::sequence());
+                    self.file_ops.request(Request::Transfer {
+                        sources: paths,
+                        dest,
+                        copy: !cut,
+                    });
+                }
+                ClipEvent::Created(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    self.toasts
+                        .info(format!("Pasted as {}", name.clone().unwrap_or_default()));
+                    if path.parent() == self.explorer.current.dir.as_deref() {
+                        self.explorer.refresh(name);
+                    }
+                }
+                ClipEvent::Empty => self.toasts.error("Nothing to paste"),
+                ClipEvent::Failed(message) => self.toasts.error(message),
             }
         }
     }
@@ -937,6 +976,8 @@ impl FerriteApp {
             Action::Undo => self.file_ops.request(Request::Undo),
             Action::Redo => self.file_ops.request(Request::Redo),
             Action::Copy | Action::Cut => self.copy(action == Action::Cut),
+            Action::CopyPath => self.copy_paths(true),
+            Action::CopyName => self.copy_paths(false),
             Action::Paste => self.paste(),
             Action::Trash => self.trash(),
             Action::BulkRename => self.start_rename(),
@@ -1025,11 +1066,50 @@ impl FerriteApp {
         } else {
             format!("Copied {what}: paste to copy")
         });
+        self.sys_clip.write(paths.clone(), cut);
         self.clipboard = Some(Clipboard { paths, cut });
         self.explorer.exit_visual();
     }
 
+    /// Puts the selected paths (quoted, like Explorer's "Copy as path") or
+    /// names on the clipboard as text, one per line.
+    fn copy_paths(&mut self, full: bool) {
+        let paths = self.explorer.targets();
+        if paths.is_empty() {
+            return;
+        }
+        let lines: Vec<String> = paths
+            .iter()
+            .map(|p| match (full, p.file_name()) {
+                (true, _) | (false, None) => format!("\"{}\"", p.display()),
+                (false, Some(name)) => name.to_string_lossy().into_owned(),
+            })
+            .collect();
+        let what = if full { "path" } else { "name" };
+        self.toasts.info(match lines.as_slice() {
+            [one] => format!("Copied {what} {one}"),
+            many => format!("Copied {} {what}s", many.len()),
+        });
+        self.copy_text = Some(lines.join("\r\n"));
+    }
+
+    /// Pastes what another program copied (files, an image or text) when
+    /// the system clipboard changed after Ferrite's last copy; otherwise
+    /// Ferrite's own clipboard.
     fn paste(&mut self) {
+        if self.sys_clip.changed_elsewhere()
+            && let Some(dest) = self.explorer.current.dir.clone()
+        {
+            let stamp = chrono::Local::now().format("%Y-%m-%d %H.%M.%S");
+            let (Some(image), Some(text)) = (
+                self.free_path(&format!("Pasted image {stamp}.png")),
+                self.free_path(&format!("Pasted text {stamp}.txt")),
+            ) else {
+                return;
+            };
+            self.sys_clip.paste(PasteTarget { dest, image, text });
+            return;
+        }
         let (Some(clip), Some(dest)) = (&self.clipboard, &self.explorer.current.dir) else {
             return;
         };
@@ -3009,6 +3089,26 @@ mod tests {
         app.dispatch(Action::Trash);
         app.settle();
         assert_eq!(names(&app), ["alpha", "beta", "readme.md"]);
+    }
+
+    #[test]
+    fn copy_as_path_and_name() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::Last);
+        app.dispatch(Action::CopyPath);
+        let path = tmp.path().join("readme.md");
+        assert_eq!(
+            app.copy_text.take(),
+            Some(format!("\"{}\"", path.display()))
+        );
+        app.dispatch(Action::SelectAll);
+        app.dispatch(Action::CopyName);
+        assert_eq!(
+            app.copy_text.take().as_deref(),
+            Some("alpha\r\nbeta\r\nreadme.md")
+        );
+        assert_eq!(app.toasts.last(), Some("Copied 3 names"));
     }
 
     #[test]
