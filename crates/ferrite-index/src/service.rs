@@ -360,6 +360,7 @@ impl Service {
         let spawned = std::thread::Builder::new()
             .name("ferrite-crawl".into())
             .spawn(move || {
+                ferrite_core::priority::lower_current_thread();
                 for root in &options.roots {
                     crawl::crawl(root, &options, &stop, |batch| {
                         let _ = tx.send(Internal::Crawled(batch));
@@ -526,6 +527,7 @@ impl Service {
             .name("ferrite-sizes".into())
             .spawn(move || {
                 use rayon::prelude::*;
+                ferrite_core::priority::lower_current_thread();
                 let cancelled = || {
                     latest.load(Ordering::Relaxed) != job_id.load(Ordering::Relaxed)
                         || stop.is_cancelled()
@@ -543,11 +545,13 @@ impl Service {
                 if internal.send(listed).is_err() {
                     return;
                 }
-                walk.par_iter().for_each(|name| {
-                    if let Some(size) = sizes::walk_total(&dir.join(name), &cancelled) {
-                        let name = name.clone();
-                        let _ = internal.send(Internal::Walked { job, name, size });
-                    }
+                crate::pool::for_path(&dir).install(|| {
+                    walk.par_iter().for_each(|name| {
+                        if let Some(size) = sizes::walk_total(&dir.join(name), &cancelled) {
+                            let name = name.clone();
+                            let _ = internal.send(Internal::Walked { job, name, size });
+                        }
+                    });
                 });
             });
         if let Err(err) = spawned {

@@ -15,6 +15,7 @@ pub mod name_filter;
 pub mod opener;
 pub mod ops;
 pub mod paths;
+pub mod priority;
 pub mod recycle_bin;
 pub mod rename;
 pub mod shortcut;

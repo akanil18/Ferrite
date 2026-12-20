@@ -7,5 +7,6 @@ pub mod crawl;
 pub mod filter;
 pub mod git;
 pub mod index;
+pub mod pool;
 pub mod service;
 pub mod sizes;

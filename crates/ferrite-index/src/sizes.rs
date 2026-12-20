@@ -84,7 +84,8 @@ pub fn aggregate(dir: &Path, records: &[Record]) -> DirSizes {
 }
 
 /// Total size of the files under `dir`, walking the disk. Folders are
-/// read in parallel on rayon's shared pool, and file sizes come with the
+/// read in parallel on the shared low-priority pool (one thread on hard
+/// disks), and file sizes come with the
 /// listing (on Windows `FindNextFile` returns them, so there is no extra
 /// call per file). Links and junctions are neither counted nor followed;
 /// unreadable folders count as empty. Returns `None` when `cancelled`
@@ -97,7 +98,7 @@ pub fn walk_total(dir: &Path, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<u
         stop: &stop,
         cancelled,
     };
-    rayon::scope(|scope| walk.folder(scope, dir.to_path_buf()));
+    crate::pool::for_path(dir).scope(|scope| walk.folder(scope, dir.to_path_buf()));
     (!stop.load(Ordering::Relaxed)).then(|| total.load(Ordering::Relaxed))
 }
 

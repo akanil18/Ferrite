@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use ferrite_core::jobs::CancelToken;
+use std::sync::Arc;
+
 use jwalk::{Parallelism, WalkDirGeneric};
 
 use crate::index::Record;
@@ -85,7 +87,10 @@ pub fn crawl(
     let walker = WalkDirGeneric::<((), (u64, i64))>::new(root)
         .skip_hidden(false)
         .follow_links(false)
-        .parallelism(Parallelism::RayonNewPool(0))
+        .parallelism(Parallelism::RayonExistingPool {
+            pool: Arc::clone(crate::pool::for_path(root)),
+            busy_timeout: None,
+        })
         .process_read_dir(move |_depth, _dir, _state, children| {
             for entry in children.iter_mut().flatten() {
                 let is_dir = entry.file_type.is_dir();
