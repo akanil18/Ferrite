@@ -110,7 +110,7 @@ impl Column {
         matches!(self.status, ColumnStatus::Loading | ColumnStatus::Streaming)
     }
 
-    fn selected_name(&self) -> Option<&str> {
+    pub fn selected_name(&self) -> Option<&str> {
         self.selected_entry().map(|e| e.name.as_str())
     }
 
@@ -825,8 +825,12 @@ impl Explorer {
     /// Shows `dir` as the current folder, selecting `select` once listed.
     pub fn navigate_to(&mut self, dir: PathBuf, select: Option<String>) {
         self.visual_anchor = None;
-        self.current.clear_filter();
-        if self.current.dir.as_deref() == Some(dir.as_path()) {
+        let here = self.current.dir.as_deref() == Some(dir.as_path());
+        let shown = |name: &String| self.current.position_of(name).is_some();
+        if !here || select.as_ref().is_some_and(|n| !shown(n)) {
+            self.current.clear_filter();
+        }
+        if here {
             if let Some(name) = select {
                 self.current.select_name(name);
                 self.selection_changed();

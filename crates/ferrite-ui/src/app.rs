@@ -18,6 +18,7 @@ use crate::explorer::{ColumnRole, ColumnStatus, Explorer, VisibleRow};
 use crate::file_ops::{FileOps, Finished, Request};
 use crate::finder;
 use crate::hints::{self, HintInput};
+use crate::inline_rename::{Apply, InlineRename};
 use crate::jump_view::{self, JumpView};
 use crate::keymap::Keymap;
 use crate::launcher::{Launcher, Outcome};
@@ -158,6 +159,8 @@ pub struct FerriteApp {
     pending: Option<Pending>,
     /// Type-to-filter: typed text goes into the current folder's filter.
     filtering: Option<String>,
+    /// F2: renaming the selected item in its row.
+    inline_rename: Option<InlineRename>,
     pub file_ops: FileOps,
     pub clipboard: Option<Clipboard>,
     rename: Option<RenameSession>,
@@ -229,6 +232,7 @@ impl FerriteApp {
             hints: None,
             pending: None,
             filtering: None,
+            inline_rename: None,
             file_ops: FileOps::default(),
             clipboard: None,
             rename: None,
@@ -515,6 +519,7 @@ impl FerriteApp {
         } else {
             let active = self.draw_panes(&mut body, panes_rect);
             self.rename_ui(&mut body, active);
+            self.inline_rename_ui(&mut body);
         }
         if let (Some(rect), Some(term)) = (terminal_rect, &mut self.terminal) {
             let mut area = body.new_child(UiBuilder::new().max_rect(rect));
@@ -780,6 +785,10 @@ impl FerriteApp {
             self.rename_outcome(outcome);
             return;
         }
+        if self.inline_rename.is_some() {
+            self.inline_rename_input(ctx);
+            return;
+        }
         if self.hints.is_some() {
             self.hint_input(ctx);
             return;
@@ -854,6 +863,10 @@ impl FerriteApp {
             return;
         }
         match action {
+            // A rename may still be running: the selected row could still
+            // carry the old name.
+            Action::Open if self.file_ops.is_busy() => {}
+            Action::Rename => self.start_inline_rename(),
             Action::CommandPalette => self.palette = Some(Picker::new("Type a command…")),
             Action::EditPath => {
                 let start = self.explorer.current.dir.clone().unwrap_or_default();
@@ -1085,6 +1098,120 @@ impl FerriteApp {
             return;
         }
         self.rename = Some(RenameSession::new(dir, old, self.current_names(), focus));
+    }
+
+    /// F2: renames the selected item in place; with a VISUAL range of
+    /// several items, opens bulk rename instead.
+    fn start_inline_rename(&mut self) {
+        if self
+            .explorer
+            .visual_range()
+            .is_some_and(|r| r.end() > r.start())
+        {
+            self.start_rename();
+            return;
+        }
+        self.explorer.exit_visual();
+        let current = &self.explorer.current;
+        let (Some(dir), Some(entry)) = (current.dir.clone(), current.selected_entry()) else {
+            return;
+        };
+        self.inline_rename = Some(InlineRename::new(dir, entry.name.clone(), entry.is_dir()));
+        self.explorer.current.scroll_to_selected = true;
+    }
+
+    /// Enter applies, Esc cancels, Tab / Shift+Tab apply and rename the next
+    /// / previous item. Other keys go to the text box. Selecting another
+    /// row (with the mouse) applies too.
+    fn inline_rename_input(&mut self, ctx: &Context) {
+        let (esc, enter, tab, back_tab) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Tab),
+                i.consume_key(Modifiers::SHIFT, Key::Tab),
+            )
+        });
+        let Some(edit) = &self.inline_rename else {
+            return;
+        };
+        if esc {
+            self.inline_rename = None;
+            return;
+        }
+        let moved_away = self.explorer.current.selected_name() != Some(edit.old.as_str())
+            || self.explorer.current.dir.as_ref() != Some(&edit.dir);
+        if moved_away {
+            self.finish_inline_rename(None);
+        } else if enter {
+            self.finish_inline_rename(Some(0));
+        } else if tab {
+            self.finish_inline_rename(Some(1));
+        } else if back_tab {
+            self.finish_inline_rename(Some(-1));
+        }
+    }
+
+    /// Applies the inline rename. `then` is `Some(step)` to select the row
+    /// `step` away afterwards (and rename it, for a non-zero step), or None
+    /// when the user already selected something else. A bad name keeps the
+    /// box open with a toast.
+    fn finish_inline_rename(&mut self, then: Option<isize>) {
+        let Some(edit) = &self.inline_rename else {
+            return;
+        };
+        let existing = self.current_names();
+        let next = then.filter(|&s| s != 0).and_then(|step| {
+            let current = &self.explorer.current;
+            let here = current.selected? as isize;
+            let entry = current.entries.get(usize::try_from(here + step).ok()?)?;
+            Some((entry.name.clone(), entry.is_dir()))
+        });
+        match edit.apply(&existing) {
+            Err(message) if then.is_some() => {
+                self.toasts.error(message);
+                return;
+            }
+            Err(message) => self.toasts.error(format!("Not renamed: {message}")),
+            Ok(Apply::Unchanged) => {}
+            Ok(Apply::Rename { ops, new }) => {
+                let select = match (&next, then) {
+                    (Some((name, _)), _) => Some(name.clone()),
+                    (None, Some(_)) => Some(new),
+                    (None, None) => None,
+                };
+                self.file_ops.request(Request::Run {
+                    ops,
+                    label: None,
+                    select,
+                });
+            }
+        }
+        let dir = edit.dir.clone();
+        self.inline_rename = None;
+        if let Some((name, is_dir)) = next {
+            self.explorer.navigate_to(dir.clone(), Some(name.clone()));
+            self.inline_rename = Some(InlineRename::new(dir, name, is_dir));
+        }
+    }
+
+    /// Draws the inline rename box over its row, if that row is on screen.
+    fn inline_rename_ui(&mut self, ui: &mut Ui) {
+        let Some(edit) = &mut self.inline_rename else {
+            return;
+        };
+        let current = &self.explorer.current;
+        let Some(index) = current.entries.iter().position(|e| e.name == edit.old) else {
+            return;
+        };
+        let row = self
+            .explorer
+            .visible
+            .iter()
+            .find(|r| r.role == ColumnRole::Current && r.index == index);
+        if let Some(row) = row {
+            edit.ui(ui, row.rect);
+        }
     }
 
     fn rename_outcome(&mut self, outcome: rename_view::Outcome) {
@@ -1936,6 +2063,9 @@ impl FerriteApp {
             "Bulk rename   ·   :w or Ctrl+S applies   ·   Esc, :q cancels".to_owned()
         } else if self.file_ops.is_busy() {
             "Working…".to_owned()
+        } else if self.inline_rename.is_some() {
+            "Rename   ·   Enter applies   ·   Tab / Shift+Tab next / previous   ·   Esc cancels"
+                .to_owned()
         } else if self.hints.is_some() {
             "Type a hint label to jump   ·   Esc cancels".to_owned()
         } else if let Some(query) = &self.filtering {
@@ -2713,6 +2843,72 @@ mod tests {
         assert_eq!(names(&app), ["beta", "readme.md"]);
         frame(&mut app, vec![key(Key::Escape)]);
         assert_eq!(names(&app).len(), 3);
+    }
+
+    #[test]
+    fn f2_renames_in_the_row_and_tab_moves_on() {
+        let tmp = tree();
+        for name in ["notes.txt", "todo.txt"] {
+            fs::write(tmp.path().join(name), "x").unwrap();
+        }
+        let mut app = app_at(tmp.path());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut FerriteApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        frame(&mut app, vec![]);
+        app.dispatch(Action::First);
+        app.dispatch(Action::MoveDown);
+        app.dispatch(Action::MoveDown);
+        assert_eq!(selected(&app), "notes.txt");
+        app.dispatch(Action::Rename);
+        frame(&mut app, vec![]); // draws the box, selects "notes"
+        frame(&mut app, vec![egui::Event::Text("ideas".into())]);
+        assert_eq!(app.inline_rename.as_ref().unwrap().text, "ideas.txt");
+
+        // Tab applies and moves on to the next row.
+        frame(&mut app, vec![key(Key::Tab, Modifiers::NONE)]);
+        app.settle();
+        assert!(tmp.path().join("ideas.txt").exists());
+        assert!(!tmp.path().join("notes.txt").exists());
+        assert_eq!(selected(&app), "readme.md");
+        assert_eq!(app.inline_rename.as_ref().unwrap().old, "readme.md");
+
+        // A taken name keeps the box open.
+        app.inline_rename.as_mut().unwrap().text = "TODO.txt".into();
+        frame(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(app.inline_rename.is_some());
+        assert_eq!(
+            app.toasts.last(),
+            Some("\"TODO.txt\" already exists in this folder")
+        );
+        frame(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.inline_rename.is_none());
+        assert!(tmp.path().join("readme.md").exists());
+
+        // It is an ordinary operation: undo brings the old name back.
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(tmp.path().join("notes.txt").exists());
+
+        // F2 on a VISUAL range of several items opens bulk rename.
+        app.dispatch(Action::ToggleVisual);
+        app.dispatch(Action::MoveDown);
+        app.dispatch(Action::Rename);
+        assert!(app.rename.is_some() && app.inline_rename.is_none());
     }
 
     #[test]

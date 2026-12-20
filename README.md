@@ -158,7 +158,8 @@ Every shortcut can be changed in [`keys.toml`](#keystoml).
 | `x` / `Ctrl+X` | Cut |
 | `p` / `Ctrl+V` | Paste |
 | `Delete` / `Shift+D` | Move to trash |
-| `Ctrl+R` / `F2` | Bulk rename |
+| `F2` | Rename in place (name selected without its extension; Tab / Shift+Tab apply and move on). With several items selected, bulk rename |
+| `Ctrl+R` | Bulk rename |
 | `Ctrl+Shift+N` | New folder |
 | `Ctrl+Z` / `u` | Undo |
 | `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |

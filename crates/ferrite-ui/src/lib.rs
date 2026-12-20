@@ -9,6 +9,7 @@ pub mod file_ops;
 pub mod finder;
 pub mod fonts;
 pub mod hints;
+pub mod inline_rename;
 pub mod jump_view;
 pub mod keymap;
 pub mod launcher;
