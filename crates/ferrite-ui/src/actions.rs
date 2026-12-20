@@ -316,6 +316,15 @@ impl Action {
         }
     }
 
+    /// False for actions this system can't do (Windows-only shell
+    /// features elsewhere): they are left out of the palette and ignored.
+    pub fn available(self) -> bool {
+        match self {
+            Action::OpenWith | Action::RunAsAdmin => cfg!(windows),
+            _ => true,
+        }
+    }
+
     pub fn from_id(id: &str) -> Option<Action> {
         Action::ALL.iter().copied().find(|a| a.id() == id)
     }

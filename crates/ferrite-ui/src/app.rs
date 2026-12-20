@@ -862,6 +862,9 @@ impl FerriteApp {
         if self.timeline_active && self.timeline_action(action) {
             return;
         }
+        if !action.available() {
+            return;
+        }
         match action {
             // A rename may still be running: the selected row could still
             // carry the old name.
@@ -1438,6 +1441,7 @@ impl FerriteApp {
         };
         let items: Vec<(PaletteEntry, String)> = Action::ALL
             .iter()
+            .filter(|a| a.available())
             .map(|a| (PaletteEntry::Action(*a), a.title().to_owned()))
             .chain(
                 self.plugin_commands

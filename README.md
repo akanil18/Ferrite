@@ -132,7 +132,7 @@ Every shortcut can be changed in [`keys.toml`](#keystoml).
 |---|---|
 | `j` / `k`, arrows | Move down / up |
 | `h` / `l`, `Backspace` / `Enter` | Parent folder / open (files open in their default app; folder shortcuts open in Ferrite) |
-| `Ctrl+Shift+Enter` | Run as administrator (palette: "Open with…", "Show in system file manager") |
+| `Ctrl+Shift+Enter` | Run as administrator (Windows; palette: "Open with…" on Windows, "Show in system file manager") |
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward through visited folders |
 | `PageUp` / `PageDown`, `Home` / `End`, `Shift+G` | Jump by page, to the first item, to the last item |
 | `Space` | Toggle preview |
