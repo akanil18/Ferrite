@@ -10,7 +10,7 @@ use ferrite_core::entry::Entry;
 use ferrite_core::jobs::JobHandle;
 use ferrite_core::listing::ListingMsg;
 
-use crate::workers::{Command, Event, Workers};
+use crate::workers::{Event, Workers};
 use crate::{popup, theme};
 
 const MAX_MATCHES: usize = 8;
@@ -186,7 +186,7 @@ impl PathEdit {
             return;
         }
         self.entries.clear();
-        self.job = dir.clone().map(|d| workers.submit(Command::ListDir(d)));
+        self.job = dir.clone().map(|d| workers.list(d));
         self.dir = dir;
     }
 

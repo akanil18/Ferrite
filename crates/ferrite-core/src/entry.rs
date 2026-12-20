@@ -48,7 +48,9 @@ pub fn sort_entries(entries: &mut [Entry]) {
 }
 
 /// What a listing is sorted by.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum SortKey {
     #[default]
@@ -76,7 +78,9 @@ impl SortKey {
 }
 
 /// A sort key and direction. Folders always come before files.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(default)]
 pub struct SortOrder {
     pub key: SortKey,

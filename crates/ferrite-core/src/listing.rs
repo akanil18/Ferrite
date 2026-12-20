@@ -155,7 +155,13 @@ mod tests {
 
     fn collect(dir: &Path, timing: StreamTiming) -> Vec<ListingMsg> {
         let mut msgs = Vec::new();
-        list_dir_with(dir, SortOrder::default(), &CancelToken::new(), timing, |m| msgs.push(m));
+        list_dir_with(
+            dir,
+            SortOrder::default(),
+            &CancelToken::new(),
+            timing,
+            |m| msgs.push(m),
+        );
         msgs
     }
 

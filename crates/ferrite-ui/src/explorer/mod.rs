@@ -12,7 +12,7 @@ pub mod view;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ferrite_core::entry::Entry;
+use ferrite_core::entry::{Entry, SortKey, SortOrder, sort_entries_by};
 use ferrite_core::jobs::JobHandle;
 use ferrite_core::listing::ListingMsg;
 use ferrite_index::git::RepoStatus;
@@ -62,7 +62,7 @@ pub struct Column {
 impl Column {
     fn load(workers: &mut Workers, dir: PathBuf, want: Option<String>) -> Self {
         Self {
-            job: Some(workers.submit(Command::ListDir(dir.clone()))),
+            job: Some(workers.list(dir.clone())),
             dir: Some(dir),
             status: ColumnStatus::Loading,
             want,
@@ -166,7 +166,7 @@ impl Column {
         if !self.reloading {
             self.status = ColumnStatus::Loading;
         }
-        self.job = Some(workers.submit(Command::ListDir(dir)));
+        self.job = Some(workers.list(dir));
     }
 
     /// Moves the selection by `delta` rows, clamped. Returns true if it moved.
@@ -408,6 +408,50 @@ impl Explorer {
         any
     }
 
+    /// How this pane sorts its folders.
+    pub fn sort(&self) -> SortOrder {
+        self.workers.sort
+    }
+
+    /// Sorts every column by `order` (listed again, in place).
+    pub fn set_sort(&mut self, order: SortOrder) {
+        if self.workers.sort == order {
+            return;
+        }
+        self.workers.sort = order;
+        self.refresh(None);
+    }
+
+    /// Sets the current folder's sizes; in size order, its folders are then
+    /// placed by their totals (the listing could only sort the files).
+    pub fn set_sizes(&mut self, sizes: Arc<DirSizes>) {
+        self.sizes = Some(sizes);
+        self.sort_by_known_sizes();
+    }
+
+    /// Re-sorts the current column by folder totals, keeping the selection.
+    fn sort_by_known_sizes(&mut self) {
+        /// Above this, re-sorting on the UI thread could cost a frame.
+        const MAX_RESORT: usize = 50_000;
+        let order = self.workers.sort;
+        if order.key != SortKey::Size
+            || self.current.entries.len() > MAX_RESORT
+            || self.current.is_loading()
+        {
+            return;
+        }
+        let Some(sizes) = self.current_sizes().cloned() else {
+            return;
+        };
+        let selected = self.current.selected_name().map(str::to_owned);
+        let dir_size = |e: &Entry| sizes.get(&e.name);
+        sort_entries_by(&mut self.current.entries, order, &dir_size);
+        if let Some(i) = selected.and_then(|n| self.current.position_of(&n)) {
+            self.current.selected = Some(i);
+            self.current.scroll_to_selected = true;
+        }
+    }
+
     /// Size data for the current folder, if it is for that folder.
     pub fn current_sizes(&self) -> Option<&DirSizes> {
         self.sizes
@@ -422,9 +466,13 @@ impl Explorer {
                 if self.current.job_id() == Some(job) {
                     // A reload can change the selected file itself (edited
                     // elsewhere): its preview must follow.
+                    let done = matches!(msg, ListingMsg::Done(_));
                     if self.current.apply(msg) || self.preview_is_stale() {
                         self.clamp_visual();
                         self.selection_changed();
+                    }
+                    if done {
+                        self.sort_by_known_sizes();
                     }
                 } else if self.parent.job_id() == Some(job) {
                     self.parent.apply(msg);

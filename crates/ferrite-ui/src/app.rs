@@ -33,6 +33,7 @@ use crate::toast::Toasts;
 use crate::workers::{Command, Workers};
 use ferrite_core::config_watch::{ConfigEvent, ConfigWatcher};
 use ferrite_core::dir_watch::DirWatcher;
+use ferrite_core::entry::{SortKey, SortOrder};
 use ferrite_core::frecency::Frecency;
 use ferrite_core::layout::{Axis, Node};
 use ferrite_core::ops::{Op, unique_destination};
@@ -46,6 +47,8 @@ use ferrite_plugins::{CommandContext, HostEvent, PluginCommand, PluginHost, Repl
 enum Pending {
     SetMark,
     JumpToMark,
+    /// `o` was pressed: the next letter picks the sort order.
+    Sort,
 }
 
 /// Files copied or cut, waiting for a paste.
@@ -256,6 +259,30 @@ impl FerriteApp {
         self.ui_state = state;
         self.ui_state_file = file;
         self.explorer.widths = ColumnWidths(self.ui_state.columns).clamped();
+        self.apply_sort(self.ui_state.sort);
+    }
+
+    /// Sorts every pane by `order` and remembers it.
+    pub fn set_sort(&mut self, order: SortOrder) {
+        if self.ui_state.sort == order {
+            return;
+        }
+        self.ui_state.sort = order;
+        self.ui_state_dirty = true;
+        self.apply_sort(order);
+        self.toasts.info(format!("Sorted by {}", order.label()));
+    }
+
+    /// Lists every pane (and new ones) in `order`.
+    fn apply_sort(&mut self, order: SortOrder) {
+        self.workers.sort = order;
+        for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
+            ex.set_sort(order);
+        }
+    }
+
+    fn sort_by(&mut self, key: SortKey) {
+        self.set_sort(self.ui_state.sort.choose(key));
     }
 
     /// Uses saved workspaces (loaded at startup), saving changes to `file`.
@@ -612,7 +639,7 @@ impl FerriteApp {
                     let sizes = Arc::new(sizes);
                     for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
                         if ex.current.dir.as_ref() == Some(&sizes.dir) {
-                            ex.sizes = Some(Arc::clone(&sizes));
+                            ex.set_sizes(Arc::clone(&sizes));
                         }
                     }
                 }
@@ -746,6 +773,15 @@ impl FerriteApp {
             }
             Action::HintJump => self.start_hints(),
             Action::SetMark => self.pending = Some(Pending::SetMark),
+            Action::SortMenu => self.pending = Some(Pending::Sort),
+            Action::SortByName => self.sort_by(SortKey::Name),
+            Action::SortBySize => self.sort_by(SortKey::Size),
+            Action::SortByModified => self.sort_by(SortKey::Modified),
+            Action::SortByType => self.sort_by(SortKey::Type),
+            Action::ReverseSort => {
+                let order = self.ui_state.sort;
+                self.set_sort(order.choose(order.key));
+            }
             Action::JumpToMark => self.pending = Some(Pending::JumpToMark),
             Action::Cancel => {
                 self.disk_map_active = false;
@@ -982,6 +1018,14 @@ impl FerriteApp {
         match pending {
             Pending::SetMark => self.set_mark(letter),
             Pending::JumpToMark => self.jump_to_mark(letter),
+            Pending::Sort => match letter {
+                'n' => self.sort_by(SortKey::Name),
+                's' => self.sort_by(SortKey::Size),
+                'm' | 'd' => self.sort_by(SortKey::Modified),
+                't' | 'e' => self.sort_by(SortKey::Type),
+                'r' => self.dispatch(Action::ReverseSort),
+                _ => {}
+            },
         }
     }
 
@@ -1695,6 +1739,7 @@ impl FerriteApp {
             match p {
                 Pending::SetMark => "Set mark: press a letter   ·   Esc cancels".to_owned(),
                 Pending::JumpToMark => "Jump to mark: press a letter   ·   Esc cancels".to_owned(),
+                Pending::Sort => "Sort by: n name   s size   m modified   t type   r reverse   ·   again reverses   ·   Esc cancels".to_owned(),
             }
         } else if let Some(range) = self.explorer.visual_range() {
             format!("{count}   ·   {} selected", range.count())
@@ -1704,7 +1749,15 @@ impl FerriteApp {
                 ColumnStatus::Streaming => format!("{count} so far…"),
                 ColumnStatus::Failed(err) => format!("Can't read this folder: {err}"),
                 ColumnStatus::Ready | ColumnStatus::Unused => {
-                    format!("{count}   ·   Ctrl+K commands   f jump   / search")
+                    let sort = self.ui_state.sort;
+                    if sort.is_default() {
+                        format!("{count}   ·   Ctrl+K commands   f jump   / search")
+                    } else {
+                        format!(
+                            "{count}   ·   sort: {}   ·   Ctrl+K commands   / search",
+                            sort.label()
+                        )
+                    }
                 }
             }
         };
@@ -1918,6 +1971,47 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             app.pump();
         }
+    }
+
+    #[test]
+    fn sorting_by_size_uses_folder_totals_and_reverses() {
+        let tmp = tree();
+        fs::write(tmp.path().join("big.bin"), vec![0u8; 1000]).unwrap();
+        fs::write(tmp.path().join("small.txt"), "x").unwrap();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::Last); // small.txt stays selected through sorts
+        app.dispatch(Action::SortBySize);
+        app.settle();
+        assert_eq!(
+            names(&app),
+            ["alpha", "beta", "big.bin", "readme.md", "small.txt"]
+        );
+        assert_eq!(selected(&app), "small.txt");
+
+        // Folder totals from the index put the bigger folder first.
+        let sizes = ferrite_index::sizes::DirSizes {
+            dir: tmp.path().to_path_buf(),
+            children: [("beta".to_owned(), 5000), ("alpha".to_owned(), 10)].into(),
+        };
+        app.explorer.set_sizes(Arc::new(sizes));
+        assert_eq!(
+            names(&app),
+            ["beta", "alpha", "big.bin", "readme.md", "small.txt"]
+        );
+        assert_eq!(selected(&app), "small.txt");
+
+        // The same key again reverses; name order is the way back.
+        app.dispatch(Action::SortBySize);
+        app.settle();
+        assert_eq!(names(&app)[2..], ["small.txt", "readme.md", "big.bin"]);
+        assert!(app.ui_state.sort.key == SortKey::Size && !app.ui_state.sort.descending);
+        app.dispatch(Action::SortByName);
+        app.settle();
+        assert_eq!(
+            names(&app),
+            ["alpha", "beta", "big.bin", "readme.md", "small.txt"]
+        );
+        assert!(app.ui_state.sort.is_default());
     }
 
     #[test]

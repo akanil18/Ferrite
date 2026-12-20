@@ -142,6 +142,8 @@ Every shortcut can be changed in [`keys.toml`](#keystoml).
 | `Ctrl+L` | Edit path bar |
 | `v` | Visual (range) mode |
 | `m<x>` / `'<x>` | Set / jump to mark |
+| `o` then `n` / `s` / `m` / `t` | Sort by name / size / date modified / type (again reverses, `r` reverses) |
+| `Ctrl+Alt+←` / `Ctrl+Alt+→` | Wider / narrower preview (or drag the column lines; double-click resets) |
 | `Esc` | Cancel / leave mode |
 
 **Files**
