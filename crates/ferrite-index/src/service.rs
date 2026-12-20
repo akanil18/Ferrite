@@ -2,7 +2,7 @@
 //! it live with `notify`, and answers requests by message. The UI never
 //! touches the index directly, so it never waits on it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +74,35 @@ pub enum Response {
 enum Internal {
     Crawled(Vec<Record>),
     CrawlDone,
+    /// A size job listed its folder: files with sizes, folders to walk.
+    Listed {
+        job: u64,
+        files: Vec<(String, u64)>,
+        walk: Vec<String>,
+    },
+    /// A size job finished one child folder.
+    Walked {
+        job: u64,
+        name: String,
+        size: u64,
+    },
+}
+
+/// Most walked folder totals kept to show at once next time.
+const MAX_CACHED_WALKS: usize = 20_000;
+
+/// Measuring one folder's children.
+struct SizeJob {
+    /// Tells this job's walk apart from older ones.
+    job: u64,
+    /// The request id the job answers (a repeat request for the same
+    /// folder takes over the running walk instead of starting again).
+    id: Arc<AtomicU64>,
+    sizes: DirSizes,
+    /// Final sizes of walked folders so far (kept over index refreshes).
+    walked: HashMap<String, u64>,
+    /// The folder is inside the indexed roots.
+    covered: bool,
 }
 
 /// The UI's side of the service.
@@ -111,6 +140,10 @@ impl IndexHandle {
                 latest_sizes: Arc::clone(&latest_sizes),
                 stop: stop.clone(),
                 crawled: false,
+                internal: None,
+                size_job: None,
+                next_job: 0,
+                walk_cache: HashMap::new(),
             }
         };
         let supervisor_stop = stop.clone();
@@ -225,11 +258,19 @@ struct Service {
     latest_sizes: Arc<AtomicU64>,
     stop: CancelToken,
     crawled: bool,
+    /// Where size jobs report (set when the service runs).
+    internal: Option<Sender<Internal>>,
+    size_job: Option<SizeJob>,
+    next_job: u64,
+    /// Totals of folders walked before (by path), shown while they are
+    /// measured again.
+    walk_cache: HashMap<PathBuf, u64>,
 }
 
 impl Service {
     fn run(mut self, requests: &Receiver<Request>) {
         let (internal_tx, internal) = crossbeam_channel::unbounded();
+        self.internal = Some(internal_tx.clone());
         self.start_crawl(internal_tx);
 
         let (fs_tx, fs_events) = crossbeam_channel::unbounded::<notify::Result<notify::Event>>();
@@ -273,6 +314,8 @@ impl Service {
                         self.crawled = true;
                         self.send(Response::Progress { records: self.index.len(), done: true });
                     }
+                    Ok(Internal::Listed { job, files, walk }) => self.listed(job, files, walk),
+                    Ok(Internal::Walked { job, name, size }) => self.walked(job, name, size),
                     Err(_) => {}
                 },
                 recv(fs_events) -> e => {
@@ -423,10 +466,12 @@ impl Service {
         }
     }
 
-    /// Sums what the index knows, then walks (on a helper thread) the
-    /// folders it skips, such as `node_modules`, or everything when `dir`
-    /// is outside the indexed roots.
-    fn sizes(&self, id: u64, dir: PathBuf) {
+    /// Sends what the index knows at once, then walks (on a helper thread,
+    /// child folders in parallel) the folders it skips, such as
+    /// `node_modules`, or everything when `dir` is outside the indexed
+    /// roots. Each finished folder is sent as an update. A repeat request
+    /// for the folder being measured keeps the running walk.
+    fn sizes(&mut self, id: u64, dir: PathBuf) {
         if self.latest_sizes.load(Ordering::Relaxed) != id {
             return;
         }
@@ -435,28 +480,129 @@ impl Service {
             sizes::aggregate(&dir, self.index.records())
         } else {
             DirSizes {
-                dir,
-                children: Default::default(),
+                dir: dir.clone(),
+                ..DirSizes::default()
             }
+        };
+        if let Some(job) = &mut self.size_job
+            && job.sizes.dir == dir
+        {
+            job.id.store(id, Ordering::Relaxed);
+            // Fresh index totals, with what the walk found on top.
+            let mut sizes = known;
+            for (name, size) in &job.sizes.children {
+                if job.walked.contains_key(name) || job.sizes.measuring.contains(name) {
+                    sizes.children.insert(name.clone(), *size);
+                } else if !covered {
+                    sizes.children.entry(name.clone()).or_insert(*size);
+                }
+            }
+            sizes.measuring = std::mem::take(&mut job.sizes.measuring);
+            sizes.complete = job.sizes.complete;
+            job.sizes = sizes;
+            self.send_sizes();
+            return;
+        }
+        self.next_job += 1;
+        let job = self.next_job;
+        let job_id = Arc::new(AtomicU64::new(id));
+        self.size_job = Some(SizeJob {
+            job,
+            id: Arc::clone(&job_id),
+            sizes: known,
+            walked: HashMap::new(),
+            covered,
+        });
+        if covered {
+            self.send_sizes(); // the index's part, right away
+        }
+        let Some(internal) = self.internal.clone() else {
+            return;
         };
         let options = self.options.clone();
         let latest = Arc::clone(&self.latest_sizes);
         let stop = self.stop.clone();
-        let responses = self.responses.clone();
-        let waker = Arc::clone(&self.waker);
         let spawned = std::thread::Builder::new()
             .name("ferrite-sizes".into())
             .spawn(move || {
-                let cancelled = || latest.load(Ordering::Relaxed) != id || stop.is_cancelled();
-                let walk = |child: &Path| !covered || options.is_skipped(&child.join("x"));
-                if let Some(sizes) = sizes::fill_from_disk(known, walk, &cancelled)
-                    && responses.send(Response::Sizes { id, sizes }).is_ok()
-                {
-                    waker();
+                use rayon::prelude::*;
+                let cancelled = || {
+                    latest.load(Ordering::Relaxed) != job_id.load(Ordering::Relaxed)
+                        || stop.is_cancelled()
+                };
+                let (files, dirs) = sizes::list_children(&dir);
+                let walk: Vec<String> = dirs
+                    .into_iter()
+                    .filter(|name| !covered || options.is_skipped(&dir.join(name).join("x")))
+                    .collect();
+                let listed = Internal::Listed {
+                    job,
+                    files,
+                    walk: walk.clone(),
+                };
+                if internal.send(listed).is_err() {
+                    return;
                 }
+                walk.par_iter().for_each(|name| {
+                    if let Some(size) = sizes::walk_total(&dir.join(name), &cancelled) {
+                        let name = name.clone();
+                        let _ = internal.send(Internal::Walked { job, name, size });
+                    }
+                });
             });
         if let Err(err) = spawned {
             log::warn!("could not start a size job: {err}");
+        }
+    }
+
+    /// The running job for `job`, if it is still the current one.
+    fn size_job(&mut self, job: u64) -> Option<&mut SizeJob> {
+        self.size_job.as_mut().filter(|j| j.job == job)
+    }
+
+    fn listed(&mut self, job: u64, files: Vec<(String, u64)>, walk: Vec<String>) {
+        let cache = &self.walk_cache;
+        let Some(running) = self.size_job.as_mut().filter(|j| j.job == job) else {
+            return;
+        };
+        let sizes = &mut running.sizes;
+        if !running.covered {
+            for (name, size) in files {
+                sizes.children.entry(name).or_insert(size);
+            }
+        }
+        for name in walk {
+            if let Some(&size) = cache.get(&sizes.dir.join(&name)) {
+                sizes.children.insert(name.clone(), size);
+            }
+            sizes.measuring.insert(name);
+        }
+        sizes.complete = sizes.measuring.is_empty();
+        self.send_sizes();
+    }
+
+    fn walked(&mut self, job: u64, name: String, size: u64) {
+        let Some(running) = self.size_job(job) else {
+            return;
+        };
+        let path = running.sizes.dir.join(&name);
+        running.sizes.measuring.remove(&name);
+        running.sizes.children.insert(name.clone(), size);
+        running.sizes.complete = running.sizes.measuring.is_empty();
+        running.walked.insert(name, size);
+        if self.walk_cache.len() >= MAX_CACHED_WALKS {
+            self.walk_cache.clear();
+        }
+        self.walk_cache.insert(path, size);
+        self.send_sizes();
+    }
+
+    /// Sends the running job's sizes as they stand.
+    fn send_sizes(&self) {
+        if let Some(job) = &self.size_job {
+            let id = job.id.load(Ordering::Relaxed);
+            let sizes = job.sizes.clone();
+            self.send(Response::Sizes { id, sizes });
         }
     }
 
@@ -587,28 +733,55 @@ mod tests {
         wait_for(&handle, |r| {
             matches!(r, Response::Progress { done: true, .. })
         });
+        // The index's part comes first, then the walked folder.
         let id = handle.sizes(tmp.path());
-        let Response::Sizes { sizes, .. } = wait_for(
+        let Response::Sizes { sizes: first, .. } = wait_for(
             &handle,
             |r| matches!(r, Response::Sizes { id: i, .. } if *i == id),
         ) else {
             unreachable!()
         };
+        assert_eq!(first.get("docs"), Some(500));
+        assert!(!first.complete);
+        let complete = |handle: &IndexHandle, id: u64| {
+            let Response::Sizes { sizes, .. } = wait_for(
+                handle,
+                |r| matches!(r, Response::Sizes { id: i, sizes } if *i == id && sizes.complete),
+            ) else {
+                unreachable!()
+            };
+            sizes
+        };
+        let sizes = complete(&handle, id);
         assert_eq!(sizes.get("docs"), Some(500));
         assert_eq!(sizes.get("node_modules"), Some(70), "walked from disk");
         assert_eq!(sizes.get("top.txt"), Some(3));
+        assert!(sizes.measuring.is_empty());
+
+        // Asking again for the same folder answers from the finished job.
+        let again = handle.sizes(tmp.path());
+        assert_eq!(complete(&handle, again), sizes);
 
         // Outside the indexed roots, everything is walked.
         let other = tempfile::tempdir().unwrap();
         fs::create_dir(other.path().join("x")).unwrap();
         fs::write(other.path().join("x/f"), [0u8; 9]).unwrap();
+        fs::write(other.path().join("g"), [0u8; 4]).unwrap();
         let id = handle.sizes(other.path());
+        let sizes = complete(&handle, id);
+        assert_eq!(sizes.get("x"), Some(9));
+        assert_eq!(sizes.get("g"), Some(4));
+
+        // Going back shows the earlier total while measuring again.
+        fs::write(tmp.path().join("node_modules/pkg/j.js"), [0u8; 30]).unwrap();
+        let id = handle.sizes(tmp.path());
         let Response::Sizes { sizes, .. } = wait_for(
             &handle,
-            |r| matches!(r, Response::Sizes { id: i, .. } if *i == id),
+            |r| matches!(r, Response::Sizes { id: i, sizes } if *i == id && !sizes.measuring.is_empty()),
         ) else {
             unreachable!()
         };
-        assert_eq!(sizes.get("x"), Some(9));
+        assert_eq!(sizes.get("node_modules"), Some(70), "provisional");
+        assert_eq!(complete(&handle, id).get("node_modules"), Some(100));
     }
 }
