@@ -36,8 +36,18 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &mut Explorer) {
     preview_header(ui, header, &entry, &subtitle);
 
     if let Some(file) = file {
-        let body = Rect::from_min_max(pos2(inner.left(), header.bottom() + 14.0), inner.max);
+        let body = Rect::from_min_max(pos2(inner.left(), header.bottom() + BODY_GAP), inner.max);
         file_body(ui, body, file);
+        // Scrolled content slides under the header line and fades out
+        // there, instead of being cut in the middle of the gap.
+        fade_down(
+            ui.painter(),
+            Rect::from_min_max(
+                pos2(inner.left(), header.bottom() + 1.0),
+                pos2(inner.right(), header.bottom() + BODY_GAP),
+            ),
+            theme::sunk(),
+        );
     }
 }
 
@@ -112,7 +122,7 @@ fn file_body(ui: &mut Ui, rect: Rect, file: &mut FilePreview) {
     let Some(content) = file.content.clone() else {
         return;
     };
-    let id = egui::Id::new(("ferrite_preview", &file.path));
+    let id = egui::Id::new(("ferrite_preview", file.opened));
     let message = match content.as_ref() {
         Preview::Empty => "Empty file",
         Preview::Binary => "Binary file · no text preview",
@@ -144,9 +154,27 @@ fn file_body(ui: &mut Ui, rect: Rect, file: &mut FilePreview) {
 }
 
 /// A child ui clipped to `rect`, for scroll areas.
+/// Space between the header line and the preview body.
+const BODY_GAP: f32 = 14.0;
+
+/// A band that goes from `color` at the top to transparent at the bottom.
+fn fade_down(painter: &egui::Painter, rect: Rect, color: egui::Color32) {
+    let mut mesh = egui::Mesh::default();
+    let clear = egui::Color32::TRANSPARENT;
+    mesh.colored_vertex(rect.left_top(), color);
+    mesh.colored_vertex(rect.right_top(), color);
+    mesh.colored_vertex(rect.right_bottom(), clear);
+    mesh.colored_vertex(rect.left_bottom(), clear);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 fn child(ui: &mut Ui, rect: Rect) -> Ui {
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
-    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    // Content may scroll up to the header line (the gap above the body).
+    let clip = Rect::from_min_max(pos2(rect.left(), rect.top() - BODY_GAP + 1.0), rect.max);
+    child.set_clip_rect(clip.intersect(ui.clip_rect()));
     child.spacing_mut().item_spacing = Vec2::ZERO;
     child
 }

@@ -212,6 +212,9 @@ pub struct FilePreview {
     /// Image previews get a texture the first time they are drawn.
     pub texture: Option<egui::TextureHandle>,
     job: Option<JobHandle>,
+    /// Different for every opening, so a preview always opens scrolled to
+    /// the top (the view keys its scroll position on it).
+    pub opened: u64,
 }
 
 impl FilePreview {
@@ -222,6 +225,13 @@ impl FilePreview {
             modified: self.entry.modified,
         }
     }
+}
+
+/// A new number for each preview opened.
+fn next_opening() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Which column a click landed in.
@@ -678,6 +688,7 @@ impl Explorer {
                     content: None,
                     texture: None,
                     job: None,
+                    opened: next_opening(),
                 };
                 match self.preview_cache.take(&preview.key()) {
                     Some(hit) => {
@@ -842,6 +853,20 @@ mod tests {
             panic!("expected text, got {:?}", preview.content);
         };
         assert_eq!(lines, &["changed elsewhere, and longer"]);
+    }
+
+    #[test]
+    fn a_reopened_preview_starts_at_the_top() {
+        let tmp = tree();
+        let mut ex = explorer_at(&tmp.path().join("alpha"));
+        ex.perform(Action::MoveDown);
+        ex.settle();
+        let first = ex.preview.as_ref().unwrap().opened;
+        ex.perform(Action::MoveUp);
+        ex.perform(Action::MoveDown);
+        ex.settle();
+        // Same file, but a new opening: its scroll position starts fresh.
+        assert_ne!(ex.preview.as_ref().unwrap().opened, first);
     }
 
     #[test]
