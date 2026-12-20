@@ -7,6 +7,7 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Painter, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use ferrite_core::entry::{Entry, EntryKind};
 use ferrite_core::format::format_count;
+use ferrite_core::name_filter::NameFilter;
 use ferrite_index::git::{Badge, RepoStatus};
 use ferrite_index::sizes::DirSizes;
 
@@ -323,6 +324,7 @@ fn column_view(
             let entry = &entries[i];
             let extra = RowExtra {
                 hide_extension: info.hide_extensions,
+                filter: column.filter(),
                 badge: match (info.git, dir) {
                     (Some(git), Some(dir)) => git.badge(&dir.join(&entry.name)),
                     _ => None,
@@ -388,9 +390,11 @@ struct RowInfo<'a> {
 
 /// Per-row extras: a git badge and the share of the parent's size.
 #[derive(Clone, Copy, Default)]
-struct RowExtra {
+struct RowExtra<'a> {
     /// Draw the name without its extension.
     hide_extension: bool,
+    /// Type-to-filter query: its matches are drawn in peach.
+    filter: Option<&'a NameFilter>,
     badge: Option<Badge>,
     share: Option<f32>,
 }
@@ -410,7 +414,7 @@ fn row(
     entry: &Entry,
     style: RowStyle,
     role: ColumnRole,
-    extra: RowExtra,
+    extra: RowExtra<'_>,
 ) -> (Rect, Option<bool>, bool) {
     let selected = style == RowStyle::Selected;
     let (rect, response) = ui.allocate_exact_size(
@@ -477,12 +481,15 @@ fn row(
     } else {
         &entry.name
     };
-    let job = single_line(
-        shown.to_owned(),
-        theme::ui_font(theme::ROW_FONT_SIZE),
-        color,
-        pill.right() - chevron_space - name_left,
-    );
+    let font = theme::ui_font(theme::ROW_FONT_SIZE);
+    let width = pill.right() - chevron_space - name_left;
+    let job = match extra.filter {
+        Some(filter) => {
+            let matched = filter.positions(shown);
+            crate::finder::highlighted(shown, &matched, font, width, selected)
+        }
+        None => single_line(shown.to_owned(), font, color, width),
+    };
     let galley = painter.layout_job(job);
     let elided = galley.elided;
     let pos = pos2(name_left, pill.center().y - galley.size().y / 2.0);

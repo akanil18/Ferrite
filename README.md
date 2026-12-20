@@ -140,6 +140,7 @@ Every shortcut can be changed in [`keys.toml`](#keystoml).
 | `f` | Hint-mode jump |
 | `z` / `Ctrl+P` | Frecency jump |
 | `/` | Search |
+| `Ctrl+F` | Filter this folder as you type (Enter keeps the filter, Esc clears it) |
 | `Shift+T` | Timeline |
 | `Ctrl+L` | Edit path bar |
 | `v` | Visual (range) mode |

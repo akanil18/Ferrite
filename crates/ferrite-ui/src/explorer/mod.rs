@@ -17,6 +17,7 @@ use ferrite_core::history::History;
 use ferrite_core::jobs::JobHandle;
 use ferrite_core::listing::ListOptions;
 use ferrite_core::listing::ListingMsg;
+use ferrite_core::name_filter::NameFilter;
 use ferrite_index::git::RepoStatus;
 use ferrite_index::sizes::DirSizes;
 use ferrite_preview::Preview;
@@ -61,6 +62,24 @@ pub struct Column {
     fallback: Option<usize>,
     /// Entries the listing left out (hidden files).
     pub hidden: usize,
+    /// Type-to-filter: `entries` holds only the matches.
+    filter: Option<ColumnFilter>,
+}
+
+/// A filtered column's query and every entry of the folder.
+#[derive(Debug)]
+struct ColumnFilter {
+    matcher: NameFilter,
+    all: Vec<Entry>,
+}
+
+/// Clones of the entries `matcher` accepts, in order.
+fn matching(entries: &[Entry], matcher: &NameFilter) -> Vec<Entry> {
+    entries
+        .iter()
+        .filter(|e| matcher.matches(&e.name))
+        .cloned()
+        .collect()
 }
 
 impl Column {
@@ -99,9 +118,83 @@ impl Column {
         self.entries.iter().position(|e| e.name == name)
     }
 
+    /// The filter query, if the column is filtered.
+    pub fn filter(&self) -> Option<&NameFilter> {
+        self.filter.as_ref().map(|f| &f.matcher)
+    }
+
+    /// Entries in the folder, filtered or not.
+    pub fn total(&self) -> usize {
+        self.filter
+            .as_ref()
+            .map_or(self.entries.len(), |f| f.all.len())
+    }
+
+    /// Shows only the entries matching `query` (all of them when it is
+    /// blank), keeping the selection if it still matches. Typing more
+    /// letters narrows the shown rows instead of scanning the folder again.
+    /// Returns true if the selected entry changed.
+    fn set_filter(&mut self, query: &str) -> bool {
+        let Some(matcher) = NameFilter::new(query) else {
+            return self.clear_filter();
+        };
+        let before = self.selected_name().map(str::to_owned);
+        match &mut self.filter {
+            Some(f) if matcher.narrows(&f.matcher) => {
+                self.entries.retain(|e| matcher.matches(&e.name));
+                f.matcher = matcher;
+            }
+            Some(f) => {
+                self.entries = matching(&f.all, &matcher);
+                f.matcher = matcher;
+            }
+            None => {
+                let all = std::mem::take(&mut self.entries);
+                self.entries = matching(&all, &matcher);
+                self.filter = Some(ColumnFilter { matcher, all });
+            }
+        }
+        self.reselect(before)
+    }
+
+    /// Shows every entry again. Returns true if the selection changed.
+    fn clear_filter(&mut self) -> bool {
+        let Some(f) = self.filter.take() else {
+            return false;
+        };
+        let before = self.selected_name().map(str::to_owned);
+        self.entries = f.all;
+        self.reselect(before)
+    }
+
+    /// Selects `name` again after the rows changed, else the first row.
+    fn reselect(&mut self, name: Option<String>) -> bool {
+        let found = name.as_deref().and_then(|n| self.position_of(n));
+        self.selected = found.or((!self.entries.is_empty()).then_some(0));
+        self.scroll_to_selected = true;
+        self.selected_name() != name.as_deref()
+    }
+
     /// Applies a listing message. Returns true if the selected entry changed.
     fn apply(&mut self, msg: ListingMsg) -> bool {
         let before = self.selected_name().map(str::to_owned);
+        // A filtered column keeps every entry aside and shows the matches.
+        let msg = match (msg, &mut self.filter) {
+            (ListingMsg::Chunk(chunk), Some(f)) if !self.reloading => {
+                f.all.extend_from_slice(&chunk);
+                ListingMsg::Chunk(matching(&chunk, &f.matcher))
+            }
+            (ListingMsg::Done(entries), Some(f)) => {
+                let shown = matching(&entries, &f.matcher);
+                f.all = entries;
+                ListingMsg::Done(shown)
+            }
+            (msg @ ListingMsg::Failed(_), _) => {
+                self.filter = None;
+                msg
+            }
+            (msg, _) => msg,
+        };
         match msg {
             ListingMsg::Hidden(n) => {
                 self.hidden = n;
@@ -170,7 +263,7 @@ impl Column {
             .filter(|_| self.job.is_some())
             .or(self.selected);
         self.user_moved = true;
-        self.reloading = !self.entries.is_empty();
+        self.reloading = !self.entries.is_empty() || self.filter.is_some();
         if !self.reloading {
             self.status = ColumnStatus::Loading;
         }
@@ -675,6 +768,29 @@ impl Explorer {
         self.refresh_git();
     }
 
+    /// Filters the current folder to names matching `query` (blank shows
+    /// everything).
+    pub fn set_filter(&mut self, query: &str) {
+        self.visual_anchor = None;
+        if self.current.set_filter(query) {
+            self.selection_changed();
+        }
+    }
+
+    /// Shows the whole current folder again. Returns false if it was not
+    /// filtered.
+    pub fn clear_filter(&mut self) -> bool {
+        if self.current.filter.is_none() {
+            return false;
+        }
+        self.visual_anchor = None;
+        if self.current.clear_filter() {
+            self.selection_changed();
+        }
+        self.sort_by_known_sizes();
+        true
+    }
+
     /// Files opened since the last call, for the app to launch.
     pub fn take_open_files(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.open_files)
@@ -709,6 +825,7 @@ impl Explorer {
     /// Shows `dir` as the current folder, selecting `select` once listed.
     pub fn navigate_to(&mut self, dir: PathBuf, select: Option<String>) {
         self.visual_anchor = None;
+        self.current.clear_filter();
         if self.current.dir.as_deref() == Some(dir.as_path()) {
             if let Some(name) = select {
                 self.current.select_name(name);
@@ -760,6 +877,7 @@ impl Explorer {
         let Some(up) = here.parent().map(Path::to_path_buf) else {
             return false;
         };
+        self.current.clear_filter();
         self.child = std::mem::take(&mut self.current);
         self.current = std::mem::take(&mut self.parent);
         if self.current.dir.as_deref() != Some(up.as_path()) {
@@ -796,6 +914,7 @@ impl Explorer {
         let Some(target) = self.current.selected_path() else {
             return false;
         };
+        self.current.clear_filter();
         let child = std::mem::take(&mut self.child);
         self.parent = std::mem::take(&mut self.current);
         self.current = if child.dir.as_deref() == Some(target.as_path()) {

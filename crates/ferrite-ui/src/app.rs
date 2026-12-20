@@ -156,6 +156,8 @@ pub struct FerriteApp {
     path_edit: Option<PathEdit>,
     hints: Option<HintMode>,
     pending: Option<Pending>,
+    /// Type-to-filter: typed text goes into the current folder's filter.
+    filtering: Option<String>,
     pub file_ops: FileOps,
     pub clipboard: Option<Clipboard>,
     rename: Option<RenameSession>,
@@ -226,6 +228,7 @@ impl FerriteApp {
             path_edit: None,
             hints: None,
             pending: None,
+            filtering: None,
             file_ops: FileOps::default(),
             clipboard: None,
             rename: None,
@@ -781,6 +784,10 @@ impl FerriteApp {
             self.hint_input(ctx);
             return;
         }
+        if self.filtering.is_some() {
+            self.filter_input(ctx);
+            return;
+        }
         if let Some(pending) = self.pending {
             self.pending_input(ctx, pending);
             return;
@@ -873,6 +880,7 @@ impl FerriteApp {
             Action::Back => {
                 self.explorer.go_back();
             }
+            Action::Filter => self.start_filter(),
             Action::OpenWith => {
                 let files = self.target_files();
                 self.launch(Launch::OpenWith, files);
@@ -899,6 +907,8 @@ impl FerriteApp {
             }
             Action::JumpToMark => self.pending = Some(Pending::JumpToMark),
             Action::Cancel => {
+                self.filtering = None;
+                self.explorer.clear_filter();
                 self.disk_map_active = false;
                 self.explorer.exit_visual();
                 self.pending = None;
@@ -1196,6 +1206,54 @@ impl FerriteApp {
             rows,
             typed: String::new(),
         });
+    }
+
+    /// Starts typing a filter for the current folder (editing the one it
+    /// has, if any).
+    fn start_filter(&mut self) {
+        let query = self.explorer.current.filter().map(|f| f.query().to_owned());
+        self.filtering = Some(query.unwrap_or_default());
+    }
+
+    /// Applies typed text to the filter. Enter keeps the filter and goes
+    /// back to the keys; Esc clears it; arrows move through the matches.
+    fn filter_input(&mut self, ctx: &Context) {
+        let (esc, enter, backspace, down, up) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Backspace),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            )
+        });
+        let typed = Self::typed_chars(ctx);
+        let Some(query) = &mut self.filtering else {
+            return;
+        };
+        if esc {
+            self.filtering = None;
+            self.explorer.clear_filter();
+            return;
+        }
+        let before = query.clone();
+        if backspace {
+            query.pop();
+        }
+        query.extend(typed);
+        if *query != before {
+            let query = query.clone();
+            self.explorer.set_filter(&query);
+        }
+        if down {
+            self.explorer.perform(Action::MoveDown);
+        }
+        if up {
+            self.explorer.perform(Action::MoveUp);
+        }
+        if enter {
+            self.filtering = None;
+        }
     }
 
     fn hint_input(&mut self, ctx: &Context) {
@@ -1859,7 +1917,14 @@ impl FerriteApp {
         self.shell.path_extra = self.explorer.git.as_ref().and_then(|g| g.summary());
         self.shell.busy = self.explorer.is_busy() || self.file_ops.is_busy();
 
-        let mut count = format_count(current.entries.len(), "item", "items");
+        let mut count = match current.filter() {
+            Some(_) => format!(
+                "{} of {}",
+                format_count(current.entries.len(), "match", "matches"),
+                format_count(current.total(), "item", "items")
+            ),
+            None => format_count(current.entries.len(), "item", "items"),
+        };
         if current.hidden > 0 {
             count.push_str(&format!(" ({} hidden)", current.hidden));
         }
@@ -1873,6 +1938,8 @@ impl FerriteApp {
             "Working…".to_owned()
         } else if self.hints.is_some() {
             "Type a hint label to jump   ·   Esc cancels".to_owned()
+        } else if let Some(query) = &self.filtering {
+            format!("Filter: {query}   ·   {count}   ·   Enter keeps   ·   Esc clears")
         } else if let Some(p) = self.pending {
             match p {
                 Pending::SetMark => "Set mark: press a letter   ·   Esc cancels".to_owned(),
@@ -2247,6 +2314,59 @@ mod tests {
     }
 
     #[test]
+    fn filtering_narrows_the_folder_and_follows_changes() {
+        let tmp = tree();
+        for name in ["Report-2026.pdf", "report-old.doc", "notes.txt"] {
+            fs::write(tmp.path().join(name), "x").unwrap();
+        }
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::Last);
+        app.dispatch(Action::Filter);
+        assert_eq!(app.filtering.as_deref(), Some(""));
+        app.explorer.set_filter("rep");
+        assert_eq!(names(&app), ["Report-2026.pdf", "report-old.doc"]);
+        assert_eq!(selected(&app), "report-old.doc"); // still matches
+        app.explorer.set_filter("2026");
+        assert_eq!(selected(&app), "Report-2026.pdf"); // the first match
+        assert_eq!(app.explorer.current.total(), 6);
+        app.explorer.set_filter("rep 2026");
+        assert_eq!(names(&app), ["Report-2026.pdf"]);
+        app.explorer.set_filter("re");
+        assert_eq!(
+            names(&app),
+            ["readme.md", "Report-2026.pdf", "report-old.doc"]
+        );
+
+        // Changes to the folder show up filtered.
+        fs::write(tmp.path().join("prep.txt"), "x").unwrap();
+        fs::write(tmp.path().join("zzz.txt"), "x").unwrap();
+        app.explorer.refresh(None);
+        app.settle();
+        assert_eq!(
+            names(&app),
+            ["prep.txt", "readme.md", "Report-2026.pdf", "report-old.doc"]
+        );
+        assert_eq!(app.explorer.current.total(), 8);
+
+        // Esc shows everything and keeps the selection.
+        app.dispatch(Action::Last);
+        app.filtering = None;
+        app.dispatch(Action::Cancel);
+        assert_eq!(names(&app).len(), 8);
+        assert_eq!(selected(&app), "report-old.doc");
+
+        // Leaving the folder drops its filter.
+        app.explorer.set_filter("alp");
+        app.dispatch(Action::Open);
+        app.settle();
+        app.dispatch(Action::Parent);
+        app.settle();
+        assert!(app.explorer.current.filter().is_none());
+        assert_eq!(names(&app).len(), 8);
+        assert_eq!(selected(&app), "alpha");
+    }
+
+    #[test]
     fn hidden_files_toggle_and_the_folder_we_are_in_stays_listed() {
         let tmp = tree();
         fs::write(tmp.path().join(".dotfile"), "").unwrap();
@@ -2551,6 +2671,48 @@ mod tests {
         assert_eq!(dir_of(&app), tmp.path().join("alpha"));
         app.dispatch(Action::Workspace(5));
         assert_eq!(app.tabs.len(), 2, "an empty slot changes nothing");
+    }
+
+    #[test]
+    fn typing_filters_and_keys_finish_it() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut FerriteApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![]);
+        app.dispatch(Action::Filter);
+        frame(&mut app, vec![egui::Event::Text("et".into())]);
+        assert_eq!(names(&app), ["beta"]);
+        assert!(app.shell.status.starts_with("Filter: et"));
+        assert!(
+            app.shell.status.contains("1 match of 3 items"),
+            "{}",
+            app.shell.status
+        );
+        frame(&mut app, vec![key(Key::Backspace)]);
+        assert_eq!(names(&app), ["beta", "readme.md"]);
+
+        // Enter keeps the filter and gives the keys back; Esc then clears it.
+        frame(&mut app, vec![key(Key::Enter)]);
+        assert!(app.filtering.is_none());
+        assert_eq!(names(&app), ["beta", "readme.md"]);
+        frame(&mut app, vec![key(Key::Escape)]);
+        assert_eq!(names(&app).len(), 3);
     }
 
     #[test]
