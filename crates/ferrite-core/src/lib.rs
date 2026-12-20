@@ -17,6 +17,7 @@ pub mod ops;
 pub mod paths;
 pub mod rename;
 pub mod shortcut;
+pub mod sys_clipboard;
 pub mod testdata;
 pub mod time;
 pub mod treemap;
