@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod layout;
 pub mod listing;
 pub mod logging;
+pub mod name_filter;
 pub mod opener;
 pub mod ops;
 pub mod paths;
