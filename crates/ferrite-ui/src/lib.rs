@@ -11,6 +11,7 @@ pub mod fonts;
 pub mod hints;
 pub mod jump_view;
 pub mod keymap;
+pub mod launcher;
 pub mod multiedit;
 pub mod palette;
 pub mod path_edit;

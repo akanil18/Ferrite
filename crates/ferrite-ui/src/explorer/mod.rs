@@ -295,6 +295,9 @@ pub struct Explorer {
     pub drag: Option<Drag>,
     /// Drop waiting for the app to turn into file operations.
     pub drop: Option<DropRequest>,
+    /// Files the user opened (Enter, `l`, double-click): the app hands them
+    /// to their default apps.
+    open_files: Vec<PathBuf>,
     /// VISUAL mode: the row where the range started.
     visual_anchor: Option<usize>,
     workers: Workers,
@@ -334,6 +337,7 @@ impl Explorer {
             show_preview: true,
             drag: None,
             drop: None,
+            open_files: Vec::new(),
             visual_anchor: None,
             workers,
             git: None,
@@ -638,6 +642,15 @@ impl Explorer {
     /// Paths the next operation applies to: the VISUAL range, else the
     /// selected entry.
     pub fn targets(&self) -> Vec<PathBuf> {
+        self.targets_where(|_| true)
+    }
+
+    /// The files (not folders) among [`Self::targets`].
+    pub fn target_files(&self) -> Vec<PathBuf> {
+        self.targets_where(|e| !e.is_dir())
+    }
+
+    fn targets_where(&self, keep: impl Fn(&Entry) -> bool) -> Vec<PathBuf> {
         let Some(dir) = &self.current.dir else {
             return Vec::new();
         };
@@ -648,6 +661,7 @@ impl Explorer {
         };
         range
             .filter_map(|i| self.current.entries.get(i))
+            .filter(|e| keep(e))
             .map(|e| dir.join(&e.name))
             .collect()
     }
@@ -659,6 +673,11 @@ impl Explorer {
         self.current.reload(&mut self.workers, select);
         self.child.reload(&mut self.workers, None);
         self.refresh_git();
+    }
+
+    /// Files opened since the last call, for the app to launch.
+    pub fn take_open_files(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.open_files)
     }
 
     /// The drop the view recorded, if any.
@@ -758,14 +777,22 @@ impl Explorer {
     }
 
     /// Opens the selected folder. Returns false if a file (or nothing) is selected.
+    /// Opens the selected folder. On a file, or in a VISUAL range holding
+    /// files, asks the app to open the files with their default apps.
     pub fn open(&mut self) -> bool {
-        self.visual_anchor = None;
         let Some(entry) = self.current.selected_entry() else {
+            self.visual_anchor = None;
             return false;
         };
-        if !entry.is_dir() {
+        // Files open in their apps: the selected one, or every file in the
+        // VISUAL range (even with the cursor on a folder).
+        let files = self.target_files();
+        if !entry.is_dir() || (self.is_visual() && !files.is_empty()) {
+            self.open_files = files;
+            self.visual_anchor = None;
             return false;
         }
+        self.visual_anchor = None;
         let Some(target) = self.current.selected_path() else {
             return false;
         };

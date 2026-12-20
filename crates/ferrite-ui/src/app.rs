@@ -20,6 +20,7 @@ use crate::finder;
 use crate::hints::{self, HintInput};
 use crate::jump_view::{self, JumpView};
 use crate::keymap::Keymap;
+use crate::launcher::{Launcher, Outcome};
 use crate::palette::{self, Outcome as PickerOutcome, Picker};
 use crate::path_edit::{self, PathEdit};
 use crate::perf::FrameStats;
@@ -36,6 +37,7 @@ use ferrite_core::dir_watch::DirWatcher;
 use ferrite_core::entry::{SortKey, SortOrder};
 use ferrite_core::frecency::Frecency;
 use ferrite_core::layout::{Axis, Node};
+use ferrite_core::opener::Launch;
 use ferrite_core::ops::{Op, unique_destination};
 use ferrite_core::ui_state::UiState;
 use ferrite_core::workspace::{TabLayout, Workspace, Workspaces};
@@ -138,6 +140,8 @@ pub struct FerriteApp {
     config: Option<ConfigWatcher>,
     /// Follows the folders on screen, so changes made elsewhere show up.
     dir_watch: Option<DirWatcher>,
+    /// Opens files in other apps, off the UI thread.
+    launcher: Launcher,
     /// Last applied text of each config file (editors save twice).
     config_texts: BTreeMap<String, String>,
     /// The palette changed: egui's visuals must follow next frame.
@@ -208,6 +212,7 @@ impl FerriteApp {
             plugin_commands: Vec::new(),
             config: None,
             dir_watch: DirWatcher::start(workers.waker()).ok(),
+            launcher: Launcher::new(workers.waker()),
             config_texts: BTreeMap::new(),
             visuals_dirty: false,
             frames: FrameStats::default(),
@@ -565,6 +570,52 @@ impl FerriteApp {
         self.pump_terminal();
         self.pump_config();
         self.pump_dir_watch();
+        self.pump_launches();
+    }
+
+    /// Opens files the explorers asked to open, and reports launches.
+    fn pump_launches(&mut self) {
+        let opened: Vec<PathBuf> = std::iter::once(&mut self.explorer)
+            .chain(self.panes.values_mut())
+            .flat_map(Explorer::take_open_files)
+            .collect();
+        if !opened.is_empty() {
+            self.launch(Launch::Open, opened);
+        }
+        while let Some(outcome) = self.launcher.try_recv() {
+            match outcome {
+                Outcome::Folder(dir) => self.explorer.navigate_to(dir, None),
+                Outcome::Failed { path, error } => {
+                    let name = path.file_name().unwrap_or(path.as_os_str());
+                    self.toasts.error(format!(
+                        "Could not open {}: {error}",
+                        name.to_string_lossy()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Hands `paths` to the system, saying so when some were left out.
+    fn launch(&mut self, how: Launch, paths: Vec<PathBuf>) {
+        let total = paths.len();
+        let skipped = self.launcher.launch(how, paths);
+        if skipped > 0 {
+            self.toasts.error(format!(
+                "Opened the first {} of {total} files; select fewer to open the rest",
+                total - skipped
+            ));
+        }
+    }
+
+    /// Files among the targets (Open with and Run as administrator don't
+    /// apply to folders).
+    fn target_files(&mut self) -> Vec<PathBuf> {
+        let files = self.explorer.target_files();
+        if files.is_empty() {
+            self.toasts.error("Select a file first");
+        }
+        files
     }
 
     /// Reloads folders other programs changed, and keeps the watch list in
@@ -818,6 +869,19 @@ impl FerriteApp {
             ),
             Action::Back => {
                 self.explorer.go_back();
+            }
+            Action::OpenWith => {
+                let files = self.target_files();
+                self.launch(Launch::OpenWith, files);
+            }
+            Action::RunAsAdmin => {
+                let files = self.target_files();
+                self.launch(Launch::RunAsAdmin, files);
+            }
+            Action::ShowInSystem => {
+                let target = self.explorer.targets().into_iter().next();
+                let target = target.or_else(|| self.explorer.current.dir.clone());
+                self.launch(Launch::Reveal, target.into_iter().collect());
             }
             Action::Forward => {
                 self.explorer.go_forward();
@@ -2094,6 +2158,65 @@ mod tests {
             ["alpha", "beta", "big.bin", "readme.md", "small.txt"]
         );
         assert!(app.ui_state.sort.is_default());
+    }
+
+    #[test]
+    fn files_open_in_other_apps_and_folder_shortcuts_open_here() {
+        use ferrite_core::opener::Launch;
+        let tmp = tree();
+        fs::write(tmp.path().join("notes.txt"), "x").unwrap();
+        fs::write(tmp.path().join("alpha.dir.lnk"), "").unwrap();
+        let mut app = app_at(tmp.path());
+        let log = app.launcher.log.clone();
+        let taken = || std::mem::take(&mut *log.lock().unwrap());
+        assert_eq!(
+            names(&app),
+            ["alpha", "beta", "alpha.dir.lnk", "notes.txt", "readme.md"]
+        );
+
+        // A folder opens inside Ferrite; nothing is launched.
+        app.dispatch(Action::Open);
+        app.settle();
+        assert!(taken().is_empty());
+        app.dispatch(Action::Parent);
+        app.settle();
+
+        // Enter on a file hands it to its app.
+        app.dispatch(Action::Last);
+        app.dispatch(Action::Open);
+        app.settle();
+        assert_eq!(taken(), [(Launch::Open, tmp.path().join("readme.md"))]);
+
+        // A VISUAL range opens its files and skips its folders.
+        app.dispatch(Action::ToggleVisual);
+        for _ in 0..3 {
+            app.dispatch(Action::MoveUp);
+        }
+        app.dispatch(Action::Open);
+        app.settle();
+        let opened: Vec<_> = taken().into_iter().map(|(_, p)| p).collect();
+        let want = ["alpha.dir.lnk", "notes.txt", "readme.md"].map(|n| tmp.path().join(n));
+        assert_eq!(opened, want);
+        assert!(!app.explorer.is_visual());
+
+        // Open with and Run as administrator need a file.
+        app.dispatch(Action::First);
+        app.dispatch(Action::OpenWith);
+        app.settle();
+        assert!(taken().is_empty());
+        assert_eq!(app.toasts.last(), Some("Select a file first"));
+        app.dispatch(Action::ShowInSystem);
+        assert_eq!(taken(), [(Launch::Reveal, tmp.path().join("alpha"))]);
+
+        // A shortcut to a folder goes there.
+        app.dispatch(Action::MoveDown);
+        app.dispatch(Action::MoveDown);
+        app.dispatch(Action::Open);
+        app.settle();
+        assert_eq!(
+            app.explorer.current.dir.as_deref(),
+            Some(tmp.path().join("alpha").as_path())
+        );
     }
 
     #[test]
