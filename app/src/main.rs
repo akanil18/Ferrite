@@ -10,6 +10,7 @@ use eframe::egui;
 use ferrite_core::config;
 use ferrite_core::config_watch::{self, ConfigWatcher};
 use ferrite_core::frecency::Frecency;
+use ferrite_core::ui_state::UiState;
 use ferrite_core::workspace::Workspaces;
 use ferrite_index::crawl::CrawlOptions;
 use ferrite_index::service::IndexHandle;
@@ -61,6 +62,8 @@ fn main() -> eframe::Result {
             app.set_frecency(frecency, file);
             let (workspaces, file) = load_state("workspaces.toml", Workspaces::from_toml);
             app.set_workspaces(workspaces, file);
+            let (ui_state, file) = load_state("ui.toml", UiState::from_toml);
+            app.set_ui_state(ui_state, file);
             if let Some(report) = &crash {
                 app.toasts.error(format!(
                     "Ferrite closed unexpectedly last time. Details: {}",

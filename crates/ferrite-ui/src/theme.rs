@@ -287,7 +287,7 @@ pub const TITLE_BAR_HEIGHT: f32 = 58.0;
 pub const PATH_BAR_HEIGHT: f32 = 54.0;
 pub const STATUS_BAR_HEIGHT: f32 = 46.0;
 pub const ROW_HEIGHT: f32 = 52.0;
-pub const COLUMN_WIDTH: f32 = 310.0;
+pub const COLUMN_WIDTH: f32 = ferrite_core::ui_state::DEFAULT_COLUMN_WIDTH;
 /// Horizontal padding inside the bars.
 pub const BAR_PADDING_X: f32 = 18.0;
 /// Inset of the selection pill inside a row.
@@ -295,6 +295,10 @@ pub const ROW_PILL_INSET_X: f32 = 8.0;
 pub const ROW_PILL_INSET_Y: f32 = 3.0;
 /// Narrowest a column may shrink to in a small window.
 pub const MIN_COLUMN_WIDTH: f32 = 170.0;
+/// Widest a column may be dragged.
+pub const MAX_COLUMN_WIDTH: f32 = 900.0;
+/// Width of the grab area on a column divider.
+pub const DIVIDER_GRAB: f32 = 8.0;
 /// Narrowest the preview pane may get before columns shrink.
 /// Header above each pane when the window is split.
 pub const PANE_HEADER_HEIGHT: f32 = 30.0;

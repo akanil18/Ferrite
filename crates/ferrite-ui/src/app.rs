@@ -13,7 +13,7 @@ use ferrite_core::format::format_count;
 use crate::actions::Action;
 use crate::chrome::{self, Mode, Shell};
 use crate::disk_map;
-use crate::explorer::view::{self, DropZone};
+use crate::explorer::view::{self, ColumnWidths, DropZone};
 use crate::explorer::{ColumnRole, ColumnStatus, Explorer, VisibleRow};
 use crate::file_ops::{FileOps, Finished, Request};
 use crate::finder;
@@ -36,6 +36,7 @@ use ferrite_core::dir_watch::DirWatcher;
 use ferrite_core::frecency::Frecency;
 use ferrite_core::layout::{Axis, Node};
 use ferrite_core::ops::{Op, unique_destination};
+use ferrite_core::ui_state::UiState;
 use ferrite_core::workspace::{TabLayout, Workspace, Workspaces};
 use ferrite_index::service::{IndexHandle, Response};
 use ferrite_plugins::{CommandContext, HostEvent, PluginCommand, PluginHost, Reply};
@@ -163,6 +164,10 @@ pub struct FerriteApp {
     frecency_file: Option<PathBuf>,
     frecency_dirty: bool,
     frecency_saved_at: f64,
+    /// View settings remembered between runs (`ui.toml`).
+    pub ui_state: UiState,
+    ui_state_file: Option<PathBuf>,
+    ui_state_dirty: bool,
     /// Actions to run on the next frame (debug startup scripting).
     queued: Vec<Action>,
 }
@@ -228,6 +233,9 @@ impl FerriteApp {
             frecency_file: None,
             frecency_dirty: false,
             frecency_saved_at: 0.0,
+            ui_state: UiState::default(),
+            ui_state_file: None,
+            ui_state_dirty: false,
             queued: Vec::new(),
         }
     }
@@ -241,6 +249,13 @@ impl FerriteApp {
     pub fn set_frecency(&mut self, frecency: Frecency, file: Option<PathBuf>) {
         self.frecency = frecency;
         self.frecency_file = file;
+    }
+
+    /// Uses view settings saved by the last run, saving changes to `file`.
+    pub fn set_ui_state(&mut self, state: UiState, file: Option<PathBuf>) {
+        self.ui_state = state;
+        self.ui_state_file = file;
+        self.explorer.widths = ColumnWidths(self.ui_state.columns).clamped();
     }
 
     /// Uses saved workspaces (loaded at startup), saving changes to `file`.
@@ -353,6 +368,7 @@ impl FerriteApp {
 
     /// Writes state that is saved lazily. Called on exit (blocking is fine).
     pub fn save_now(&mut self) {
+        self.collect_ui_state();
         if let (true, Some(file)) = (self.frecency_dirty, &self.frecency_file) {
             if let Err(err) =
                 ferrite_core::config::write_atomic(file, self.frecency.to_toml().as_bytes())
@@ -361,11 +377,25 @@ impl FerriteApp {
             }
             self.frecency_dirty = false;
         }
+        if let (true, Some(file)) = (self.ui_state_dirty, &self.ui_state_file) {
+            if let Err(err) =
+                ferrite_core::config::write_atomic(file, self.ui_state.to_toml().as_bytes())
+            {
+                log::warn!("could not save {}: {err}", file.display());
+            }
+            self.ui_state_dirty = false;
+        }
     }
 
     /// Saves frecency on a worker at most every few seconds.
     fn save_later(&mut self, time: f64) {
         const SAVE_EVERY_SECS: f64 = 5.0;
+        self.collect_ui_state();
+        if let (true, Some(path)) = (self.ui_state_dirty, self.ui_state_file.clone()) {
+            let bytes = self.ui_state.to_toml().into_bytes();
+            drop(self.workers.submit(Command::WriteFile { path, bytes }));
+            self.ui_state_dirty = false;
+        }
         if !self.frecency_dirty || time - self.frecency_saved_at < SAVE_EVERY_SECS {
             return;
         }
@@ -764,6 +794,15 @@ impl FerriteApp {
                 }
             }
             Action::FrameStats => self.frames.show = !self.frames.show,
+            Action::WiderPreview | Action::NarrowerPreview | Action::ResetColumns => {
+                let ex = &mut self.explorer;
+                ex.widths = match action {
+                    Action::WiderPreview => ex.widths.scaled(0.9),
+                    Action::NarrowerPreview => ex.widths.scaled(1.1),
+                    _ => ColumnWidths::default(),
+                };
+                ex.widths_changed = true;
+            }
             Action::DiskMap => {
                 self.disk_map_active = !self.disk_map_active;
                 self.timeline_active = false;
@@ -903,7 +942,7 @@ impl FerriteApp {
         let Some(session) = &mut self.rename else {
             return;
         };
-        let layout = view::columns_layout(body, true);
+        let layout = view::columns_layout(body, true, &self.explorer.widths);
         let left = layout
             .columns
             .iter()
@@ -1290,7 +1329,20 @@ impl FerriteApp {
     fn new_explorer(&self, dir: PathBuf) -> Explorer {
         let mut ex = Explorer::new(self.workers.sibling(), dir);
         ex.size_bars = self.size_bars;
+        ex.widths = ColumnWidths(self.ui_state.columns).clamped();
         ex
+    }
+
+    /// Picks up column widths the user changed in any pane, so they are
+    /// saved and new panes start with them.
+    fn collect_ui_state(&mut self) {
+        let explorers = std::iter::once(&mut self.explorer).chain(self.panes.values_mut());
+        for ex in explorers {
+            if std::mem::take(&mut ex.widths_changed) && self.ui_state.columns != ex.widths.0 {
+                self.ui_state.columns = ex.widths.0;
+                self.ui_state_dirty = true;
+            }
+        }
     }
 
     /// Git status goes stale as files change outside Ferrite: recheck the
@@ -1490,10 +1542,7 @@ impl FerriteApp {
             let root = layout.panes.map(&mut |path: &String| {
                 let id = next;
                 next += 1;
-                panes.insert(
-                    id,
-                    Explorer::new(self.workers.sibling(), PathBuf::from(path)),
-                );
+                panes.insert(id, self.new_explorer(PathBuf::from(path)));
                 id
             });
             let leaves = root.leaves();
@@ -1869,6 +1918,25 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             app.pump();
         }
+    }
+
+    #[test]
+    fn column_widths_resize_save_and_carry_to_new_panes() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        let file = tmp.path().join("ui.toml");
+        app.set_ui_state(UiState::default(), Some(file.clone()));
+        app.dispatch(Action::WiderPreview);
+        let narrower = app.explorer.widths;
+        assert!(narrower.0[0] < theme::COLUMN_WIDTH);
+        app.save_now();
+        let saved = UiState::from_toml(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved.columns, narrower.0);
+        app.dispatch(Action::SplitVertical);
+        app.settle();
+        assert_eq!(app.explorer.widths, narrower);
+        app.dispatch(Action::ResetColumns);
+        assert_eq!(app.explorer.widths, ColumnWidths::default());
     }
 
     #[test]

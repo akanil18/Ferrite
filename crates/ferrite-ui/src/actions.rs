@@ -52,6 +52,9 @@ pub enum Action {
     ToggleSizeBars,
     DiskMap,
     FrameStats,
+    ResetColumns,
+    NarrowerPreview,
+    WiderPreview,
 }
 
 impl Action {
@@ -93,6 +96,9 @@ impl Action {
         Action::SetMark,
         Action::JumpToMark,
         Action::TogglePreview,
+        Action::WiderPreview,
+        Action::NarrowerPreview,
+        Action::ResetColumns,
         Action::Copy,
         Action::Cut,
         Action::Paste,
@@ -163,6 +169,9 @@ impl Action {
             Action::ToggleSizeBars => "toggle_size_bars",
             Action::DiskMap => "disk_map",
             Action::FrameStats => "frame_stats",
+            Action::ResetColumns => "reset_columns",
+            Action::NarrowerPreview => "narrower_preview",
+            Action::WiderPreview => "wider_preview",
             Action::Workspace(n) => match n {
                 1 => "workspace_1",
                 2 => "workspace_2",
@@ -226,6 +235,9 @@ impl Action {
             Action::ToggleSizeBars => "Toggle size bars",
             Action::DiskMap => "Disk map (treemap of this folder)",
             Action::FrameStats => "Show frame times",
+            Action::ResetColumns => "Reset column widths",
+            Action::NarrowerPreview => "Narrower preview (wider columns)",
+            Action::WiderPreview => "Wider preview (narrower columns)",
             Action::Workspace(n) => match n {
                 1 => "Restore workspace 1",
                 2 => "Restore workspace 2",

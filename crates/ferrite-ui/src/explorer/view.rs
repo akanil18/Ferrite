@@ -35,10 +35,11 @@ pub struct ColumnsLayout {
     pub preview: Option<Rect>,
 }
 
-/// Lays out the columns: three of up to 310 px plus the preview when there
-/// is room; narrower panes drop the preview, then the parent, then the
-/// child column.
-pub fn columns_layout(body: Rect, show_preview: bool) -> ColumnsLayout {
+/// Lays out the columns at the pane's preferred `widths` (parent, current,
+/// child) plus the preview when there is room. When the body is too narrow
+/// the part of each column above the minimum shrinks in proportion; narrower
+/// panes drop the preview, then the parent, then the child column.
+pub fn columns_layout(body: Rect, show_preview: bool, widths: &ColumnWidths) -> ColumnsLayout {
     let w = body.width();
     let min = theme::MIN_COLUMN_WIDTH;
     let preview_room = if show_preview {
@@ -56,27 +57,116 @@ pub fn columns_layout(body: Rect, show_preview: bool) -> ColumnsLayout {
         (&[ColumnRole::Current], false)
     };
     let n = roles.len() as f32;
-    let col_w = if preview {
-        ((w - theme::MIN_PREVIEW_WIDTH) / n).clamp(min, theme::COLUMN_WIDTH)
-    } else if show_preview || roles.len() < 3 {
-        w / n
+    let sizes: Vec<f32> = if roles.len() == 3 && (preview || !show_preview) {
+        fit_widths(&widths.0, w - if preview { preview_room } else { 0.0 })
     } else {
-        (w / n).min(theme::COLUMN_WIDTH)
+        // Too small for the preview it wants: the columns share the body.
+        vec![w / n; roles.len()]
     };
+    let mut x = body.left();
     let columns = roles
         .iter()
-        .enumerate()
-        .map(|(i, role)| {
-            let rect = Rect::from_min_size(
-                pos2(body.left() + i as f32 * col_w, body.top()),
-                vec2(col_w, body.height()),
-            );
+        .zip(&sizes)
+        .map(|(role, &cw)| {
+            let rect = Rect::from_min_size(pos2(x, body.top()), vec2(cw, body.height()));
+            x += cw;
             (*role, rect)
         })
         .collect();
-    let preview =
-        preview.then(|| Rect::from_min_max(pos2(body.left() + n * col_w, body.top()), body.max));
+    let preview = preview.then(|| Rect::from_min_max(pos2(x, body.top()), body.max));
     ColumnsLayout { columns, preview }
+}
+
+/// `wanted` widths if they fit in `room`; otherwise each keeps the minimum
+/// plus its share of what is left above the minimums.
+fn fit_widths(wanted: &[f32; 3], room: f32) -> Vec<f32> {
+    let min = theme::MIN_COLUMN_WIDTH;
+    if wanted.iter().sum::<f32>() <= room {
+        return wanted.to_vec();
+    }
+    let excess: f32 = wanted.iter().map(|w| w - min).sum();
+    let left = (room - 3.0 * min).max(0.0);
+    wanted
+        .iter()
+        .map(|w| {
+            if excess > 0.0 {
+                min + (w - min) * left / excess
+            } else {
+                min
+            }
+        })
+        .collect()
+}
+
+/// Preferred widths of the parent, current and child columns of a pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColumnWidths(pub [f32; 3]);
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self([theme::COLUMN_WIDTH; 3])
+    }
+}
+
+impl ColumnWidths {
+    /// The same widths, each kept between the minimum and maximum.
+    pub fn clamped(self) -> Self {
+        Self(
+            self.0
+                .map(|w| w.clamp(theme::MIN_COLUMN_WIDTH, theme::MAX_COLUMN_WIDTH)),
+        )
+    }
+
+    /// Every column `factor` times as wide (keyboard resizing).
+    pub fn scaled(self, factor: f32) -> Self {
+        Self(self.0.map(|w| w * factor)).clamped()
+    }
+}
+
+/// Lets the user drag the line after each column to resize it (the last
+/// one sizes the preview); double-click puts the default widths back.
+fn column_dividers(ui: &mut Ui, ex: &mut Explorer, layout: &ColumnsLayout, body: Rect) {
+    let resizable = layout.columns.len() == 3;
+    for (i, &(_, rect)) in layout.columns.iter().enumerate() {
+        let mut stroke = theme::divider();
+        if resizable {
+            let hit = Rect::from_center_size(
+                pos2(rect.right(), rect.center().y),
+                vec2(theme::DIVIDER_GRAB, rect.height()),
+            );
+            let response = ui.interact(
+                hit,
+                ui.id().with(("column_divider", i)),
+                Sense::click_and_drag(),
+            );
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                stroke = Stroke::new(2.0, theme::ember());
+            }
+            if response.double_clicked() {
+                ex.widths = ColumnWidths::default();
+                ex.widths_changed = true;
+            } else if response.dragged() {
+                // Start from what is drawn (the layout may have shrunk them).
+                let mut widths = layout.columns.iter().map(|(_, r)| r.width());
+                ex.widths.0 = std::array::from_fn(|_| widths.next().unwrap_or(theme::COLUMN_WIDTH));
+                let preview_room = if layout.preview.is_some() {
+                    theme::MIN_PREVIEW_WIDTH
+                } else {
+                    0.0
+                };
+                let others: f32 = (0..3).filter(|&j| j != i).map(|j| ex.widths.0[j]).sum();
+                let max = (body.width() - preview_room - others)
+                    .clamp(theme::MIN_COLUMN_WIDTH, theme::MAX_COLUMN_WIDTH);
+                ex.widths.0[i] =
+                    (ex.widths.0[i] + response.drag_delta().x).clamp(theme::MIN_COLUMN_WIDTH, max);
+            }
+            if response.drag_stopped() {
+                ex.widths_changed = true;
+            }
+        }
+        ui.painter().vline(rect.right(), rect.y_range(), stroke);
+    }
 }
 
 /// Draws the explorer into the body area and applies mouse input. `others`
@@ -84,7 +174,7 @@ pub fn columns_layout(body: Rect, show_preview: bool) -> ColumnsLayout {
 /// dragged between panes. Returns this pane's drop zones.
 pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone> {
     let body = ui.max_rect();
-    let layout = columns_layout(body, ex.show_preview);
+    let layout = columns_layout(body, ex.show_preview, &ex.widths);
     let mut click = None;
     let mut drag_start = None;
     let mut columns = Vec::new();
@@ -124,9 +214,8 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
         ) {
             click = Some((role, index, double));
         }
-        ui.painter()
-            .vline(rect.right(), rect.y_range(), theme::divider());
     }
+    column_dividers(ui, ex, &layout, body);
 
     if let Some((role, index)) = drag_start {
         let paths = ex.drag_paths(role, index);
@@ -385,6 +474,7 @@ fn row(
         pill.right() - chevron_space - name_left,
     );
     let galley = painter.layout_job(job);
+    let elided = galley.elided;
     let pos = pos2(name_left, pill.center().y - galley.size().y / 2.0);
     painter.galley(pos, galley, color);
 
@@ -399,7 +489,12 @@ fn row(
     } else {
         None
     };
-    (rect, click, response.drag_started())
+    let dragged = response.drag_started();
+    if elided {
+        // The name is cut short: show all of it on hover.
+        response.on_hover_text(&entry.name);
+    }
+    (rect, click, dragged)
 }
 
 /// Letter and color of a git badge (ignored rows are dimmed instead).
@@ -612,6 +707,61 @@ mod tests {
         ex
     }
 
+    #[test]
+    fn dragging_a_divider_resizes_its_column_within_limits() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut ex = big_explorer(50);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0));
+        let frame = |ex: &mut Explorer, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                show(ui, ex, &[]);
+            });
+        };
+        let at = |x: f32| pos2(x, 300.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // The line between the current and the child column is at 620 px.
+        let x = 2.0 * theme::COLUMN_WIDTH;
+        frame(&mut ex, vec![egui::Event::PointerMoved(at(x))]);
+        frame(&mut ex, vec![button(at(x), true)]);
+        for step in 1..=4 {
+            frame(
+                &mut ex,
+                vec![egui::Event::PointerMoved(at(x + 10.0 * step as f32))],
+            );
+        }
+        frame(&mut ex, vec![button(at(x + 40.0), false)]);
+        frame(&mut ex, vec![]);
+        assert_eq!(ex.widths.0[1], theme::COLUMN_WIDTH + 40.0);
+        assert_eq!(ex.widths.0[0], theme::COLUMN_WIDTH);
+        assert!(ex.widths_changed);
+
+        // Dragging far right stops where the preview keeps its minimum.
+        frame(&mut ex, vec![egui::Event::PointerMoved(at(x + 40.0))]);
+        frame(&mut ex, vec![button(at(x + 40.0), true)]);
+        for step in 1..=6 {
+            frame(
+                &mut ex,
+                vec![egui::Event::PointerMoved(at(x
+                    + 40.0
+                    + 100.0 * step as f32))],
+            );
+        }
+        frame(&mut ex, vec![button(at(x + 640.0), false)]);
+        let max = 1240.0 - theme::MIN_PREVIEW_WIDTH - 2.0 * theme::COLUMN_WIDTH;
+        assert_eq!(ex.widths.0[1], max);
+    }
+
     /// Renders frames of a 100,000-entry column while jumping through it and
     /// checks the per-frame CPU cost (layout + tessellation). The budget is
     /// only enforced in release builds; debug builds just exercise the path.
@@ -658,10 +808,56 @@ mod tests {
     }
 
     fn layout(width: f32, preview: bool) -> ColumnsLayout {
+        layout_with(width, preview, ColumnWidths::default())
+    }
+
+    fn layout_with(width: f32, preview: bool, widths: ColumnWidths) -> ColumnsLayout {
         columns_layout(
             Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 500.0)),
             preview,
+            &widths,
         )
+    }
+
+    fn widths(l: &ColumnsLayout) -> Vec<f32> {
+        l.columns.iter().map(|(_, r)| r.width()).collect()
+    }
+
+    #[test]
+    fn custom_widths_are_honoured_and_the_preview_takes_the_rest() {
+        let l = layout_with(1600.0, true, ColumnWidths([200.0, 500.0, 250.0]));
+        assert_eq!(widths(&l), [200.0, 500.0, 250.0]);
+        assert_eq!(l.preview.unwrap().width(), 1600.0 - 950.0);
+        // Without the preview, columns keep their widths (no stretching).
+        let l = layout_with(1600.0, false, ColumnWidths([200.0, 500.0, 250.0]));
+        assert_eq!(widths(&l), [200.0, 500.0, 250.0]);
+    }
+
+    #[test]
+    fn too_wide_columns_shrink_above_the_minimum_in_proportion() {
+        let min = theme::MIN_COLUMN_WIDTH;
+        let wanted = ColumnWidths([min, min + 300.0, min + 100.0]);
+        // Room for the minimums plus 200 px of the 400 px wanted above them.
+        let room = 3.0 * min + 200.0;
+        let l = layout_with(room + theme::MIN_PREVIEW_WIDTH, true, wanted);
+        let got = widths(&l);
+        assert!((got[0] - min).abs() < 0.01);
+        assert!((got[1] - (min + 150.0)).abs() < 0.01);
+        assert!((got[2] - (min + 50.0)).abs() < 0.01);
+        assert!((l.preview.unwrap().width() - theme::MIN_PREVIEW_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn widths_stay_within_limits() {
+        let w = ColumnWidths([10.0, 5000.0, 300.0]).clamped();
+        assert_eq!(
+            w.0,
+            [theme::MIN_COLUMN_WIDTH, theme::MAX_COLUMN_WIDTH, 300.0]
+        );
+        assert_eq!(
+            ColumnWidths([300.0; 3]).scaled(0.5).0,
+            [theme::MIN_COLUMN_WIDTH; 3]
+        );
     }
 
     #[test]

@@ -299,6 +299,10 @@ pub struct Explorer {
     pub sizes: Option<Arc<DirSizes>>,
     /// Draw size bars behind rows.
     pub size_bars: bool,
+    /// Preferred column widths (dragged by the user).
+    pub widths: view::ColumnWidths,
+    /// The widths changed and should be saved.
+    pub widths_changed: bool,
 }
 
 impl Explorer {
@@ -322,6 +326,8 @@ impl Explorer {
             git_for: None,
             sizes: None,
             size_bars: true,
+            widths: view::ColumnWidths::default(),
+            widths_changed: false,
         }
     }
 
