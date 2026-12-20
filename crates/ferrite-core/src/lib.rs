@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod config_watch;
+pub mod dir_watch;
 pub mod entry;
 pub mod format;
 pub mod frecency;
