@@ -674,6 +674,19 @@ impl FerriteApp {
         {
             return; // they read their own keys while drawing
         }
+        // The mouse's back and forward buttons, as in a browser.
+        let (back, forward) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Extra1),
+                i.pointer.button_pressed(egui::PointerButton::Extra2),
+            )
+        });
+        if back {
+            self.dispatch(Action::Back);
+        }
+        if forward {
+            self.dispatch(Action::Forward);
+        }
         if let (true, Some(term)) = (self.terminal_open, &mut self.terminal)
             && term.focused
         {
@@ -774,6 +787,12 @@ impl FerriteApp {
             Action::HintJump => self.start_hints(),
             Action::SetMark => self.pending = Some(Pending::SetMark),
             Action::SortMenu => self.pending = Some(Pending::Sort),
+            Action::Back => {
+                self.explorer.go_back();
+            }
+            Action::Forward => {
+                self.explorer.go_forward();
+            }
             Action::SortByName => self.sort_by(SortKey::Name),
             Action::SortBySize => self.sort_by(SortKey::Size),
             Action::SortByModified => self.sort_by(SortKey::Modified),
@@ -1971,6 +1990,36 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             app.pump();
         }
+    }
+
+    #[test]
+    fn back_and_forward_return_to_folders_and_selections() {
+        let tmp = tree();
+        fs::write(tmp.path().join("alpha/inside.txt"), "x").unwrap();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::MoveDown); // beta: the selection to come back to
+        app.settle();
+        app.explorer.navigate_to(tmp.path().join("alpha"), None);
+        app.settle();
+        app.explorer.navigate_to(tmp.path().join("beta"), None);
+        app.settle();
+
+        app.dispatch(Action::Back);
+        app.settle();
+        assert_eq!(app.explorer.current.dir, Some(tmp.path().join("alpha")));
+        app.dispatch(Action::Back);
+        app.settle();
+        assert_eq!(app.explorer.current.dir.as_deref(), Some(tmp.path()));
+        assert_eq!(selected(&app), "beta");
+        app.dispatch(Action::Back); // nothing further back: stays
+        app.settle();
+        assert_eq!(app.explorer.current.dir.as_deref(), Some(tmp.path()));
+
+        app.dispatch(Action::Forward);
+        app.settle();
+        app.dispatch(Action::Forward);
+        app.settle();
+        assert_eq!(app.explorer.current.dir, Some(tmp.path().join("beta")));
     }
 
     #[test]

@@ -132,6 +132,7 @@ Every shortcut can be changed in [`keys.toml`](#keystoml).
 |---|---|
 | `j` / `k`, arrows | Move down / up |
 | `h` / `l`, `Backspace` / `Enter` | Parent folder / open |
+| `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward through visited folders |
 | `PageUp` / `PageDown`, `Home` / `End`, `Shift+G` | Jump by page, to the first item, to the last item |
 | `Space` | Toggle preview |
 | `Ctrl+K` | Command palette |

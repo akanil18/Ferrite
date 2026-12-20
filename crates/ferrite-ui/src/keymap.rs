@@ -157,6 +157,8 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ToggleTerminal, &["ctrl+t"]),
     (Action::DiskMap, &["shift+m"]),
     (Action::FrameStats, &["f12"]),
+    (Action::Forward, &["alt+right"]),
+    (Action::Back, &["alt+left"]),
     (Action::ReverseSort, &[]),
     (Action::SortByType, &[]),
     (Action::SortByModified, &[]),

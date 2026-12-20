@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ferrite_core::entry::{Entry, SortKey, SortOrder, sort_entries_by};
+use ferrite_core::history::History;
 use ferrite_core::jobs::JobHandle;
 use ferrite_core::listing::ListingMsg;
 use ferrite_index::git::RepoStatus;
@@ -303,6 +304,11 @@ pub struct Explorer {
     pub widths: view::ColumnWidths,
     /// The widths changed and should be saved.
     pub widths_changed: bool,
+    /// Folders visited, for back and forward.
+    history: History,
+    /// What was selected in the current folder as of the last poll (the
+    /// selection to restore when coming back to it).
+    last_selected: Option<String>,
 }
 
 impl Explorer {
@@ -328,6 +334,8 @@ impl Explorer {
             size_bars: true,
             widths: view::ColumnWidths::default(),
             widths_changed: false,
+            history: History::default(),
+            last_selected: None,
         }
     }
 
@@ -358,7 +366,43 @@ impl Explorer {
             }
         }
         self.sync_git();
+        self.note_visit();
         foreign
+    }
+
+    /// Records a move to another folder in the back/forward history.
+    fn note_visit(&mut self) {
+        let Some(dir) = &self.current.dir else { return };
+        if self.history.here() != Some(dir) {
+            self.history.visit(dir.clone(), self.last_selected.take());
+        }
+        self.last_selected = self.current.selected_name().map(str::to_owned);
+    }
+
+    /// Goes to the previous folder in history. False if there is none.
+    pub fn go_back(&mut self) -> bool {
+        self.note_visit();
+        let selected = self.current.selected_name().map(str::to_owned);
+        match self.history.back(selected) {
+            Some(visit) => {
+                self.navigate_to(visit.dir, visit.selected);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Undoes [`Explorer::go_back`]. False if there is nothing ahead.
+    pub fn go_forward(&mut self) -> bool {
+        self.note_visit();
+        let selected = self.current.selected_name().map(str::to_owned);
+        match self.history.forward(selected) {
+            Some(visit) => {
+                self.navigate_to(visit.dir, visit.selected);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Asks for git status when the current folder moved to a place the
