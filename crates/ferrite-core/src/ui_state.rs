@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::entry::SortOrder;
+
 /// Default width of a Miller column (the design's 310 px).
 pub const DEFAULT_COLUMN_WIDTH: f32 = 310.0;
 
@@ -12,12 +14,15 @@ pub const DEFAULT_COLUMN_WIDTH: f32 = 310.0;
 pub struct UiState {
     /// Preferred widths of the parent, current and child columns.
     pub columns: [f32; 3],
+    /// How folders are sorted.
+    pub sort: SortOrder,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
             columns: [DEFAULT_COLUMN_WIDTH; 3],
+            sort: SortOrder::default(),
         }
     }
 }
@@ -40,6 +45,7 @@ mod tests {
     fn round_trips_and_fills_in_missing_values() {
         let state = UiState {
             columns: [200.0, 450.5, 300.0],
+            sort: SortOrder::new(crate::entry::SortKey::Modified),
         };
         assert_eq!(UiState::from_toml(&state.to_toml()).unwrap(), state);
         assert_eq!(UiState::from_toml("").unwrap(), UiState::default());

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::entry::{Entry, EntryKind, sort_entries};
+use crate::entry::{Entry, EntryKind, SortOrder, sort_entries_by};
 use crate::jobs::CancelToken;
 
 /// Messages a listing job sends, in order: zero or more `Chunk`s, then exactly
@@ -41,15 +41,27 @@ impl Default for StreamTiming {
     }
 }
 
-/// Lists `dir` with default timing. See [`list_dir_with`].
+/// Lists `dir` in name order with default timing. See [`list_dir_with`].
 pub fn list_dir(dir: &Path, cancel: &CancelToken, sink: impl FnMut(ListingMsg)) {
-    list_dir_with(dir, cancel, StreamTiming::default(), sink);
+    list_dir_sorted(dir, SortOrder::default(), cancel, sink);
+}
+
+/// Lists `dir` in `order` with default timing (folders sort by name when
+/// sorting by size: their totals are not known here).
+pub fn list_dir_sorted(
+    dir: &Path,
+    order: SortOrder,
+    cancel: &CancelToken,
+    sink: impl FnMut(ListingMsg),
+) {
+    list_dir_with(dir, order, cancel, StreamTiming::default(), sink);
 }
 
 /// Lists `dir`, calling `sink` with progress. Returns early, without a final
 /// message, once `cancel` is set.
 pub fn list_dir_with(
     dir: &Path,
+    order: SortOrder,
     cancel: &CancelToken,
     timing: StreamTiming,
     mut sink: impl FnMut(ListingMsg),
@@ -86,7 +98,7 @@ pub fn list_dir_with(
     if cancel.is_cancelled() {
         return;
     }
-    sort_entries(&mut entries);
+    sort_entries_by(&mut entries, order, &|_| None);
     if !cancel.is_cancelled() {
         sink(ListingMsg::Done(entries));
     }
@@ -143,7 +155,7 @@ mod tests {
 
     fn collect(dir: &Path, timing: StreamTiming) -> Vec<ListingMsg> {
         let mut msgs = Vec::new();
-        list_dir_with(dir, &CancelToken::new(), timing, |m| msgs.push(m));
+        list_dir_with(dir, SortOrder::default(), &CancelToken::new(), timing, |m| msgs.push(m));
         msgs
     }
 

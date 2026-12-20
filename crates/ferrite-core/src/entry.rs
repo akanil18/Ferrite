@@ -42,9 +42,125 @@ pub fn compare(a: &Entry, b: &Entry) -> Ordering {
         .then_with(|| a.name.cmp(&b.name))
 }
 
-/// Sorts entries into display order.
+/// Sorts entries into display order (folders first, then by name).
 pub fn sort_entries(entries: &mut [Entry]) {
     entries.sort_unstable_by(compare);
+}
+
+/// What a listing is sorted by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortKey {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    /// The extension (folders by name).
+    Type,
+}
+
+impl SortKey {
+    /// The direction a key starts in: A–Z, largest first, newest first.
+    pub fn default_descending(self) -> bool {
+        matches!(self, SortKey::Size | SortKey::Modified)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Size => "size",
+            SortKey::Modified => "modified",
+            SortKey::Type => "type",
+        }
+    }
+}
+
+/// A sort key and direction. Folders always come before files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SortOrder {
+    pub key: SortKey,
+    pub descending: bool,
+}
+
+impl SortOrder {
+    pub fn new(key: SortKey) -> Self {
+        Self {
+            key,
+            descending: key.default_descending(),
+        }
+    }
+
+    /// Choosing `key`: the same key again reverses the order; another key
+    /// starts in its natural direction.
+    pub fn choose(self, key: SortKey) -> Self {
+        if self.key == key {
+            Self {
+                key,
+                descending: !self.descending,
+            }
+        } else {
+            Self::new(key)
+        }
+    }
+
+    /// The plain name order everything starts with.
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    /// "size ↓"-style label for the status bar.
+    pub fn label(self) -> String {
+        let arrow = if self.descending { "↓" } else { "↑" };
+        format!("{} {arrow}", self.key.label())
+    }
+}
+
+/// Sorts `entries` by `order`. Folders come first; `dir_size` gives a
+/// folder's total for size order (folders without one sort as empty). Ties
+/// fall back to name order, so the order is total.
+pub fn sort_entries_by(
+    entries: &mut [Entry],
+    order: SortOrder,
+    dir_size: &dyn Fn(&Entry) -> Option<u64>,
+) {
+    if order.is_default() {
+        sort_entries(entries);
+        return;
+    }
+    let by_key = |a: &Entry, b: &Entry| -> Ordering {
+        let ord = match order.key {
+            SortKey::Name => natural_cmp(&a.name, &b.name),
+            SortKey::Size => size_of(a, dir_size).cmp(&size_of(b, dir_size)),
+            SortKey::Modified => a.modified.cmp(&b.modified),
+            SortKey::Type if a.is_dir() => Ordering::Equal,
+            SortKey::Type => natural_cmp(extension(&a.name), extension(&b.name)),
+        };
+        if order.descending { ord.reverse() } else { ord }
+    };
+    entries.sort_unstable_by(|a, b| {
+        b.is_dir()
+            .cmp(&a.is_dir())
+            .then_with(|| by_key(a, b))
+            .then_with(|| compare(a, b))
+    });
+}
+
+fn size_of(e: &Entry, dir_size: &dyn Fn(&Entry) -> Option<u64>) -> u64 {
+    if e.is_dir() {
+        dir_size(e).unwrap_or(0)
+    } else {
+        e.size
+    }
+}
+
+/// The extension used for type order: after the last dot, not counting a
+/// leading one (`.bashrc` has none).
+fn extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(i) if i > 0 => &name[i + 1..],
+        _ => "",
+    }
 }
 
 /// Case-insensitive comparison that orders runs of digits by numeric value.
@@ -114,6 +230,66 @@ mod tests {
         let mut v: Vec<Entry> = items.iter().map(|(n, k)| entry(n, *k)).collect();
         sort_entries(&mut v);
         v.into_iter().map(|e| e.name).collect()
+    }
+
+    fn file(name: &str, size: u64, modified_secs: u64) -> Entry {
+        Entry {
+            size,
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified_secs)),
+            ..entry(name, EntryKind::File)
+        }
+    }
+
+    fn names_by(entries: &[Entry], order: SortOrder) -> Vec<String> {
+        let mut v = entries.to_vec();
+        let dir_size = |e: &Entry| (e.name == "big-dir").then_some(1_000);
+        sort_entries_by(&mut v, order, &dir_size);
+        v.into_iter().map(|e| e.name).collect()
+    }
+
+    #[test]
+    fn sorts_by_each_key_with_folders_first() {
+        let items = vec![
+            file("b.txt", 10, 300),
+            file("a.rs", 30, 100),
+            file("c.md", 20, 200),
+            file("noext", 5, 50),
+            entry("big-dir", EntryKind::Dir),
+            entry("small-dir", EntryKind::Dir),
+        ];
+        let size = SortOrder::new(SortKey::Size);
+        assert!(size.descending);
+        assert_eq!(
+            names_by(&items, size),
+            ["big-dir", "small-dir", "a.rs", "c.md", "b.txt", "noext"]
+        );
+        assert_eq!(
+            names_by(&items, size.choose(SortKey::Size)),
+            ["small-dir", "big-dir", "noext", "b.txt", "c.md", "a.rs"]
+        );
+        assert_eq!(
+            names_by(&items, SortOrder::new(SortKey::Modified)),
+            ["big-dir", "small-dir", "b.txt", "c.md", "a.rs", "noext"]
+        );
+        assert_eq!(
+            names_by(&items, SortOrder::new(SortKey::Type)),
+            ["big-dir", "small-dir", "noext", "c.md", "a.rs", "b.txt"]
+        );
+        let name_desc = SortOrder::default().choose(SortKey::Name);
+        assert_eq!(
+            names_by(&items, name_desc),
+            ["small-dir", "big-dir", "noext", "c.md", "b.txt", "a.rs"]
+        );
+    }
+
+    #[test]
+    fn choosing_a_key_and_labels() {
+        let o = SortOrder::default();
+        assert!(o.is_default());
+        assert_eq!(o.choose(SortKey::Size).label(), "size ↓");
+        assert_eq!(o.choose(SortKey::Name).label(), "name ↓");
+        assert_eq!(extension(".bashrc"), "");
+        assert_eq!(extension("archive.tar.gz"), "gz");
     }
 
     #[test]
