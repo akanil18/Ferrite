@@ -204,6 +204,20 @@ fn ensure_free(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// True on Windows and macOS when `from` and `to` name the same entry in
+/// the same folder with different letter case.
+fn only_case_differs(from: &Path, to: &Path) -> bool {
+    cfg!(any(windows, target_os = "macos"))
+        && from != to
+        && from.parent() == to.parent()
+        && match (from.file_name(), to.file_name()) {
+            (Some(a), Some(b)) => {
+                a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            }
+            _ => false,
+        }
+}
+
 fn run(op: &Op, trash: &dyn TrashBackend) -> io::Result<()> {
     match op {
         Op::Copy { from, to } => {
@@ -211,7 +225,11 @@ fn run(op: &Op, trash: &dyn TrashBackend) -> io::Result<()> {
             copy_recursive(from, to)
         }
         Op::Move { from, to } => {
-            ensure_free(to)?;
+            // On case-insensitive systems `to` "exists" when only the case
+            // changes (a.txt -> A.txt): that is the file itself.
+            if !only_case_differs(from, to) {
+                ensure_free(to)?;
+            }
             match fs::rename(from, to) {
                 Ok(()) => Ok(()),
                 // Different volume: copy, then send the original to the trash.
@@ -595,6 +613,26 @@ mod tests {
             "first move was rolled back"
         );
         assert!(!f.p("archive/todo.txt").exists());
+    }
+
+    #[test]
+    fn renames_that_only_change_case_work_and_undo() {
+        let f = Fixture::new();
+        let ops = [Op::Move {
+            from: f.p("projects/todo.txt"),
+            to: f.p("projects/TODO.txt"),
+        }];
+        f.run(&ops).unwrap();
+        let names = |dir: &str| -> Vec<String> {
+            fs::read_dir(f.p(dir))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(names("projects").contains(&"TODO.txt".to_owned()));
+        assert!(!names("projects").contains(&"todo.txt".to_owned()));
+        f.undo(&ops).unwrap();
+        assert!(names("projects").contains(&"todo.txt".to_owned()));
     }
 
     #[test]
