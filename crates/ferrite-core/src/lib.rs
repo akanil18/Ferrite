@@ -9,6 +9,7 @@ pub mod frecency;
 pub mod jobs;
 pub mod layout;
 pub mod listing;
+pub mod logging;
 pub mod ops;
 pub mod paths;
 pub mod rename;

@@ -9,6 +9,13 @@ pub fn config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "Ferrite").map(|d| d.config_dir().to_path_buf())
 }
 
+/// Where Ferrite keeps data that is not settings: logs, crash reports,
+/// caches (`%LOCALAPPDATA%\Ferrite\data`, `~/.local/share/ferrite`,
+/// `~/Library/Application Support/Ferrite`).
+pub fn data_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", "Ferrite").map(|d| d.data_local_dir().to_path_buf())
+}
+
 /// Writes `bytes` to `path` via a temp file and rename, so a crash never
 /// leaves a half-written file. Creates the parent folder.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
