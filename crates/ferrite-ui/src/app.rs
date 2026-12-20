@@ -32,6 +32,7 @@ use crate::timeline_view::TimelineView;
 use crate::toast::Toasts;
 use crate::workers::{Command, Workers};
 use ferrite_core::config_watch::{ConfigEvent, ConfigWatcher};
+use ferrite_core::dir_watch::DirWatcher;
 use ferrite_core::frecency::Frecency;
 use ferrite_core::layout::{Axis, Node};
 use ferrite_core::ops::{Op, unique_destination};
@@ -131,6 +132,8 @@ pub struct FerriteApp {
     plugins: Option<PluginHost>,
     pub plugin_commands: Vec<PluginCommand>,
     config: Option<ConfigWatcher>,
+    /// Follows the folders on screen, so changes made elsewhere show up.
+    dir_watch: Option<DirWatcher>,
     /// Last applied text of each config file (editors save twice).
     config_texts: BTreeMap<String, String>,
     /// The palette changed: egui's visuals must follow next frame.
@@ -196,6 +199,7 @@ impl FerriteApp {
             plugins: None,
             plugin_commands: Vec::new(),
             config: None,
+            dir_watch: DirWatcher::start(workers.waker()).ok(),
             config_texts: BTreeMap::new(),
             visuals_dirty: false,
             frames: FrameStats::default(),
@@ -489,6 +493,30 @@ impl FerriteApp {
         self.pump_index();
         self.pump_terminal();
         self.pump_config();
+        self.pump_dir_watch();
+    }
+
+    /// Reloads folders other programs changed, and keeps the watch list in
+    /// step with what every pane shows.
+    fn pump_dir_watch(&mut self) {
+        let Some(watch) = &mut self.dir_watch else {
+            return;
+        };
+        let changed = watch.changed();
+        let explorers = std::iter::once(&mut self.explorer).chain(self.panes.values_mut());
+        let mut reloaded = false;
+        let mut shown = std::collections::BTreeSet::new();
+        for ex in explorers {
+            if !changed.is_empty() {
+                reloaded |= ex.dirs_changed(&changed);
+            }
+            shown.extend(ex.shown_dirs().cloned());
+        }
+        watch.set_dirs(shown);
+        if reloaded {
+            // Sizes and git status may have moved with the files.
+            self.sizes_for = None;
+        }
     }
 
     /// Two-way folder sync: the shell's `cd` moves the explorer, and the
@@ -1841,6 +1869,42 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             app.pump();
         }
+    }
+
+    #[test]
+    fn listings_follow_changes_made_by_other_programs() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.explorer.perform(Action::Last);
+        let selected = app.explorer.current.selected_entry().unwrap().name.clone();
+        // Let the watcher pick up the folders on screen.
+        pump_until(&mut app, |a| {
+            a.dir_watch
+                .as_ref()
+                .is_some_and(|w| !w.watched().is_empty())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        fs::write(tmp.path().join("aaa-from-elsewhere.txt"), "x").unwrap();
+        pump_until(&mut app, |a| {
+            a.explorer
+                .current
+                .entries
+                .iter()
+                .any(|e| e.name == "aaa-from-elsewhere.txt")
+        });
+        // The new file sorts first; the selection stays on the same file.
+        let now = app.explorer.current.selected_entry().unwrap().name.clone();
+        assert_eq!(now, selected);
+
+        fs::remove_file(tmp.path().join("aaa-from-elsewhere.txt")).unwrap();
+        pump_until(&mut app, |a| {
+            !a.explorer
+                .current
+                .entries
+                .iter()
+                .any(|e| e.name == "aaa-from-elsewhere.txt")
+        });
     }
 
     fn indexed_app() -> (tempfile::TempDir, FerriteApp) {

@@ -151,8 +151,16 @@ impl Column {
     /// `select` if given) and showing the old rows until the new ones arrive.
     fn reload(&mut self, workers: &mut Workers, select: Option<String>) {
         let Some(dir) = self.dir.clone() else { return };
-        self.want = select.or_else(|| self.selected_name().map(str::to_owned));
-        self.fallback = self.selected;
+        // A reload on top of an unfinished one keeps the name it was asked
+        // to select (e.g. a pasted copy), or that request would be lost.
+        let pending = self.want.take().filter(|_| self.job.is_some());
+        self.want = select
+            .or(pending)
+            .or_else(|| self.selected_name().map(str::to_owned));
+        self.fallback = self
+            .fallback
+            .filter(|_| self.job.is_some())
+            .or(self.selected);
         self.user_moved = true;
         self.reloading = !self.entries.is_empty();
         if !self.reloading {
@@ -362,6 +370,28 @@ impl Explorer {
         }
     }
 
+    /// The folders this pane shows (to be watched for outside changes).
+    pub fn shown_dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        [&self.parent, &self.current, &self.child]
+            .into_iter()
+            .filter_map(|c| c.dir.as_ref())
+    }
+
+    /// Lists again, in place, every column showing one of `changed`; the
+    /// selection stays on the same name. Returns true if anything reloads.
+    pub fn dirs_changed(&mut self, changed: &std::collections::HashSet<PathBuf>) -> bool {
+        let mut any = false;
+        for column in [&mut self.parent, &mut self.current, &mut self.child] {
+            if column.dir.as_ref().is_some_and(|d| changed.contains(d))
+                && !matches!(column.status, ColumnStatus::Loading)
+            {
+                column.reload(&mut self.workers, None);
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Size data for the current folder, if it is for that folder.
     pub fn current_sizes(&self) -> Option<&DirSizes> {
         self.sizes
@@ -374,7 +404,9 @@ impl Explorer {
         match event {
             Event::Listing { job, msg } => {
                 if self.current.job_id() == Some(job) {
-                    if self.current.apply(msg) {
+                    // A reload can change the selected file itself (edited
+                    // elsewhere): its preview must follow.
+                    if self.current.apply(msg) || self.preview_is_stale() {
                         self.clamp_visual();
                         self.selection_changed();
                     }
@@ -635,7 +667,10 @@ impl Explorer {
             }
         } else {
             self.child = Column::default();
-            if self.preview.as_ref().map(|p| p.path.as_path()) != Some(path.as_path()) {
+            let same = self.preview.as_ref().is_some_and(|p| {
+                p.path == path && p.entry.size == entry.size && p.entry.modified == entry.modified
+            });
+            if !same {
                 self.stash_preview();
                 let mut preview = FilePreview {
                     path,
@@ -656,6 +691,17 @@ impl Explorer {
                 }
                 self.preview = Some(preview);
             }
+        }
+    }
+
+    /// The preview shows an older version of the selected file.
+    fn preview_is_stale(&self) -> bool {
+        match (&self.preview, self.current.selected_entry()) {
+            (Some(p), Some(e)) => {
+                p.path.file_name() == Some(std::ffi::OsStr::new(&e.name))
+                    && (p.entry.size != e.size || p.entry.modified != e.modified)
+            }
+            _ => false,
         }
     }
 
@@ -773,6 +819,29 @@ mod tests {
             panic!("expected text, got {:?}", preview.content);
         };
         assert_eq!(lines, &["first line", "second line"]);
+    }
+
+    #[test]
+    fn preview_follows_a_file_edited_elsewhere() {
+        let tmp = tree();
+        let alpha = tmp.path().join("alpha");
+        let mut ex = explorer_at(&alpha);
+        ex.perform(Action::MoveDown);
+        ex.settle();
+        fs::write(
+            alpha.join("notes.txt"),
+            "changed elsewhere, and longer
+",
+        )
+        .unwrap();
+        assert!(ex.dirs_changed(&[alpha.clone()].into()));
+        ex.settle();
+        let preview = ex.preview.as_ref().unwrap();
+        assert_eq!(preview.entry.name, "notes.txt");
+        let Some(Preview::Text { lines, .. }) = preview.content.as_deref() else {
+            panic!("expected text, got {:?}", preview.content);
+        };
+        assert_eq!(lines, &["changed elsewhere, and longer"]);
     }
 
     #[test]
