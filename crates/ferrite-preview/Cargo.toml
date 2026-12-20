@@ -10,6 +10,7 @@ license.workspace = true
 pdf = ["dep:pdfium-render"]
 
 [dependencies]
+log.workspace = true
 ferrite-core.workspace = true
 syntect.workspace = true
 image.workspace = true

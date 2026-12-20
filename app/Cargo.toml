@@ -10,6 +10,7 @@ license.workspace = true
 pdf = ["ferrite-preview/pdf"]
 
 [dependencies]
+log.workspace = true
 eframe.workspace = true
 ferrite-core.workspace = true
 ferrite-index.workspace = true

@@ -357,7 +357,7 @@ impl FerriteApp {
             if let Err(err) =
                 ferrite_core::config::write_atomic(file, self.frecency.to_toml().as_bytes())
             {
-                eprintln!("ferrite: could not save {}: {err}", file.display());
+                log::warn!("could not save {}: {err}", file.display());
             }
             self.frecency_dirty = false;
         }

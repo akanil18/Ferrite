@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+log.workspace = true
 egui.workspace = true
 crossbeam-channel.workspace = true
 nucleo.workspace = true

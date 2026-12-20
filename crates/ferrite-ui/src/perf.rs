@@ -42,7 +42,7 @@ impl FrameStats {
         if time > BUDGET {
             self.slow += 1;
             if cfg!(debug_assertions) {
-                eprintln!("ferrite: slow frame: {:.1} ms", time.as_secs_f64() * 1000.0);
+                log::debug!("slow frame: {:.1} ms", time.as_secs_f64() * 1000.0);
             }
         }
     }

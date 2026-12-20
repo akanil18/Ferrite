@@ -30,6 +30,9 @@ pub enum Request {
     Recent { id: u64, since: i64, limit: usize },
     /// Sizes of a folder's children; a newer request cancels an older one.
     Sizes { id: u64, dir: PathBuf },
+    /// Panics inside the service (tests of the supervisor).
+    #[cfg(test)]
+    Crash,
 }
 
 /// One result row, self-contained so the UI needs no index access.
@@ -92,21 +95,30 @@ impl IndexHandle {
         let latest_search = Arc::new(AtomicU64::new(0));
         let latest_sizes = Arc::new(AtomicU64::new(0));
         let stop = CancelToken::new();
-        let service = Service {
-            index: Index::default(),
-            options,
-            responses,
-            waker: Arc::new(waker),
-            latest_search: Arc::clone(&latest_search),
-            latest_sizes: Arc::clone(&latest_sizes),
-            stop: stop.clone(),
-            crawled: false,
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(waker);
+        let make = {
+            let (latest_search, latest_sizes, stop) = (
+                Arc::clone(&latest_search),
+                Arc::clone(&latest_sizes),
+                stop.clone(),
+            );
+            move || Service {
+                index: Index::default(),
+                options: options.clone(),
+                responses: responses.clone(),
+                waker: Arc::clone(&waker),
+                latest_search: Arc::clone(&latest_search),
+                latest_sizes: Arc::clone(&latest_sizes),
+                stop: stop.clone(),
+                crawled: false,
+            }
         };
+        let supervisor_stop = stop.clone();
         let spawned = std::thread::Builder::new()
             .name("ferrite-index".into())
-            .spawn(move || service.run(requests));
+            .spawn(move || supervise(make, &requests, &supervisor_stop));
         if let Err(err) = spawned {
-            eprintln!("ferrite: could not start the index: {err}");
+            log::warn!("could not start the index: {err}");
         }
         Self {
             tx,
@@ -176,6 +188,34 @@ pub fn now_secs() -> i64 {
 /// File system changes are applied in batches this often.
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
+/// How many times the service is started again after it panicked.
+const MAX_RESTARTS: u32 = 5;
+
+/// Runs the service, starting a fresh one (which crawls again) if it
+/// panics, so one bug doesn't leave search dead for the whole session.
+fn supervise(make: impl Fn() -> Service, requests: &Receiver<Request>, stop: &CancelToken) {
+    for attempt in 0..=MAX_RESTARTS {
+        let service = make();
+        if attempt > 0 {
+            service.send(Response::Progress {
+                records: 0,
+                done: false,
+            });
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            service.run(requests);
+        }));
+        let Err(payload) = outcome else { return };
+        let message = ferrite_core::logging::panic_message(&*payload);
+        log::error!("the index stopped ({message}); starting it again");
+        if stop.is_cancelled() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200 * u64::from(attempt + 1)));
+    }
+    log::error!("the index failed {MAX_RESTARTS} times in a row; search is off until restart");
+}
+
 struct Service {
     index: Index,
     options: CrawlOptions,
@@ -188,7 +228,7 @@ struct Service {
 }
 
 impl Service {
-    fn run(mut self, requests: Receiver<Request>) {
+    fn run(mut self, requests: &Receiver<Request>) {
         let (internal_tx, internal) = crossbeam_channel::unbounded();
         self.start_crawl(internal_tx);
 
@@ -200,13 +240,13 @@ impl Service {
             Ok(mut w) => {
                 for root in &self.options.roots {
                     if let Err(err) = w.watch(root, RecursiveMode::Recursive) {
-                        eprintln!("ferrite: not watching {}: {err}", root.display());
+                        log::warn!("not watching {}: {err}", root.display());
                     }
                 }
                 Some(w)
             }
             Err(err) => {
-                eprintln!("ferrite: file watching unavailable: {err}");
+                log::warn!("file watching unavailable: {err}");
                 None
             }
         };
@@ -241,7 +281,7 @@ impl Service {
                             rescan |= event.need_rescan();
                             changed.extend(event.paths.into_iter().filter(|p| !self.options.is_skipped(p)));
                         }
-                        Ok(Err(err)) => eprintln!("ferrite: watch error: {err}"),
+                        Ok(Err(err)) => log::warn!("watch error: {err}"),
                         Err(_) => {}
                     }
                     flush_at.get_or_insert_with(|| Instant::now() + DEBOUNCE);
@@ -286,7 +326,7 @@ impl Service {
                 let _ = tx.send(Internal::CrawlDone);
             });
         if let Err(err) = spawned {
-            eprintln!("ferrite: could not start crawling: {err}");
+            log::warn!("could not start crawling: {err}");
         }
     }
 
@@ -330,6 +370,8 @@ impl Service {
 
     fn answer(&mut self, request: Request) {
         match request {
+            #[cfg(test)]
+            Request::Crash => panic!("index bug"),
             Request::Search { id, query, limit } => {
                 // Skip searches already replaced by a newer one.
                 if self.latest_search.load(Ordering::Relaxed) != id {
@@ -355,14 +397,12 @@ impl Service {
                     })
                     .collect();
                 let elapsed = start.elapsed();
-                if cfg!(debug_assertions) {
-                    eprintln!(
-                        "ferrite: search {:?}: {} of {} records in {elapsed:?}",
-                        query.text,
-                        result.total,
-                        self.index.len()
-                    );
-                }
+                log::debug!(
+                    "search {:?}: {} of {} records in {elapsed:?}",
+                    query.text,
+                    result.total,
+                    self.index.len()
+                );
                 self.send(Response::Search {
                     id,
                     hits,
@@ -416,7 +456,7 @@ impl Service {
                 }
             });
         if let Err(err) = spawned {
-            eprintln!("ferrite: could not start a size job: {err}");
+            log::warn!("could not start a size job: {err}");
         }
     }
 
@@ -465,6 +505,32 @@ mod tests {
             Response::Search { hits, .. } => hits.into_iter().map(|h| h.name).collect(),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn a_crashed_service_starts_again_and_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("report.pdf"), "pdf").unwrap();
+        let mut handle =
+            IndexHandle::start(CrawlOptions::new(vec![tmp.path().to_path_buf()]), || {});
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        handle.tx.send(Request::Crash).unwrap();
+        // The new service reports it starts over, crawls again, then answers.
+        wait_for(&handle, |r| {
+            matches!(
+                r,
+                Response::Progress {
+                    records: 0,
+                    done: false
+                }
+            )
+        });
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        assert_eq!(search(&mut handle, "report"), ["report.pdf"]);
     }
 
     #[test]

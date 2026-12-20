@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+log.workspace = true
 ferrite-core.workspace = true
 crossbeam-channel.workspace = true
 jwalk.workspace = true

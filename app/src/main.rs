@@ -19,6 +19,15 @@ use ferrite_ui::keymap::Keymap;
 use ferrite_ui::theme;
 
 fn main() -> eframe::Result {
+    let logs = logs_dir();
+    if let Some(dir) = &logs {
+        ferrite_core::logging::init(dir, ferrite_core::logging::level_from_env());
+        ferrite_core::logging::install_panic_hook(dir);
+        log::info!("Ferrite {} starting", env!("CARGO_PKG_VERSION"));
+    }
+    let crash = logs
+        .as_deref()
+        .and_then(ferrite_core::logging::take_crash_report);
     let home = std::env::home_dir();
     let start = start_dir(home.as_ref());
     let options = eframe::NativeOptions {
@@ -52,6 +61,12 @@ fn main() -> eframe::Result {
             app.set_frecency(frecency, file);
             let (workspaces, file) = load_state("workspaces.toml", Workspaces::from_toml);
             app.set_workspaces(workspaces, file);
+            if let Some(report) = &crash {
+                app.toasts.error(format!(
+                    "Ferrite closed unexpectedly last time. Details: {}",
+                    report.display()
+                ));
+            }
             if cfg!(debug_assertions)
                 && let Ok(ids) = std::env::var("FERRITE_ACTIONS")
             {
@@ -71,6 +86,14 @@ fn start_dir(home: Option<&PathBuf>) -> PathBuf {
         .or_else(|| std::env::current_dir().ok())
         .or_else(|| home.cloned())
         .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Where `ferrite.log` and crash reports go (`logs` in the data dir; in
+/// debug builds under `FERRITE_CONFIG_DIR` when that is set).
+fn logs_dir() -> Option<PathBuf> {
+    debug_env("CONFIG_DIR")
+        .or_else(config::data_dir)
+        .map(|d| d.join("logs"))
 }
 
 /// Debug builds accept `FERRITE_<NAME>` overrides for scripted checks.
@@ -106,14 +129,14 @@ fn setup_config(app: &mut FerriteApp, dir: &Path, ctx: &egui::Context) {
     ];
     for (name, text) in &defaults {
         if let Err(err) = config_watch::ensure_file(dir, name, text) {
-            eprintln!("ferrite: could not write {name}: {err}");
+            log::warn!("could not write {name}: {err}");
         }
     }
     let plugins = dir.join("plugins");
     if !plugins.exists()
         && let Err(err) = config_watch::ensure_file(&plugins, "example.lua", EXAMPLE_PLUGIN)
     {
-        eprintln!("ferrite: could not write the example plugin: {err}");
+        log::warn!("could not write the example plugin: {err}");
     }
     for name in ["theme.toml", "keys.toml"] {
         if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
@@ -125,7 +148,7 @@ fn setup_config(app: &mut FerriteApp, dir: &Path, ctx: &egui::Context) {
         waker.request_repaint()
     }) {
         Ok(watcher) => app.set_config_watcher(watcher),
-        Err(err) => eprintln!("ferrite: config hot reload is off: {err}"),
+        Err(err) => log::warn!("config hot reload is off: {err}"),
     }
     let waker = ctx.clone();
     app.set_plugins(PluginHost::start(plugins, move || waker.request_repaint()));
@@ -181,7 +204,7 @@ fn load_state_in<T: Default, E: std::fmt::Display>(
     let file = dir.join(name);
     let value = match std::fs::read_to_string(&file) {
         Ok(text) => parse(&text).unwrap_or_else(|err| {
-            eprintln!("ferrite: ignoring {}: {err}", file.display());
+            log::warn!("ignoring {}: {err}", file.display());
             T::default()
         }),
         Err(_) => T::default(),

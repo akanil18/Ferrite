@@ -110,7 +110,7 @@ impl PluginHost {
             .name("ferrite-plugins".into())
             .spawn(move || run_thread(&dir, &requests, &events, &shared, &waker));
         if let Err(err) = spawned {
-            eprintln!("ferrite: could not start plugins: {err}");
+            log::warn!("could not start plugins: {err}");
         }
         let _ = tx.send(Request::Load);
         Self { tx, rx, extensions }
@@ -244,20 +244,43 @@ fn run_thread(
             }
             Request::Run { id, ctx } => {
                 let result = match &state {
-                    Some(s) => run_command(s, &id, &ctx),
+                    Some(s) => guarded(|| run_command(s, &id, &ctx)),
                     None => Err("plugins are not loaded".to_owned()),
                 };
+                if result.as_ref().is_err_and(|e| e.starts_with(CRASHED)) {
+                    // The interpreter may be half-way through something:
+                    // start a fresh one on the next reload.
+                    state = None;
+                }
                 send(HostEvent::Ran { id, result });
             }
             Request::Preview { path, text, reply } => {
                 let result = match &state {
-                    Some(s) => preview(s, &path, &text),
+                    Some(s) => guarded(|| preview(s, &path, &text)),
                     None => Ok(None),
                 };
+                if result.as_ref().is_err_and(|e| e.starts_with(CRASHED)) {
+                    state = None;
+                }
                 let _ = reply.send(result);
             }
         }
     }
+}
+
+/// Start of the error a call gets when the host panicked while running it.
+const CRASHED: &str = "the plugin host crashed";
+
+/// Runs `f`, turning a panic (a bug in the host or in mlua) into an error
+/// for this one call instead of ending the plugin thread.
+fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        let message = ferrite_core::logging::panic_message(&*payload);
+        log::error!("{CRASHED}: {message}");
+        Err(format!(
+            "{CRASHED} ({message}); reload plugins to try again"
+        ))
+    })
 }
 
 /// A fresh interpreter with the `ferrite` API, then every plugin in `dir`.
@@ -459,6 +482,17 @@ fn preview(state: &Loaded, path: &Path, text: &str) -> Result<Option<PluginPrevi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_in_a_call_becomes_that_call_s_error() {
+        let result: Result<(), String> = guarded(|| panic!("mlua bug"));
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with(CRASHED) && err.contains("mlua bug"),
+            "{err}"
+        );
+        assert_eq!(guarded(|| Ok::<_, String>(5)), Ok(5));
+    }
 
     fn host_with(files: &[(&str, &str)]) -> (tempfile::TempDir, PluginHost, Catalog) {
         let tmp = tempfile::tempdir().unwrap();

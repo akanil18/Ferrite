@@ -39,6 +39,54 @@ pub enum Command {
         dest: PathBuf,
         copy: bool,
     },
+    /// Panics inside the job, as a preview would (tests of panic handling).
+    #[cfg(test)]
+    CrashPreview,
+}
+
+/// What to report when a job panics: the event its caller is waiting for.
+enum Failure {
+    Listing,
+    Preview,
+    Git,
+    Ops(Vec<Op>),
+    Nothing,
+}
+
+impl Failure {
+    fn of(command: &Command) -> Self {
+        match command {
+            Command::ListDir(_) => Self::Listing,
+            Command::Preview(_) => Self::Preview,
+            Command::GitStatus(_) => Self::Git,
+            Command::RunOps(ops) => Self::Ops(ops.clone()),
+            Command::Transfer { .. } => Self::Ops(Vec::new()),
+            Command::WriteFile { .. } => Self::Nothing,
+            #[cfg(test)]
+            Command::CrashPreview => Self::Preview,
+        }
+    }
+
+    fn event(self, job: JobId, message: &str) -> Option<Event> {
+        let text = format!("Something went wrong inside Ferrite ({message}). See ferrite.log.");
+        Some(match self {
+            Self::Listing => Event::Listing {
+                job,
+                msg: ListingMsg::Failed(text),
+            },
+            Self::Preview => Event::Preview {
+                job,
+                preview: Preview::Failed(text),
+            },
+            Self::Git => Event::Git { job, status: None },
+            Self::Ops(ops) => Event::OpsDone {
+                job,
+                ops,
+                result: Err(text),
+            },
+            Self::Nothing => return None,
+        })
+    }
 }
 
 /// Results coming back to the UI.
@@ -139,7 +187,7 @@ impl Workers {
             .name(format!("ferrite-job-{job}"))
             .spawn(move || ctx.run(command));
         if let Err(err) = spawned {
-            eprintln!("ferrite: could not start worker thread: {err}");
+            log::warn!("could not start worker thread: {err}");
         }
         JobHandle::new(job, token)
     }
@@ -165,7 +213,23 @@ struct JobContext {
 }
 
 impl JobContext {
+    /// Runs `command`; a panic inside it becomes the job's normal failure
+    /// event, so the UI never waits forever for a job that died.
     fn run(self, command: Command) {
+        let failure = Failure::of(&command);
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_command(command)));
+        if let Err(payload) = outcome {
+            let message = ferrite_core::logging::panic_message(&*payload);
+            log::error!("background job {} failed: {message}", self.job);
+            if let Some(event) = failure.event(self.job, &message) {
+                let _ = self.tx.send(event);
+                (self.waker)();
+            }
+        }
+    }
+
+    fn run_command(&self, command: Command) {
         match command {
             Command::ListDir(dir) => {
                 listing::list_dir(&dir, &self.token, |msg| {
@@ -173,9 +237,11 @@ impl JobContext {
                 });
             }
             Command::RunOps(batch) => self.run_ops(batch),
+            #[cfg(test)]
+            Command::CrashPreview => panic!("a preview decoder bug"),
             Command::WriteFile { path, bytes } => {
                 if let Err(err) = ferrite_core::config::write_atomic(&path, &bytes) {
-                    eprintln!("ferrite: could not save {}: {err}", path.display());
+                    log::warn!("could not save {}: {err}", path.display());
                 }
             }
             Command::Transfer {
@@ -188,7 +254,7 @@ impl JobContext {
             Command::GitStatus(dir) => {
                 let status =
                     ferrite_index::git::status(&dir, self.token.flag()).unwrap_or_else(|err| {
-                        eprintln!("ferrite: git status failed in {}: {err}", dir.display());
+                        log::warn!("git status failed in {}: {err}", dir.display());
                         None
                     });
                 self.send(Event::Git {
@@ -250,5 +316,46 @@ impl JobContext {
         if !self.token.is_cancelled() && self.tx.send(event).is_ok() {
             (self.waker)();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_job_reports_failure_and_workers_keep_going() {
+        let mut workers = Workers::new(|| {});
+        let crashed = workers.submit(Command::CrashPreview);
+        let event = workers
+            .recv_timeout(Duration::from_secs(10))
+            .expect("an event");
+        match event {
+            Event::Preview {
+                job,
+                preview: Preview::Failed(text),
+            } => {
+                assert_eq!(job, crashed.id());
+                assert!(text.contains("a preview decoder bug"), "{text}");
+            }
+            other => panic!("expected a failed preview, got {other:?}"),
+        }
+        // The next job runs normally.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "x").unwrap();
+        let _list = workers.submit(Command::ListDir(tmp.path().to_path_buf()));
+        let mut done = false;
+        while let Some(event) = workers.recv_timeout(Duration::from_secs(10)) {
+            if let Event::Listing {
+                msg: ListingMsg::Done(entries),
+                ..
+            } = event
+            {
+                assert_eq!(entries.len(), 1);
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
     }
 }
