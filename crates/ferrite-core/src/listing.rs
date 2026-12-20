@@ -9,6 +9,47 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::entry::{Entry, EntryKind, SortOrder, sort_entries_by};
+
+/// What a listing includes, and its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListOptions {
+    pub sort: SortOrder,
+    /// Include hidden entries (dotfiles, the hidden attribute).
+    pub show_hidden: bool,
+    /// Include protected operating system files (hidden and system).
+    pub show_system: bool,
+}
+
+impl Default for ListOptions {
+    /// Name order; hidden and system entries left out, as file managers do.
+    fn default() -> Self {
+        Self {
+            sort: SortOrder::default(),
+            show_hidden: false,
+            show_system: false,
+        }
+    }
+}
+
+impl ListOptions {
+    /// Everything, in name order.
+    pub fn all() -> Self {
+        Self {
+            show_hidden: true,
+            show_system: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `entry` is listed.
+    pub fn shows(&self, entry: &Entry) -> bool {
+        if entry.system {
+            self.show_system && self.show_hidden
+        } else {
+            !entry.hidden || self.show_hidden
+        }
+    }
+}
 use crate::jobs::CancelToken;
 
 /// Messages a listing job sends, in order: zero or more `Chunk`s, then exactly
@@ -17,6 +58,8 @@ use crate::jobs::CancelToken;
 pub enum ListingMsg {
     /// Newly read entries, unsorted, to append to what was already sent.
     Chunk(Vec<Entry>),
+    /// How many entries the options left out (sent just before `Done`).
+    Hidden(usize),
     /// The complete listing in display order; replaces all chunks.
     Done(Vec<Entry>),
     /// The folder could not be read at all.
@@ -41,27 +84,32 @@ impl Default for StreamTiming {
     }
 }
 
-/// Lists `dir` in name order with default timing. See [`list_dir_with`].
+/// Lists everything in `dir` in name order with default timing. See
+/// [`list_dir_with`].
 pub fn list_dir(dir: &Path, cancel: &CancelToken, sink: impl FnMut(ListingMsg)) {
-    list_dir_sorted(dir, SortOrder::default(), cancel, sink);
+    list_dir_opts(dir, ListOptions::all(), None, cancel, sink);
 }
 
-/// Lists `dir` in `order` with default timing (folders sort by name when
-/// sorting by size: their totals are not known here).
-pub fn list_dir_sorted(
+/// Lists `dir` with `opts` and default timing (folders sort by name when
+/// sorting by size: their totals are not known here). `keep` is listed even
+/// if the options would leave it out: the hidden folder the user is in, or
+/// a hidden file they asked to see.
+pub fn list_dir_opts(
     dir: &Path,
-    order: SortOrder,
+    opts: ListOptions,
+    keep: Option<&str>,
     cancel: &CancelToken,
     sink: impl FnMut(ListingMsg),
 ) {
-    list_dir_with(dir, order, cancel, StreamTiming::default(), sink);
+    list_dir_with(dir, opts, keep, cancel, StreamTiming::default(), sink);
 }
 
 /// Lists `dir`, calling `sink` with progress. Returns early, without a final
 /// message, once `cancel` is set.
 pub fn list_dir_with(
     dir: &Path,
-    order: SortOrder,
+    opts: ListOptions,
+    keep: Option<&str>,
     cancel: &CancelToken,
     timing: StreamTiming,
     mut sink: impl FnMut(ListingMsg),
@@ -79,13 +127,19 @@ pub fn list_dir_with(
     let start = Instant::now();
     let mut entries = Vec::new();
     let mut sent = 0;
+    let mut left_out = 0;
     let mut next_flush = start + timing.first_chunk_after;
     for item in read {
         if cancel.is_cancelled() {
             return;
         }
         let Ok(item) = item else { continue };
-        entries.push(read_entry(&item));
+        let entry = read_entry(&item);
+        if !opts.shows(&entry) && keep != Some(entry.name.as_str()) {
+            left_out += 1;
+            continue;
+        }
+        entries.push(entry);
 
         let now = Instant::now();
         if now >= next_flush {
@@ -98,8 +152,9 @@ pub fn list_dir_with(
     if cancel.is_cancelled() {
         return;
     }
-    sort_entries_by(&mut entries, order, &|_| None);
+    sort_entries_by(&mut entries, opts.sort, &|_| None);
     if !cancel.is_cancelled() {
+        sink(ListingMsg::Hidden(left_out));
         sink(ListingMsg::Done(entries));
     }
 }
@@ -126,8 +181,11 @@ fn read_entry(item: &fs::DirEntry) -> Entry {
         Some(meta) if !meta.is_dir() => meta.len(),
         _ => 0,
     };
+    let attributes = own.as_ref().map_or(0, file_attributes);
     Entry {
-        hidden: name.starts_with('.') || own.as_ref().is_some_and(has_hidden_attribute),
+        hidden: name.starts_with('.') || attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+        system: attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
+            == FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
         modified: target.as_ref().and_then(|m| m.modified().ok()),
         name,
         kind,
@@ -136,16 +194,19 @@ fn read_entry(item: &fs::DirEntry) -> Entry {
     }
 }
 
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+
+/// Windows file attributes (none elsewhere).
 #[cfg(windows)]
-fn has_hidden_attribute(meta: &fs::Metadata) -> bool {
+fn file_attributes(meta: &fs::Metadata) -> u32 {
     use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-    meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+    meta.file_attributes()
 }
 
 #[cfg(not(windows))]
-fn has_hidden_attribute(_meta: &fs::Metadata) -> bool {
-    false
+fn file_attributes(_meta: &fs::Metadata) -> u32 {
+    0
 }
 
 #[cfg(test)]
@@ -157,10 +218,15 @@ mod tests {
         let mut msgs = Vec::new();
         list_dir_with(
             dir,
-            SortOrder::default(),
+            ListOptions::all(),
+            None,
             &CancelToken::new(),
             timing,
-            |m| msgs.push(m),
+            |m| {
+                if !matches!(m, ListingMsg::Hidden(_)) {
+                    msgs.push(m);
+                }
+            },
         );
         msgs
     }
@@ -173,6 +239,65 @@ mod tests {
         fs::write(tmp.path().join("file2.txt"), "ab").unwrap();
         fs::write(tmp.path().join(".hidden"), "").unwrap();
         tmp
+    }
+
+    #[test]
+    fn options_leave_out_hidden_entries_and_count_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("shown.txt"), "").unwrap();
+        fs::write(tmp.path().join(".dotfile"), "").unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        let run = |opts: ListOptions, keep: Option<&str>| {
+            let mut msgs = Vec::new();
+            list_dir_opts(tmp.path(), opts, keep, &CancelToken::new(), |m| {
+                msgs.push(m)
+            });
+            let hidden = msgs.iter().find_map(|m| match m {
+                ListingMsg::Hidden(n) => Some(*n),
+                _ => None,
+            });
+            let Some(ListingMsg::Done(entries)) = msgs.last() else {
+                panic!("no Done");
+            };
+            let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+            (names, hidden)
+        };
+        assert_eq!(
+            run(ListOptions::default(), None),
+            (vec!["shown.txt".to_owned()], Some(2))
+        );
+        let all = ListOptions {
+            show_hidden: true,
+            ..ListOptions::default()
+        };
+        assert_eq!(run(all, None).0, [".git", ".dotfile", "shown.txt"]);
+        assert_eq!(run(all, None).1, Some(0));
+        // The folder the user is in stays listed even when hidden.
+        let kept = run(ListOptions::default(), Some(".git"));
+        assert_eq!(
+            kept,
+            (vec![".git".to_owned(), "shown.txt".to_owned()], Some(1))
+        );
+    }
+
+    #[test]
+    fn system_files_need_both_switches() {
+        let system = Entry {
+            name: "pagefile.sys".into(),
+            kind: EntryKind::File,
+            size: 0,
+            modified: None,
+            hidden: true,
+            system: true,
+            is_symlink: false,
+        };
+        let hidden_only = ListOptions {
+            show_hidden: true,
+            ..ListOptions::default()
+        };
+        assert!(!hidden_only.shows(&system));
+        assert!(ListOptions::all().shows(&system));
+        assert!(!ListOptions::default().shows(&system));
     }
 
     #[test]
@@ -290,6 +415,7 @@ mod tests {
                 assert_eq!(v.len(), 100_000);
             }
             ListingMsg::Failed(e) => panic!("{e}"),
+            ListingMsg::Hidden(_) => {}
         });
         let first = first.unwrap();
         println!(

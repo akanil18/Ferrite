@@ -16,6 +16,12 @@ pub struct UiState {
     pub columns: [f32; 3],
     /// How folders are sorted.
     pub sort: SortOrder,
+    /// List hidden files and folders (dotfiles, the hidden attribute).
+    pub show_hidden: bool,
+    /// List protected operating system files too (with hidden ones shown).
+    pub show_system: bool,
+    /// Show file names without their extension.
+    pub hide_extensions: bool,
 }
 
 impl Default for UiState {
@@ -23,6 +29,20 @@ impl Default for UiState {
         Self {
             columns: [DEFAULT_COLUMN_WIDTH; 3],
             sort: SortOrder::default(),
+            show_hidden: false,
+            show_system: false,
+            hide_extensions: false,
+        }
+    }
+}
+
+impl UiState {
+    /// What listings include, and their order.
+    pub fn list_options(&self) -> crate::listing::ListOptions {
+        crate::listing::ListOptions {
+            sort: self.sort,
+            show_hidden: self.show_hidden,
+            show_system: self.show_system,
         }
     }
 }
@@ -46,6 +66,9 @@ mod tests {
         let state = UiState {
             columns: [200.0, 450.5, 300.0],
             sort: SortOrder::new(crate::entry::SortKey::Modified),
+            show_hidden: true,
+            show_system: false,
+            hide_extensions: true,
         };
         assert_eq!(UiState::from_toml(&state.to_toml()).unwrap(), state);
         assert_eq!(UiState::from_toml("").unwrap(), UiState::default());

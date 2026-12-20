@@ -23,6 +23,8 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     /// Dotfile, or carries the hidden attribute on Windows.
     pub hidden: bool,
+    /// A protected operating system file (hidden and system on Windows).
+    pub system: bool,
     pub is_symlink: bool,
 }
 
@@ -226,6 +228,7 @@ mod tests {
             size: 0,
             modified: None,
             hidden: false,
+            system: false,
             is_symlink: false,
         }
     }
