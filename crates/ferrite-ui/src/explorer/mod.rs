@@ -9,6 +9,7 @@ pub mod cache;
 pub mod preview_view;
 pub mod view;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -71,6 +72,15 @@ pub struct Column {
 struct ColumnFilter {
     matcher: NameFilter,
     all: Vec<Entry>,
+}
+
+/// What a cached selection summary was computed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SummaryKey {
+    version: u64,
+    entries: usize,
+    /// Which size data was used (folder sizes arrive later).
+    sizes: Option<usize>,
 }
 
 /// Clones of the entries `matcher` accepts, in order.
@@ -393,6 +403,15 @@ pub struct Explorer {
     open_files: Vec<PathBuf>,
     /// VISUAL mode: the row where the range started.
     visual_anchor: Option<usize>,
+    /// Items picked with Ctrl+click, Ctrl+A or a selection box, by name,
+    /// with the folder they were picked in (they lapse when it changes).
+    picked: Option<(PathBuf, HashSet<String>)>,
+    /// Where a selection box drag started (screen position).
+    pub box_start: Option<egui::Pos2>,
+    /// Bumped whenever the picks change (keys the summary cache).
+    picks_version: u64,
+    /// Last [`Self::chosen_summary`] for picks: (key, count, bytes).
+    summary_cache: std::cell::Cell<Option<(SummaryKey, usize, u64)>>,
     workers: Workers,
     /// Git status of the repository the current folder is in.
     pub git: Option<Arc<RepoStatus>>,
@@ -432,6 +451,10 @@ impl Explorer {
             drop: None,
             open_files: Vec::new(),
             visual_anchor: None,
+            picked: None,
+            box_start: None,
+            picks_version: 0,
+            summary_cache: std::cell::Cell::new(None),
             workers,
             git: None,
             git_job: None,
@@ -699,6 +722,171 @@ impl Explorer {
         }
     }
 
+    // -- Mouse selection -----------------------------------------------------
+
+    /// Names picked in the current folder, if any.
+    pub fn picked(&self) -> Option<&HashSet<String>> {
+        match &self.picked {
+            Some((dir, names)) if self.current.dir.as_ref() == Some(dir) && !names.is_empty() => {
+                Some(names)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether row `index` of the current column is part of the selection
+    /// (the VISUAL range or the picked items).
+    pub fn is_chosen(&self, index: usize) -> bool {
+        self.visual_range().is_some_and(|r| r.contains(&index))
+            || self.picked().is_some_and(|p| {
+                self.current
+                    .entries
+                    .get(index)
+                    .is_some_and(|e| p.contains(&e.name))
+            })
+    }
+
+    /// Picks exactly `names` in the current folder.
+    fn set_picked(&mut self, names: HashSet<String>) {
+        self.visual_anchor = None;
+        self.picks_version += 1;
+        self.picked = self.current.dir.clone().map(|dir| (dir, names));
+    }
+
+    /// The selection as names: picked items, the VISUAL range, else the
+    /// selected row.
+    fn chosen_names(&self) -> HashSet<String> {
+        let names = self.targets_where(|_| true).into_iter();
+        names
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// A click with modifiers: Ctrl toggles the item, Shift selects the
+    /// range from the selected row, a plain click selects just it.
+    pub fn click_with(&mut self, role: ColumnRole, index: usize, mods: egui::Modifiers) {
+        if role != ColumnRole::Current || !(mods.command || mods.shift) {
+            self.select_none();
+            self.click(role, index);
+            return;
+        }
+        if mods.shift {
+            let anchor = self
+                .visual_anchor
+                .or(self.current.selected)
+                .unwrap_or(index);
+            self.picked = None;
+            if self.current.select(index) {
+                self.selection_changed();
+            }
+            self.visual_anchor = Some(anchor);
+            return;
+        }
+        let Some(name) = self.current.entries.get(index).map(|e| e.name.clone()) else {
+            return;
+        };
+        let mut names = match self.picked() {
+            Some(p) => p.clone(),
+            None => self.chosen_names(),
+        };
+        if !names.remove(&name) {
+            names.insert(name);
+        }
+        self.set_picked(names);
+        if self.current.select(index) {
+            self.selection_changed();
+        }
+    }
+
+    /// Picks every item in the current folder.
+    pub fn select_all(&mut self) {
+        let names = self
+            .current
+            .entries
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        self.set_picked(names);
+    }
+
+    /// Drops picked items and the VISUAL range.
+    pub fn select_none(&mut self) {
+        self.visual_anchor = None;
+        self.picked = None;
+        self.picks_version += 1;
+    }
+
+    /// Picks what is not selected and unpicks what is.
+    pub fn invert_selection(&mut self) {
+        let chosen = self.chosen_names();
+        let names = self
+            .current
+            .entries
+            .iter()
+            .filter(|e| !chosen.contains(&e.name))
+            .map(|e| e.name.clone())
+            .collect();
+        self.set_picked(names);
+    }
+
+    /// Picks the current column's rows whose rects meet `area` (a
+    /// selection box), adding to the picks when `add` is set.
+    pub fn pick_in_box(&mut self, area: egui::Rect, add: bool) {
+        let rows: Vec<String> = self
+            .visible
+            .iter()
+            .filter(|r| r.role == ColumnRole::Current && r.rect.intersects(area))
+            .filter_map(|r| self.current.entries.get(r.index).map(|e| e.name.clone()))
+            .collect();
+        let mut names = match (add, self.picked()) {
+            (true, Some(p)) => p.clone(),
+            _ => HashSet::new(),
+        };
+        names.extend(rows);
+        self.set_picked(names);
+    }
+
+    /// How many items the selection holds and their total size (folders
+    /// count with the size the index knows, if any).
+    /// Runs every frame, so a VISUAL range only looks at its rows and picks
+    /// are summed once per change.
+    pub fn chosen_summary(&self) -> (usize, u64) {
+        let sizes = self.current_sizes();
+        let size_of = |e: &Entry| {
+            if e.is_dir() {
+                sizes.and_then(|s| s.get(&e.name)).unwrap_or(0)
+            } else {
+                e.size
+            }
+        };
+        if let Some(range) = self.visual_range() {
+            let rows = range.filter_map(|i| self.current.entries.get(i));
+            return rows.fold((0, 0), |(n, b), e| (n + 1, b + size_of(e)));
+        }
+        let Some(picked) = self.picked() else {
+            let selected = self.current.selected_entry();
+            return selected.map_or((0, 0), |e| (1, size_of(e)));
+        };
+        let key = SummaryKey {
+            version: self.picks_version,
+            entries: self.current.entries.len(),
+            sizes: sizes.map(|s| s as *const DirSizes as usize),
+        };
+        if let Some((k, n, b)) = self.summary_cache.get()
+            && k == key
+        {
+            return (n, b);
+        }
+        let rows = self
+            .current
+            .entries
+            .iter()
+            .filter(|e| picked.contains(&e.name));
+        let (n, b) = rows.fold((0, 0), |(n, b), e| (n + 1, b + size_of(e)));
+        self.summary_cache.set(Some((key, n, b)));
+        (n, b)
+    }
+
     // -- VISUAL mode ---------------------------------------------------------
 
     pub fn is_visual(&self) -> bool {
@@ -747,6 +935,17 @@ impl Explorer {
         let Some(dir) = &self.current.dir else {
             return Vec::new();
         };
+        if self.visual_range().is_none()
+            && let Some(picked) = self.picked()
+        {
+            return self
+                .current
+                .entries
+                .iter()
+                .filter(|e| picked.contains(&e.name) && keep(e))
+                .map(|e| dir.join(&e.name))
+                .collect();
+        }
         let range = match (self.visual_range(), self.current.selected) {
             (Some(r), _) => r,
             (None, Some(i)) => i..=i,
@@ -809,8 +1008,7 @@ impl Explorer {
             ColumnRole::Current => &self.current,
             ColumnRole::Child => &self.child,
         };
-        let in_range =
-            role == ColumnRole::Current && self.visual_range().is_some_and(|r| r.contains(&index));
+        let in_range = role == ColumnRole::Current && self.is_chosen(index);
         if in_range {
             return self.targets();
         }

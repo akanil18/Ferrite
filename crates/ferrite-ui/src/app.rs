@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Context, Key, Modifiers, Order, Rect, Ui, UiBuilder, pos2, vec2};
-use ferrite_core::format::format_count;
+use ferrite_core::format::{format_count, format_size, group_thousands};
 
 use crate::actions::Action;
 use crate::chrome::{self, Mode, Shell};
@@ -897,6 +897,9 @@ impl FerriteApp {
                 self.explorer.go_back();
             }
             Action::Filter => self.start_filter(),
+            Action::SelectAll => self.explorer.select_all(),
+            Action::SelectNone => self.explorer.select_none(),
+            Action::InvertSelection => self.explorer.invert_selection(),
             Action::OpenWith => {
                 let files = self.target_files();
                 self.launch(Launch::OpenWith, files);
@@ -923,6 +926,7 @@ impl FerriteApp {
             }
             Action::JumpToMark => self.pending = Some(Pending::JumpToMark),
             Action::Cancel => {
+                self.explorer.select_none();
                 self.filtering = None;
                 self.explorer.clear_filter();
                 self.disk_map_active = false;
@@ -1091,10 +1095,19 @@ impl FerriteApp {
         let (Some(dir), Some(selected)) = (current.dir.clone(), current.selected) else {
             return;
         };
-        let range = self.explorer.visual_range().unwrap_or(selected..=selected);
-        let focus = selected - range.start();
-        let old: Vec<String> = range
-            .filter_map(|i| current.entries.get(i))
+        // Every chosen row (VISUAL range or picks) in folder order, else the
+        // selected one.
+        let rows: Vec<usize> = if self.explorer.targets().len() > 1 {
+            (0..current.entries.len())
+                .filter(|&i| self.explorer.is_chosen(i))
+                .collect()
+        } else {
+            vec![selected]
+        };
+        let focus = rows.iter().position(|&i| i == selected).unwrap_or(0);
+        let old: Vec<String> = rows
+            .iter()
+            .filter_map(|&i| current.entries.get(i))
             .map(|e| e.name.clone())
             .collect();
         if old.is_empty() {
@@ -1106,11 +1119,7 @@ impl FerriteApp {
     /// F2: renames the selected item in place; with a VISUAL range of
     /// several items, opens bulk rename instead.
     fn start_inline_rename(&mut self) {
-        if self
-            .explorer
-            .visual_range()
-            .is_some_and(|r| r.end() > r.start())
-        {
+        if self.explorer.targets().len() > 1 {
             self.start_rename();
             return;
         }
@@ -2048,6 +2057,7 @@ impl FerriteApp {
         self.shell.path_extra = self.explorer.git.as_ref().and_then(|g| g.summary());
         self.shell.busy = self.explorer.is_busy() || self.file_ops.is_busy();
 
+        let (chosen, chosen_bytes) = self.explorer.chosen_summary();
         let mut count = match current.filter() {
             Some(_) => format!(
                 "{} of {}",
@@ -2058,6 +2068,14 @@ impl FerriteApp {
         };
         if current.hidden > 0 {
             count.push_str(&format!(" ({} hidden)", current.hidden));
+        }
+        if chosen > 1 {
+            count = format!(
+                "{} of {} selected · {}",
+                group_thousands(chosen),
+                format_count(current.entries.len(), "item", "items"),
+                format_size(chosen_bytes)
+            );
         }
         self.shell.status = if let (true, Some(t)) = (self.timeline_active, &self.timeline) {
             t.status()
@@ -2914,6 +2932,83 @@ mod tests {
         app.dispatch(Action::MoveDown);
         app.dispatch(Action::Rename);
         assert!(app.rename.is_some() && app.inline_rename.is_none());
+    }
+
+    #[test]
+    fn mouse_picks_box_select_and_actions_use_them() {
+        use crate::explorer::ColumnRole::Current;
+        let (tmp, _trash, mut app) = app_with_trash();
+        fs::write(tmp.path().join("c.txt"), [0u8; 10]).unwrap();
+        fs::write(tmp.path().join("d.txt"), [0u8; 20]).unwrap();
+        app.explorer.refresh(None);
+        app.settle();
+        assert_eq!(
+            names(&app),
+            ["alpha", "beta", "c.txt", "d.txt", "readme.md"]
+        );
+        let ctrl = Modifiers::COMMAND;
+        let file_names = |app: &FerriteApp| -> Vec<String> {
+            let targets = app.explorer.targets().into_iter();
+            targets
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // Ctrl+click adds the clicked row to the selected one, and toggles.
+        app.explorer.click_with(Current, 2, Modifiers::NONE);
+        app.explorer.click_with(Current, 4, ctrl);
+        assert_eq!(file_names(&app), ["c.txt", "readme.md"]);
+        assert_eq!(selected(&app), "readme.md");
+        app.explorer.click_with(Current, 3, ctrl);
+        app.explorer.click_with(Current, 4, ctrl);
+        assert_eq!(file_names(&app), ["c.txt", "d.txt"]);
+        assert_eq!(app.explorer.chosen_summary(), (2, 30));
+        app.sync_shell();
+        assert!(
+            app.shell.status.starts_with("2 of 5 items selected · 30 B"),
+            "{}",
+            app.shell.status
+        );
+
+        // Shift+click selects a range; a plain click selects one row.
+        app.explorer.click_with(Current, 1, Modifiers::NONE);
+        app.explorer.click_with(Current, 3, Modifiers::SHIFT);
+        assert_eq!(file_names(&app), ["beta", "c.txt", "d.txt"]);
+        app.explorer.click_with(Current, 0, Modifiers::NONE);
+        assert_eq!(file_names(&app), ["alpha"]);
+
+        // Select all, invert, none.
+        app.dispatch(Action::SelectAll);
+        assert_eq!(app.explorer.targets().len(), 5);
+        app.dispatch(Action::ToggleVisual); // a range from the cursor...
+        app.dispatch(Action::MoveDown);
+        app.dispatch(Action::InvertSelection); // ...inverted into picks
+        assert_eq!(file_names(&app), ["c.txt", "d.txt", "readme.md"]);
+        app.dispatch(Action::Cancel);
+        assert_eq!(file_names(&app), ["beta"]);
+
+        // A box over the drawn rows picks them.
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 900.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        let row = |i: usize| {
+            let mut rows = app.explorer.visible.iter();
+            rows.find(|r| r.role == Current && r.index == i)
+                .unwrap()
+                .rect
+        };
+        let area = Rect::from_two_pos(row(2).center(), row(3).center());
+        app.explorer.pick_in_box(area, false);
+        assert_eq!(file_names(&app), ["c.txt", "d.txt"]);
+
+        // Every action uses the picks.
+        app.dispatch(Action::Trash);
+        app.settle();
+        assert_eq!(names(&app), ["alpha", "beta", "readme.md"]);
     }
 
     #[test]

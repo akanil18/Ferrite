@@ -182,6 +182,7 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
     ex.visible.clear();
     let visual = ex.visual_range();
     let git = ex.git.clone();
+    let mods = ui.input(|i| i.modifiers);
     let sizes = ex
         .sizes
         .clone()
@@ -199,8 +200,17 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
             None
         };
         columns.push((rect, column.dir.clone()));
+        let picked = match &ex.picked {
+            Some((dir, names))
+                if role == ColumnRole::Current && column.dir.as_ref() == Some(dir) =>
+            {
+                Some(names)
+            }
+            _ => None,
+        };
         let info = RowInfo {
             visual: range,
+            picked,
             git: git.as_deref(),
             sizes: sizes.as_deref().filter(|_| role == ColumnRole::Current),
             hide_extensions: ex.hide_extensions,
@@ -218,6 +228,13 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
         }
     }
     column_dividers(ui, ex, &layout, body);
+    if let Some(&(_, rect)) = layout
+        .columns
+        .iter()
+        .find(|(r, _)| *r == ColumnRole::Current)
+    {
+        selection_box(ui, ex, rect, mods);
+    }
 
     if let Some((role, index)) = drag_start {
         let paths = ex.drag_paths(role, index);
@@ -243,12 +260,56 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
         .saturating_sub(1)
         .max(1);
     if let Some((role, index, double)) = click {
-        ex.click(role, index);
+        ex.click_with(role, index, mods);
         if double {
             ex.open();
         }
     }
     zones
+}
+
+/// Dragging in the empty space under the current column's rows draws a
+/// box that picks the rows it touches (Ctrl adds to the picks).
+fn selection_box(ui: &mut Ui, ex: &mut Explorer, column: Rect, mods: egui::Modifiers) {
+    let rows_bottom = ex
+        .visible
+        .iter()
+        .filter(|r| r.role == ColumnRole::Current)
+        .map(|r| r.rect.bottom())
+        .fold(column.top(), f32::max);
+    let empty = Rect::from_min_max(pos2(column.left(), rows_bottom), column.max);
+    if empty.height() >= 4.0 {
+        let response = ui.interact(
+            empty,
+            ui.id().with("ferrite_box_select"),
+            Sense::click_and_drag(),
+        );
+        if response.drag_started() {
+            ex.box_start = response.interact_pointer_pos();
+        }
+        if response.clicked() && !mods.command {
+            ex.select_none();
+        }
+    }
+    let Some(start) = ex.box_start else {
+        return;
+    };
+    let (pointer, down) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
+    let Some(pointer) = pointer else {
+        return;
+    };
+    let area = Rect::from_two_pos(start, pointer).intersect(column);
+    ex.pick_in_box(area, mods.command);
+    ui.painter().rect(
+        area,
+        4,
+        theme::ember().gamma_multiply(0.12),
+        Stroke::new(1.0, theme::ember()),
+        egui::StrokeKind::Inside,
+    );
+    if !down {
+        ex.box_start = None;
+    }
 }
 
 /// Folder rows first (they win over the column behind them), then columns.
@@ -316,7 +377,9 @@ fn column_view(
         for i in rows {
             let style = if selected == Some(i) {
                 RowStyle::Selected
-            } else if info.visual.as_ref().is_some_and(|r| r.contains(&i)) {
+            } else if info.visual.as_ref().is_some_and(|r| r.contains(&i))
+                || info.picked.is_some_and(|p| p.contains(&entries[i].name))
+            {
                 RowStyle::InRange
             } else {
                 RowStyle::Plain
@@ -382,6 +445,8 @@ fn column_placeholder(ui: &Ui, rect: Rect, status: &ColumnStatus) {
 struct RowInfo<'a> {
     /// The VISUAL range (current column only).
     visual: Option<std::ops::RangeInclusive<usize>>,
+    /// Names picked with the mouse or Ctrl+A (current column only).
+    picked: Option<&'a std::collections::HashSet<String>>,
     git: Option<&'a RepoStatus>,
     /// Sizes of the column's children, for size bars.
     sizes: Option<&'a DirSizes>,

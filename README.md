@@ -144,6 +144,7 @@ Every shortcut can be changed in [`keys.toml`](#keystoml).
 | `Shift+T` | Timeline |
 | `Ctrl+L` | Edit path bar |
 | `v` | Visual (range) mode |
+| `Ctrl+A`, Ctrl+click, Shift+click | Select all / toggle one / select a range; drag in empty space for a selection box (palette: "Select none", "Invert selection") |
 | `m<x>` / `'<x>` | Set / jump to mark |
 | `o` then `n` / `s` / `m` / `t` | Sort by name / size / date modified / type (again reverses, `r` reverses) |
 | `Ctrl+H` | Show / hide hidden files (protected system files and file extensions: palette) |
