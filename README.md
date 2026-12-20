@@ -394,6 +394,13 @@ Open work is tracked in
 - accessibility: zoom, high contrast and screen readers
   ([#38](https://github.com/akanil18/Ferrite/issues/38)).
 
+**Robustness and speed**: what we learned from another Rust file manager,
+[rustyfiles](https://github.com/gelenmedya/rustyfiles), tracked in
+[#84](https://github.com/akanil18/Ferrite/issues/84). This covers live folder
+updates, panic handling and a crash log, a saved index that takes little
+memory, low-priority background work, fast Recycle Bin deletes, a fast copy
+engine, fuzzing, and published benchmarks.
+
 **Replacing Windows File Explorer**
 ([`explorer-parity`](https://github.com/akanil18/Ferrite/issues?q=is%3Aissue+is%3Aopen+label%3Aexplorer-parity),
 tracked in [#67](https://github.com/akanil18/Ferrite/issues/67)). The goal is
