@@ -6,6 +6,7 @@ pub mod dir_watch;
 pub mod entry;
 pub mod format;
 pub mod frecency;
+pub mod history;
 pub mod jobs;
 pub mod layout;
 pub mod listing;
