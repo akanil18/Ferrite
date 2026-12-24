@@ -86,6 +86,39 @@ pub struct Terminal {
     scroll: usize,
     /// Output is still queued after this frame's budget.
     pub more_output: bool,
+    /// Selected cells (anchor, head) on the visible screen, from a drag.
+    selection: Option<(Cell, Cell)>,
+    /// The cell grid painted last frame: top-left, cell width and height.
+    grid: Option<(egui::Pos2, f32, f32)>,
+    /// Last cell reported to a program tracking the mouse.
+    mouse_cell: Option<Cell>,
+}
+
+/// A (row, col) on the visible screen.
+type Cell = (u16, u16);
+
+/// `a` and `b` in reading order.
+fn ordered(a: Cell, b: Cell) -> (Cell, Cell) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Whether `cell` lies in the selection from `start` to `end` (inclusive).
+fn selected(start: Cell, end: Cell, cell: Cell) -> bool {
+    start <= cell && cell <= end
+}
+
+/// One mouse report (xterm): `button` is the xterm button code (0-2
+/// buttons, +32 motion, 64/65 wheel), `cell` is zero-based.
+pub fn mouse_report(sgr: bool, button: u8, cell: Cell, press: bool) -> Vec<u8> {
+    let (row, col) = (u32::from(cell.0) + 1, u32::from(cell.1) + 1);
+    if sgr {
+        let end = if press { 'M' } else { 'm' };
+        return format!("\x1b[<{button};{col};{row}{end}").into_bytes();
+    }
+    // Legacy encoding: releases are button 3, positions offset by 32.
+    let b = if press { button } else { 3 | (button & !3) };
+    let byte = |n: u32| (n + 32).min(255) as u8;
+    vec![0x1b, b'[', b'M', 32 + b, byte(col), byte(row)]
 }
 
 impl Terminal {
@@ -160,6 +193,9 @@ impl Terminal {
             exited: false,
             scroll: 0,
             more_output: false,
+            selection: None,
+            grid: None,
+            mouse_cell: None,
         })
     }
 
@@ -245,6 +281,7 @@ impl Terminal {
     pub fn handle_input(&mut self, ctx: &egui::Context, keep: &[(Key, Modifiers)]) {
         let app_cursor = self.parser.screen().application_cursor();
         let bracketed = self.parser.screen().bracketed_paste();
+        let shift = ctx.input(|i| i.modifiers.shift);
         let events = ctx.input_mut(|i| {
             let events = std::mem::take(&mut i.events);
             let (kept, ours): (Vec<_>, Vec<_>) = events.into_iter().partition(|e| {
@@ -269,8 +306,20 @@ impl Terminal {
                         out.extend_from_slice(b"\x1b[201~");
                     }
                 }
-                Event::Copy => out.push(0x03), // Ctrl+C
-                Event::Cut => out.push(0x18),  // Ctrl+X
+                // Ctrl+Shift+C, or Ctrl+C over a selection, copies;
+                // otherwise Ctrl+C interrupts.
+                Event::Copy if shift || self.selection.is_some() => self.copy_selection(ctx),
+                Event::Copy => out.push(0x03),
+                Event::Cut => out.push(0x18), // Ctrl+X
+                Event::Key {
+                    key: key @ (Key::PageUp | Key::PageDown),
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.shift && !modifiers.ctrl => {
+                    let page = self.size.0.max(2) as isize - 1;
+                    self.scroll_by(if key == Key::PageUp { page } else { -page });
+                }
                 Event::Key {
                     key,
                     pressed: true,
@@ -287,7 +336,147 @@ impl Terminal {
         if !out.is_empty() {
             self.scroll = 0;
             self.parser.screen_mut().set_scrollback(0);
+            self.selection = None;
             self.send(out);
+        }
+    }
+
+    /// Scrolls back (`lines` > 0) or forward through the history.
+    fn scroll_by(&mut self, lines: isize) {
+        let max = SCROLLBACK as isize;
+        let want = (self.scroll as isize + lines).clamp(0, max) as usize;
+        self.parser.screen_mut().set_scrollback(want);
+        let now = self.parser.screen().scrollback();
+        if now != self.scroll {
+            self.selection = None;
+        }
+        self.scroll = now;
+    }
+
+    /// The selected text, if any.
+    pub fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.selection?;
+        let (start, end) = ordered(a, b);
+        let text = self
+            .parser
+            .screen()
+            .contents_between(start.0, start.1, end.0, end.1 + 1);
+        Some(text).filter(|t| !t.is_empty())
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.selected_text() {
+            ctx.copy_text(text);
+        }
+        self.selection = None;
+    }
+
+    /// The cell under `pos`, clamped to the screen.
+    fn cell_at(&self, pos: egui::Pos2) -> Option<Cell> {
+        let (origin, w, h) = self.grid?;
+        let (rows, cols) = self.parser.screen().size();
+        let row = ((pos.y - origin.y) / h).floor().max(0.0) as u16;
+        let col = ((pos.x - origin.x) / w).floor().max(0.0) as u16;
+        Some((row.min(rows.get() - 1), col.min(cols.get() - 1)))
+    }
+
+    /// Whether a full-screen program asked for mouse events (Shift held
+    /// keeps the mouse for selecting, as in xterm).
+    fn mouse_tracked(&self, ui: &Ui) -> bool {
+        self.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+            && !ui.input(|i| i.modifiers.shift)
+    }
+
+    /// Sends this frame's pointer events over `rect` to the program.
+    fn report_mouse(&mut self, ui: &Ui, rect: Rect) {
+        use vt100::MouseProtocolMode as Mode;
+        let screen = self.parser.screen();
+        let mode = screen.mouse_protocol_mode();
+        let sgr = screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr;
+        let (events, down) = ui.input(|i| {
+            (
+                i.events.clone(),
+                i.pointer.button_down(egui::PointerButton::Primary),
+            )
+        });
+        let mut out = Vec::new();
+        for event in events {
+            match event {
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } if rect.contains(pos) => {
+                    let Some(cell) = self.cell_at(pos) else {
+                        continue;
+                    };
+                    let code = match button {
+                        egui::PointerButton::Primary => 0,
+                        egui::PointerButton::Middle => 1,
+                        egui::PointerButton::Secondary => 2,
+                        _ => continue,
+                    };
+                    if pressed || mode != Mode::Press {
+                        out.extend(mouse_report(sgr, code, cell, pressed));
+                    }
+                    self.mouse_cell = Some(cell);
+                }
+                Event::PointerMoved(pos) if rect.contains(pos) => {
+                    let Some(cell) = self.cell_at(pos) else {
+                        continue;
+                    };
+                    let moved = self.mouse_cell != Some(cell);
+                    self.mouse_cell = Some(cell);
+                    match mode {
+                        Mode::AnyMotion if moved => {
+                            out.extend(mouse_report(sgr, if down { 32 } else { 35 }, cell, true));
+                        }
+                        Mode::ButtonMotion if moved && down => {
+                            out.extend(mouse_report(sgr, 32, cell, true));
+                        }
+                        _ => {}
+                    }
+                }
+                Event::MouseWheel { delta, .. } if delta.y != 0.0 => {
+                    let Some(cell) = ui
+                        .input(|i| i.pointer.hover_pos())
+                        .filter(|p| rect.contains(*p))
+                        .and_then(|p| self.cell_at(p))
+                    else {
+                        continue;
+                    };
+                    let code = if delta.y > 0.0 { 64 } else { 65 };
+                    out.extend(mouse_report(sgr, code, cell, true));
+                }
+                _ => {}
+            }
+        }
+        if !out.is_empty() {
+            self.send(out);
+        }
+    }
+
+    /// Drag selects cells; a plain click clears the selection.
+    fn select_with_mouse(&mut self, response: &egui::Response) {
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(cell) = response
+                .interact_pointer_pos()
+                .map(|p| p - response.drag_delta())
+                .and_then(|p| self.cell_at(p))
+        {
+            self.selection = Some((cell, cell));
+        }
+        if response.dragged_by(egui::PointerButton::Primary)
+            && let Some(cell) = response
+                .interact_pointer_pos()
+                .and_then(|p| self.cell_at(p))
+            && let Some((_, head)) = &mut self.selection
+        {
+            *head = cell;
+        }
+        if response.clicked() {
+            self.selection = None;
         }
     }
 
@@ -301,28 +490,6 @@ impl Terminal {
             egui::Stroke::new(2.0, theme::teal()),
         );
 
-        let response = ui.interact(rect, egui::Id::new("ferrite_terminal"), Sense::click());
-        if response.clicked() {
-            self.focused = true;
-        } else if ui.input(|i| i.pointer.any_pressed())
-            && !response.hovered()
-            && ui
-                .input(|i| i.pointer.interact_pos())
-                .is_some_and(|p| !rect.contains(p))
-        {
-            self.focused = false;
-        }
-        if response.hovered() {
-            let delta = ui.input(|i| i.smooth_scroll_delta.y);
-            if delta != 0.0 {
-                let lines = (delta / 18.0).round() as isize;
-                let max = SCROLLBACK as isize;
-                self.scroll = (self.scroll as isize + lines).clamp(0, max) as usize;
-                self.parser.screen_mut().set_scrollback(self.scroll);
-                self.scroll = self.parser.screen().scrollback();
-            }
-        }
-
         let font = theme::mono_font(theme::CODE_FONT_SIZE);
         let cell_w = painter
             .layout_no_wrap("M".into(), font.clone(), theme::text())
@@ -333,9 +500,42 @@ impl Terminal {
         let cols = (inner.width() / cell_w).floor().max(2.0) as u16;
         let rows = (inner.height() / cell_h).floor().max(1.0) as u16;
         self.resize(rows, cols);
+        self.grid = Some((inner.min, cell_w, cell_h));
+
+        let response = ui.interact(
+            rect,
+            egui::Id::new("ferrite_terminal"),
+            Sense::click_and_drag(),
+        );
+        if response.clicked() || response.drag_started() {
+            self.focused = true;
+        } else if ui.input(|i| i.pointer.any_pressed())
+            && !response.hovered()
+            && ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| !rect.contains(p))
+        {
+            self.focused = false;
+        }
+        if self.mouse_tracked(ui) {
+            self.selection = None;
+            self.report_mouse(ui, rect);
+        } else {
+            self.select_with_mouse(&response);
+            if response.hovered() {
+                let delta = ui.input(|i| i.smooth_scroll_delta.y);
+                if delta != 0.0 {
+                    self.scroll_by((delta / 18.0).round() as isize);
+                }
+            }
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
 
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
+        let selection = self.selection.map(|(a, b)| ordered(a, b));
         for row in 0..rows.get() {
             let y = inner.top() + f32::from(row) * cell_h;
             let mut job = LayoutJob::default();
@@ -356,6 +556,13 @@ impl Terminal {
                 if cell.dim() {
                     fg = fg.gamma_multiply(0.6);
                 }
+                let bg = match selection {
+                    Some((a, b)) if selected(a, b, (row, col)) => {
+                        fg = theme::text();
+                        Some(theme::selection())
+                    }
+                    _ => bg,
+                };
                 if let Some(bg) = bg {
                     let x = inner.left() + f32::from(col) * cell_w;
                     let w = if cell.is_wide() { 2.0 } else { 1.0 } * cell_w;
@@ -636,6 +843,119 @@ mod tests {
     }
 
     /// Runs a real shell: `cd` in the terminal is reported back (OSC 7).
+    #[test]
+    fn mouse_reports_in_sgr_and_legacy_encodings() {
+        assert_eq!(mouse_report(true, 0, (0, 0), true), b"\x1b[<0;1;1M");
+        assert_eq!(mouse_report(true, 0, (4, 9), false), b"\x1b[<0;10;5m");
+        assert_eq!(mouse_report(true, 64, (1, 2), true), b"\x1b[<64;3;2M");
+        assert_eq!(
+            mouse_report(false, 0, (0, 0), true),
+            vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
+        assert_eq!(
+            mouse_report(false, 2, (1, 1), false),
+            vec![0x1b, b'[', b'M', 35, 34, 34]
+        );
+    }
+
+    #[test]
+    fn selection_order_and_membership() {
+        assert_eq!(ordered((2, 1), (0, 5)), ((0, 5), (2, 1)));
+        let (a, b) = ordered((0, 5), (2, 1));
+        assert!(selected(a, b, (1, 0)));
+        assert!(selected(a, b, (2, 1)));
+        assert!(!selected(a, b, (0, 4)));
+        assert!(!selected(a, b, (2, 2)));
+    }
+
+    /// Dragging over cells selects text, Ctrl+Shift+C copies it, and
+    /// Shift+PageUp scrolls back.
+    #[test]
+    fn drag_selects_copies_and_pages_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Ok(mut term) = Terminal::spawn(tmp.path(), || {}) else {
+            eprintln!("no pty available; skipping");
+            return;
+        };
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 300.0));
+        let frame = |term: &mut Terminal, events: Vec<Event>, modifiers: Modifiers| {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                events,
+                modifiers,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                if term.focused {
+                    term.handle_input(ui.ctx(), &[]);
+                }
+                term.ui(ui, rect);
+            })
+        };
+        frame(&mut term, vec![], Modifiers::NONE);
+        // Ignore the shell: draw known text on a clean screen.
+        term.parser
+            .process(b"\x1b[2J\x1b[Hhello world\r\nsecond line");
+        let (origin, w, h) = term.grid.unwrap();
+        let at = |row: f32, col: f32| origin + vec2((col + 0.5) * w, (row + 0.5) * h);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut term,
+            vec![
+                Event::PointerMoved(at(0.0, 6.0)),
+                button(at(0.0, 6.0), true),
+            ],
+            Modifiers::NONE,
+        );
+        for step in 1..=5 {
+            let p = at(step as f32 * 0.2, 6.0 - step as f32 * 0.2);
+            frame(&mut term, vec![Event::PointerMoved(p)], Modifiers::NONE);
+        }
+        frame(
+            &mut term,
+            vec![Event::PointerMoved(at(1.0, 5.0))],
+            Modifiers::NONE,
+        );
+        frame(
+            &mut term,
+            vec![button(at(1.0, 5.0), false)],
+            Modifiers::NONE,
+        );
+        assert_eq!(term.selected_text().as_deref(), Some("world\nsecond"));
+
+        let shift_ctrl = Modifiers {
+            shift: true,
+            ..Modifiers::COMMAND
+        };
+        let out = frame(&mut term, vec![Event::Copy], shift_ctrl);
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(copied.as_deref(), Some("world\nsecond"));
+        assert_eq!(term.selection, None);
+
+        for i in 0..200 {
+            term.parser.process(format!("line {i}\r\n").as_bytes());
+        }
+        let page_up = Event::Key {
+            key: Key::PageUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        };
+        frame(&mut term, vec![page_up], Modifiers::SHIFT);
+        assert!(term.scroll > 0, "Shift+PageUp scrolls back");
+    }
+
     #[test]
     fn shell_reports_its_folder() {
         let tmp = tempfile::tempdir().unwrap();
