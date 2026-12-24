@@ -126,10 +126,11 @@ mod tests {
                     assert_eq!(name, "theme.toml");
                     saw_theme = text.as_deref() == Some("new");
                 }
-                Some(ConfigEvent::Plugins) => panic!("no plugin changed yet"),
-                None => {}
+                // macOS (FSEvents) may still report creating `plugins/`.
+                Some(ConfigEvent::Plugins) | None => {}
             }
         }
+        while watcher.recv_timeout(Duration::from_millis(300)).is_some() {}
         std::fs::write(tmp.path().join("plugins/a.lua"), "--").unwrap();
         loop {
             assert!(Instant::now() < deadline, "no plugin event");
