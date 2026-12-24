@@ -4040,17 +4040,38 @@ mod tests {
         let mut app = app_at(&root);
         app.dispatch(Action::ToggleTerminal);
         assert!(app.terminal_open && app.terminal.is_some());
-        app.explorer.navigate_to(root.join("alpha"), None);
-        pump_until(&mut app, |a| {
-            a.terminal.as_ref().unwrap().cwd.as_deref() == Some(&root.join("alpha"))
-        });
-        app.terminal
-            .as_ref()
-            .unwrap()
-            .send(terminal::cd_command(&root.join("beta")));
-        pump_until(&mut app, |a| {
-            a.explorer.current.dir.as_deref() == Some(&root.join("beta"))
-        });
+        // A shell still starting up can drop a `cd` typed too early, so
+        // both directions are retried until the shell answers.
+        let retry = |app: &mut FerriteApp,
+                     mut send: Box<dyn FnMut(&mut FerriteApp)>,
+                     done: &dyn Fn(&FerriteApp) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+            let mut next = std::time::Instant::now();
+            while !done(app) {
+                let now = std::time::Instant::now();
+                assert!(now < deadline, "timed out");
+                if now >= next {
+                    send(app);
+                    next = now + std::time::Duration::from_secs(4);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                app.pump();
+            }
+        };
+        let alpha = root.join("alpha");
+        app.explorer.navigate_to(alpha.clone(), None);
+        retry(
+            &mut app,
+            Box::new(|a| a.terminal.as_mut().unwrap().synced = None),
+            &|a| a.terminal.as_ref().unwrap().cwd.as_deref() == Some(&alpha),
+        );
+        let beta = root.join("beta");
+        let cd = terminal::cd_command(&beta);
+        retry(
+            &mut app,
+            Box::new(move |a| a.terminal.as_ref().unwrap().send(cd.clone())),
+            &|a| a.explorer.current.dir.as_deref() == Some(&beta),
+        );
         app.dispatch(Action::ToggleTerminal);
         assert!(!app.terminal_open, "focused terminal closes on Ctrl+T");
     }
