@@ -4,7 +4,8 @@
 //!
 //! Keys: type to edit at every caret; Ctrl+Alt+Up/Down adds a caret above or
 //! below; Alt+click adds a caret; Ctrl+Shift+L puts a caret on every line
-//! (before the extension). Esc leaves insert mode, `:` opens the command line.
+//! (before the extension). Esc leaves insert mode, `:` opens the command line
+//! (`:s/find/replace/g`, `:num Photo {n:03}`, `:lower`, `:upper`, `:title`).
 
 use std::path::PathBuf;
 
@@ -39,6 +40,8 @@ pub struct RenameSession {
     pub error: Option<RenameError>,
     insert_mode: bool,
     command: Option<String>,
+    /// A command's problem, until the next edit.
+    notice: Option<String>,
     /// Index (into `old`) of the item that was selected when renaming began.
     focus: usize,
 }
@@ -56,6 +59,7 @@ impl RenameSession {
             error: None,
             insert_mode: true,
             command: None,
+            notice: None,
             focus,
         }
     }
@@ -108,9 +112,20 @@ impl RenameSession {
         Outcome::Editing
     }
 
+    /// `:s/…/…/g`, `:num …`, `:lower`, `:upper`, `:title` rewrite every
+    /// line; anything else shows an error.
+    fn run_command(&mut self, cmd: &str) {
+        match rename::transform(&self.editor.lines, cmd) {
+            Ok(Some(lines)) => self.edit(|e| e.replace_lines(lines)),
+            Ok(None) => self.notice = Some(format!("Unknown command :{cmd}")),
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
     fn edit(&mut self, f: impl FnOnce(&mut MultiEdit)) {
         f(&mut self.editor);
         self.error = None;
+        self.notice = None;
     }
 
     fn key(&mut self, key: Key, m: Modifiers) -> Outcome {
@@ -130,7 +145,10 @@ impl RenameSession {
                     return match cmd.trim() {
                         "w" | "wq" | "x" => self.apply(),
                         "q" | "q!" => Outcome::Cancel,
-                        _ => Outcome::Editing,
+                        other => {
+                            self.run_command(other);
+                            Outcome::Editing
+                        }
                     };
                 }
                 _ => {}
@@ -194,7 +212,7 @@ impl RenameSession {
         painter.text(
             inner.left_top() + vec2(0.0, 24.0),
             Align2::LEFT_TOP,
-            ":w or Ctrl+S applies  ·  :q cancels  ·  Ctrl+Alt+↓ adds a caret",
+            ":w or Ctrl+S applies  ·  :q cancels  ·  :s/a/b/g  :num {n:03}  :lower  ·  Ctrl+Alt+↓ adds a caret",
             theme::mono_font(theme::STATUS_FONT_SIZE - 1.0),
             theme::text_dim(),
         );
@@ -285,6 +303,8 @@ impl RenameSession {
             (format!(":{cmd}"), theme::text())
         } else if let Some(e) = &self.error {
             (e.to_string(), theme::peach())
+        } else if let Some(n) = &self.notice {
+            (n.clone(), theme::peach())
         } else if self.insert_mode {
             ("-- INSERT --".to_owned(), theme::text_dim())
         } else {
@@ -343,6 +363,29 @@ mod tests {
     #[test]
     fn unchanged_buffer_just_closes() {
         assert_eq!(session().apply(), Outcome::Cancel);
+    }
+
+    #[test]
+    fn transform_commands_rewrite_every_line() {
+        let mut s = session();
+        s.key(Key::Escape, Modifiers::NONE);
+        let type_cmd = |s: &mut RenameSession, cmd: &str| {
+            s.text(":");
+            s.text(cmd);
+            s.key(Key::Enter, Modifiers::NONE)
+        };
+        let before = s.editor.lines.clone();
+        assert_eq!(type_cmd(&mut s, "upper"), Outcome::Editing);
+        let upper: Vec<String> = before.iter().map(|l| l.to_uppercase()).collect();
+        assert_eq!(s.editor.lines, upper);
+        type_cmd(&mut s, "num f{n:02}");
+        assert!(s.editor.lines[0].starts_with("f01"), "{:?}", s.editor.lines);
+        type_cmd(&mut s, "bogus");
+        assert_eq!(s.notice.as_deref(), Some("Unknown command :bogus"));
+        type_cmd(&mut s, "s/(/x/");
+        assert!(s.notice.as_deref().unwrap().starts_with("s:"));
+        type_cmd(&mut s, "s/f0/g/");
+        assert!(s.notice.is_none() && s.editor.lines[0].starts_with("g1"));
     }
 
     #[test]

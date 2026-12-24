@@ -41,6 +41,14 @@ impl MultiEdit {
         self.lines.join("\n")
     }
 
+    /// Swaps in new lines (same count or not), keeping carets in range.
+    pub fn replace_lines(&mut self, lines: Vec<String>) {
+        if !lines.is_empty() {
+            self.lines = lines;
+            self.normalize();
+        }
+    }
+
     pub fn carets(&self) -> &[Caret] {
         &self.carets
     }
