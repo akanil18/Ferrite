@@ -131,6 +131,10 @@ pub struct FerriteApp {
     workspaces_file: Option<PathBuf>,
     prompt: Option<Prompt>,
     workspace_picker: Option<Picker<usize>>,
+    /// Slot being renamed while `prompt` is open.
+    renaming_workspace: Option<usize>,
+    /// The last workspace deleted in the picker, for Ctrl+Z.
+    deleted_workspace: Option<(usize, Workspace)>,
     /// The folder whose sizes were last asked of the index.
     sizes_for: Option<PathBuf>,
     size_bars: bool,
@@ -213,6 +217,8 @@ impl FerriteApp {
             workspaces_file: None,
             prompt: None,
             workspace_picker: None,
+            renaming_workspace: None,
+            deleted_workspace: None,
             sizes_for: None,
             size_bars: true,
             disk_map_active: false,
@@ -2039,6 +2045,7 @@ impl FerriteApp {
 
     fn prompt_workspace_name(&mut self) {
         let name = format!("Workspace {}", self.workspaces.list.len() + 1);
+        self.renaming_workspace = None;
         self.prompt = Some(Prompt::new(
             "Name this workspace…",
             name,
@@ -2056,6 +2063,10 @@ impl FerriteApp {
         };
         self.toasts
             .info(format!("Saved workspace \u{201c}{name}\u{201d}{key}"));
+        self.write_workspaces();
+    }
+
+    fn write_workspaces(&mut self) {
         if let Some(path) = self.workspaces_file.clone() {
             let bytes = self.workspaces.to_toml().into_bytes();
             drop(self.workers.submit(Command::WriteFile { path, bytes }));
@@ -2068,30 +2079,47 @@ impl FerriteApp {
                 .error("No saved workspaces yet: save one with Ctrl+Shift+S");
             return;
         }
-        self.workspace_picker = Some(Picker::new("Open a workspace…"));
+        self.deleted_workspace = None;
+        self.workspace_picker = Some(Picker::new(
+            "Open a workspace…  F2 rename · Del delete · Alt+\u{2191}\u{2193} move",
+        ));
+    }
+
+    fn workspace_items(&self) -> Vec<(usize, String)> {
+        self.workspaces
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (i + 1, w.name.clone()))
+            .collect()
     }
 
     fn workspace_ui(&mut self, ctx: &Context, screen: Rect) {
         if let Some(prompt) = &mut self.prompt {
             match prompt.ui(ctx, screen) {
                 prompt::Outcome::Open => {}
-                prompt::Outcome::Close => self.prompt = None,
+                prompt::Outcome::Close => {
+                    self.prompt = None;
+                    self.renaming_workspace = None;
+                }
                 prompt::Outcome::Submit(name) => {
                     self.prompt = None;
-                    self.save_workspace(&name);
+                    match self.renaming_workspace.take() {
+                        Some(slot) => self.rename_workspace(slot, &name),
+                        None => self.save_workspace(&name),
+                    }
                 }
             }
+            return;
         }
+        if self.workspace_picker.is_none() {
+            return;
+        }
+        self.workspace_keys(ctx);
+        let items = self.workspace_items();
         let Some(picker) = &mut self.workspace_picker else {
             return;
         };
-        let items: Vec<(usize, String)> = self
-            .workspaces
-            .list
-            .iter()
-            .enumerate()
-            .map(|(i, w)| (i + 1, w.name.clone()))
-            .collect();
         let detail = |slot: &usize| (*slot <= 9).then(|| format!("Ctrl+{slot}"));
         match picker.ui(ctx, screen, &items, detail) {
             PickerOutcome::Open => {}
@@ -2100,6 +2128,93 @@ impl FerriteApp {
                 self.workspace_picker = None;
                 self.restore_slot(slot);
             }
+        }
+    }
+
+    /// F2, Delete, Alt+Up/Down and Ctrl+Z in the workspace picker.
+    fn workspace_keys(&mut self, ctx: &Context) {
+        let (rename, delete, up, down, undo) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::F2),
+                i.consume_key(Modifiers::NONE, Key::Delete),
+                i.consume_key(Modifiers::ALT, Key::ArrowUp),
+                i.consume_key(Modifiers::ALT, Key::ArrowDown),
+                i.consume_key(Modifiers::COMMAND, Key::Z),
+            )
+        });
+        let items = self.workspace_items();
+        let current = self
+            .workspace_picker
+            .as_mut()
+            .and_then(|p| p.current(&items));
+        if undo {
+            self.undo_workspace_delete();
+        }
+        let Some(slot) = current else {
+            return;
+        };
+        if rename {
+            self.renaming_workspace = Some(slot);
+            self.prompt = Some(Prompt::new(
+                "Rename this workspace…",
+                self.workspaces.list[slot - 1].name.clone(),
+                "Enter renames · Esc keeps the name".to_owned(),
+            ));
+        } else if delete {
+            self.delete_workspace(slot);
+        } else if up || down {
+            self.move_workspace(slot, up);
+        }
+    }
+
+    fn rename_workspace(&mut self, slot: usize, name: &str) {
+        match self.workspaces.rename(slot, name) {
+            Ok(()) => {
+                self.toasts.info(format!(
+                    "Renamed workspace to \u{201c}{}\u{201d}",
+                    name.trim()
+                ));
+                self.write_workspaces();
+            }
+            Err(e) => self.toasts.error(e),
+        }
+    }
+
+    fn delete_workspace(&mut self, slot: usize) {
+        let Some(gone) = self.workspaces.take(slot) else {
+            return;
+        };
+        self.toasts.info(format!(
+            "Deleted workspace \u{201c}{}\u{201d} · Ctrl+Z brings it back",
+            gone.name
+        ));
+        self.deleted_workspace = Some((slot, gone));
+        self.write_workspaces();
+    }
+
+    fn undo_workspace_delete(&mut self) {
+        let Some((slot, workspace)) = self.deleted_workspace.take() else {
+            return;
+        };
+        let name = workspace.name.clone();
+        let slot = self.workspaces.put(slot, workspace);
+        self.toasts
+            .info(format!("Undone: workspace \u{201c}{name}\u{201d} is back"));
+        self.write_workspaces();
+        let items = self.workspace_items();
+        if let Some(picker) = &mut self.workspace_picker {
+            picker.select(&items, &slot);
+        }
+    }
+
+    fn move_workspace(&mut self, slot: usize, up: bool) {
+        let Some(to) = self.workspaces.shift(slot, up) else {
+            return;
+        };
+        self.write_workspaces();
+        let items = self.workspace_items();
+        if let Some(picker) = &mut self.workspace_picker {
+            picker.select(&items, &to);
         }
     }
 
@@ -2904,6 +3019,72 @@ mod tests {
         assert_eq!(dir_of(&app), tmp.path().join("alpha"));
         app.dispatch(Action::Workspace(5));
         assert_eq!(app.tabs.len(), 2, "an empty slot changes nothing");
+    }
+
+    #[test]
+    fn workspace_picker_renames_deletes_and_moves() {
+        let tmp = tree();
+        let cfg = tempfile::tempdir().unwrap();
+        let mut app = app_at(tmp.path());
+        let file = cfg.path().join("workspaces.toml");
+        app.set_workspaces(Workspaces::default(), Some(file.clone()));
+        for name in ["Work", "Home", "Play"] {
+            app.save_workspace(name);
+        }
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut FerriteApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let names = |app: &FerriteApp| {
+            app.workspaces
+                .list
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>()
+        };
+        app.dispatch(Action::OpenWorkspace);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(Key::ArrowDown, Modifiers::ALT)]);
+        assert_eq!(names(&app), ["Home", "Work", "Play"]);
+        frame(&mut app, vec![key(Key::ArrowDown, Modifiers::ALT)]);
+        assert_eq!(
+            names(&app),
+            ["Home", "Play", "Work"],
+            "the moved row stays highlighted"
+        );
+        frame(&mut app, vec![key(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(names(&app), ["Home", "Play"]);
+        frame(&mut app, vec![key(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(names(&app), ["Home", "Play", "Work"]);
+
+        frame(&mut app, vec![key(Key::F2, Modifiers::NONE)]);
+        assert!(app.prompt.is_some());
+        app.prompt.as_mut().unwrap().text = "Office".to_owned();
+        frame(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        frame(&mut app, vec![]);
+        assert_eq!(names(&app), ["Home", "Play", "Office"]);
+        assert!(app.workspace_picker.is_some(), "the picker stays open");
+        app.dispatch(Action::Workspace(3));
+        pump_until(&mut app, |app| {
+            fs::read_to_string(&file)
+                .ok()
+                .and_then(|t| Workspaces::from_toml(&t).ok())
+                .is_some_and(|w| w.list.len() == 3 && w.list[2].name == "Office")
+                && app.workspaces.list.len() == 3
+        });
     }
 
     #[test]

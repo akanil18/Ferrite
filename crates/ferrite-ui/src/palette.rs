@@ -82,6 +82,25 @@ impl<T: Clone> Picker<T> {
         }
     }
 
+    /// The value of the highlighted row, if any matches the query.
+    pub fn current(&mut self, items: &[(T, String)]) -> Option<T> {
+        let results = filter(&self.query, items, &mut self.matcher);
+        let index = self.selected.min(results.len().saturating_sub(1));
+        results.get(index).map(|item| item.value.clone())
+    }
+
+    /// Highlights the row holding `value`.
+    pub fn select(&mut self, items: &[(T, String)], value: &T)
+    where
+        T: PartialEq,
+    {
+        let results = filter(&self.query, items, &mut self.matcher);
+        if let Some(index) = results.iter().position(|item| &item.value == value) {
+            self.selected = index;
+            self.scroll_to_selected = true;
+        }
+    }
+
     /// Draws the picker over `screen`. `items` are `(value, title)`, and
     /// `detail` gives the right-hand label (e.g. a shortcut) for a value.
     pub fn ui(
