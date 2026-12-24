@@ -148,6 +148,8 @@ pub struct FerriteApp {
     rename_created: Option<PathBuf>,
     /// Slot being renamed while `prompt` is open.
     renaming_workspace: Option<usize>,
+    /// `prompt` holds the largest-files filter.
+    filtering_largest: bool,
     /// The last workspace deleted in the picker, for Ctrl+Z.
     deleted_workspace: Option<(usize, Workspace)>,
     /// The folder whose sizes were last asked of the index.
@@ -249,6 +251,7 @@ impl FerriteApp {
             new_menu: None,
             new_kinds: NewKinds::default(),
             rename_created: None,
+            filtering_largest: false,
             renaming_workspace: None,
             deleted_workspace: None,
             sizes_for: None,
@@ -976,6 +979,13 @@ impl FerriteApp {
                         timeline.receive(id, files);
                     }
                 }
+                Response::Largest {
+                    id, files, walked, ..
+                } => {
+                    if let Some(timeline) = &mut self.timeline {
+                        timeline.receive_largest(id, files, walked);
+                    }
+                }
                 Response::Sizes { sizes, .. } => {
                     let sizes = Arc::new(sizes);
                     for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
@@ -1110,21 +1120,70 @@ impl FerriteApp {
                     self.explorer.reveal(&path);
                 }
             }
-            Action::Cancel | Action::Parent | Action::Timeline => self.close_timeline(),
+            Action::Trash if timeline.query().is_some() => {
+                if let Some(path) = timeline.selected_path() {
+                    timeline.remove(&path);
+                    self.file_ops.request(Request::Run {
+                        ops: vec![Op::Trash { path }],
+                        label: None,
+                        select: None,
+                    });
+                }
+            }
+            Action::Filter | Action::Search if timeline.query().is_some() => {
+                let text = timeline.query().unwrap_or_default().to_owned();
+                self.renaming_workspace = None;
+                self.filtering_largest = true;
+                self.prompt = Some(Prompt::new(
+                    "Filter the largest files…",
+                    text,
+                    "Name text and chips: ext:mp4 size:>100mb modified:<30d tag:review".to_owned(),
+                ));
+            }
+            Action::Timeline if timeline.query().is_some() => return false,
+            Action::LargestFiles if timeline.query().is_none() => return false,
+            Action::Cancel | Action::Parent | Action::Timeline | Action::LargestFiles => {
+                self.close_timeline()
+            }
             _ => return false,
         }
         true
     }
 
     fn open_timeline(&mut self) {
-        let Some(index) = &mut self.index else {
-            self.toasts
-                .error("The timeline needs the file index, which is off");
+        self.open_list(TimelineView::default());
+    }
+
+    /// The largest files under the current folder.
+    fn open_largest(&mut self) {
+        let Some(dir) = self.explorer.current.dir.clone() else {
             return;
         };
-        let timeline = self.timeline.get_or_insert_with(TimelineView::default);
+        self.open_list(TimelineView::largest(dir));
+    }
+
+    fn open_list(&mut self, view: TimelineView) {
+        let Some(index) = &mut self.index else {
+            self.toasts.error(format!(
+                "The {} view needs the file index, which is off",
+                view.title().to_lowercase()
+            ));
+            return;
+        };
+        let timeline = match &mut self.timeline {
+            Some(t) if t.mode == view.mode => t,
+            slot => slot.insert(view),
+        };
         timeline.request(index, today_start());
         self.timeline_active = true;
+    }
+
+    /// Applies the largest-files filter typed in the prompt.
+    fn filter_largest(&mut self, text: &str) {
+        if let (Some(timeline), Some(index)) = (&mut self.timeline, &mut self.index) {
+            timeline.set_query(text);
+            timeline.request(index, today_start());
+        }
     }
 
     fn close_timeline(&mut self) {
@@ -1255,6 +1314,7 @@ impl FerriteApp {
             }
             Action::FrecencyJump => self.jump = Some(JumpView::default()),
             Action::Timeline => self.open_timeline(),
+            Action::LargestFiles => self.open_largest(),
             Action::ToggleTerminal => self.toggle_terminal(),
             Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(),
@@ -2481,9 +2541,14 @@ impl FerriteApp {
                 prompt::Outcome::Close => {
                     self.prompt = None;
                     self.renaming_workspace = None;
+                    self.filtering_largest = false;
                 }
                 prompt::Outcome::Submit(name) => {
                     self.prompt = None;
+                    if std::mem::take(&mut self.filtering_largest) {
+                        self.filter_largest(&name);
+                        return;
+                    }
                     match self.renaming_workspace.take() {
                         Some(slot) => self.rename_workspace(slot, &name),
                         None => self.save_workspace(&name),
@@ -2615,8 +2680,8 @@ impl FerriteApp {
             self.shell.breadcrumb = crumbs;
         }
         self.shell.tabs = (0..self.tabs.len()).map(|i| self.tab_title(i)).collect();
-        if self.timeline.is_some() {
-            self.shell.tabs.push("Timeline".to_owned());
+        if let Some(timeline) = &self.timeline {
+            self.shell.tabs.push(timeline.title().to_owned());
         }
         self.shell.active_tab = if self.timeline_active && self.timeline.is_some() {
             self.tabs.len()
@@ -3305,6 +3370,55 @@ mod tests {
         let files = &app.timeline.as_ref().unwrap().files;
         assert_eq!(files.len(), 2, "readme.md and annual-report.pdf");
         app.dispatch(Action::Cancel);
+        assert!(app.timeline.is_none());
+    }
+
+    #[test]
+    fn largest_files_list_filters_and_reveals() {
+        let (tmp, mut app) = indexed_app();
+        fs::write(tmp.path().join("beta/movie.mp4"), [0u8; 5000]).unwrap();
+        app.dispatch(Action::LargestFiles);
+        assert!(app.timeline_active);
+        // The watcher adds the new file; the list asks again on its own.
+        pump_until(&mut app, |a| {
+            a.timeline
+                .as_ref()
+                .is_some_and(|t| t.files.first().is_some_and(|f| f.name == "movie.mp4"))
+        });
+        app.sync_shell();
+        assert_eq!(
+            app.shell.tabs.last().map(String::as_str),
+            Some("Largest files")
+        );
+        let names = |app: &FerriteApp| -> Vec<String> {
+            let t = app.timeline.as_ref().unwrap();
+            t.files.iter().map(|f| f.name.clone()).collect()
+        };
+        assert_eq!(names(&app)[0], "movie.mp4", "{:?}", names(&app));
+        assert!(names(&app).contains(&"annual-report.pdf".to_owned()));
+
+        app.dispatch(Action::Filter);
+        assert!(app.filtering_largest && app.prompt.is_some());
+        app.prompt = None;
+        app.filtering_largest = false;
+        app.filter_largest("ext:pdf");
+        pump_until(&mut app, |a| {
+            a.timeline
+                .as_ref()
+                .is_some_and(|t| t.loaded && t.files.len() == 1)
+        });
+        assert_eq!(names(&app), ["annual-report.pdf"]);
+
+        app.dispatch(Action::Open);
+        app.settle();
+        assert!(!app.timeline_active);
+        assert_eq!(selected(&app), "annual-report.pdf");
+
+        // Shift+T switches the tab to the timeline; Shift+T again closes it.
+        app.timeline_active = true;
+        app.dispatch(Action::Timeline);
+        assert_eq!(app.timeline.as_ref().unwrap().title(), "Timeline");
+        app.dispatch(Action::Timeline);
         assert!(app.timeline.is_none());
     }
 

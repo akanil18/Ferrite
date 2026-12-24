@@ -32,6 +32,14 @@ pub enum Request {
     Recent { id: u64, since: i64, limit: usize },
     /// Sizes of a folder's children; a newer request cancels an older one.
     Sizes { id: u64, dir: PathBuf },
+    /// The biggest files under `dir` passing `query` (text and filters).
+    Largest {
+        id: u64,
+        dir: PathBuf,
+        query: String,
+        limit: usize,
+        only: Option<Arc<HashSet<String>>>,
+    },
     /// Panics inside the service (tests of the supervisor).
     #[cfg(test)]
     Crash,
@@ -70,6 +78,13 @@ pub enum Response {
     Sizes {
         id: u64,
         sizes: DirSizes,
+    },
+    Largest {
+        id: u64,
+        files: Vec<Found>,
+        elapsed: Duration,
+        /// The folder is outside the index and was walked instead.
+        walked: bool,
     },
 }
 
@@ -113,6 +128,7 @@ pub struct IndexHandle {
     rx: Receiver<Response>,
     latest_search: Arc<AtomicU64>,
     latest_sizes: Arc<AtomicU64>,
+    latest_largest: Arc<AtomicU64>,
     next_id: u64,
     stop: CancelToken,
 }
@@ -125,12 +141,14 @@ impl IndexHandle {
         let (responses, rx) = crossbeam_channel::unbounded();
         let latest_search = Arc::new(AtomicU64::new(0));
         let latest_sizes = Arc::new(AtomicU64::new(0));
+        let latest_largest = Arc::new(AtomicU64::new(0));
         let stop = CancelToken::new();
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(waker);
         let make = {
-            let (latest_search, latest_sizes, stop) = (
+            let (latest_search, latest_sizes, latest_largest, stop) = (
                 Arc::clone(&latest_search),
                 Arc::clone(&latest_sizes),
+                Arc::clone(&latest_largest),
                 stop.clone(),
             );
             move || Service {
@@ -140,6 +158,7 @@ impl IndexHandle {
                 waker: Arc::clone(&waker),
                 latest_search: Arc::clone(&latest_search),
                 latest_sizes: Arc::clone(&latest_sizes),
+                latest_largest: Arc::clone(&latest_largest),
                 stop: stop.clone(),
                 crawled: false,
                 internal: None,
@@ -160,9 +179,32 @@ impl IndexHandle {
             rx,
             latest_search,
             latest_sizes,
+            latest_largest,
             next_id: 0,
             stop,
         }
+    }
+
+    /// Asks for the `limit` biggest files under `dir` (answered as
+    /// [`Response::Largest`]). Older requests are abandoned.
+    pub fn largest(
+        &mut self,
+        dir: &Path,
+        query: &str,
+        limit: usize,
+        only: Option<Arc<HashSet<String>>>,
+    ) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.latest_largest.store(id, Ordering::Relaxed);
+        let _ = self.tx.send(Request::Largest {
+            id,
+            dir: dir.to_path_buf(),
+            query: query.to_owned(),
+            limit,
+            only,
+        });
+        id
     }
 
     /// Sends a search; returns its id. Older searches are abandoned.
@@ -269,6 +311,7 @@ struct Service {
     waker: Arc<dyn Fn() + Send + Sync>,
     latest_search: Arc<AtomicU64>,
     latest_sizes: Arc<AtomicU64>,
+    latest_largest: Arc<AtomicU64>,
     stop: CancelToken,
     crawled: bool,
     /// Where size jobs report (set when the service runs).
@@ -483,6 +526,70 @@ impl Service {
                 self.send(Response::Recent { id, files });
             }
             Request::Sizes { id, dir } => self.sizes(id, dir),
+            Request::Largest {
+                id,
+                dir,
+                query,
+                limit,
+                only,
+            } => {
+                let mut query = Query::parse(&query);
+                query.only = only;
+                self.largest(id, dir, query, limit);
+            }
+        }
+    }
+
+    /// From the index when it covers `dir`; otherwise a walk on a helper
+    /// thread.
+    fn largest(&mut self, id: u64, dir: PathBuf, query: Query, limit: usize) {
+        if self.latest_largest.load(Ordering::Relaxed) != id {
+            return;
+        }
+        let start = Instant::now();
+        if !self.options.is_skipped(&dir.join("x")) {
+            let files = self
+                .index
+                .largest(&dir, &query, now_secs(), limit)
+                .into_iter()
+                .filter_map(|i| self.index.get(i).map(|r| found(r, Vec::new())))
+                .collect();
+            let elapsed = start.elapsed();
+            self.send(Response::Largest {
+                id,
+                files,
+                elapsed,
+                walked: false,
+            });
+            return;
+        }
+        let latest = Arc::clone(&self.latest_largest);
+        let (responses, waker) = (self.responses.clone(), Arc::clone(&self.waker));
+        let stop = self.stop.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-largest".into())
+            .spawn(move || {
+                ferrite_core::priority::lower_current_thread();
+                let cancelled = || latest.load(Ordering::Relaxed) != id || stop.is_cancelled();
+                let Some(records) =
+                    sizes::walk_largest(&dir, &query, now_secs(), limit, &cancelled)
+                else {
+                    return;
+                };
+                let files = records.iter().map(|r| found(r, Vec::new())).collect();
+                let elapsed = start.elapsed();
+                let response = Response::Largest {
+                    id,
+                    files,
+                    elapsed,
+                    walked: true,
+                };
+                if responses.send(response).is_ok() {
+                    waker();
+                }
+            });
+        if let Err(err) = spawned {
+            log::warn!("could not start a largest-files walk: {err}");
         }
     }
 
@@ -806,5 +913,51 @@ mod tests {
         };
         assert_eq!(sizes.get("node_modules"), Some(70), "provisional");
         assert_eq!(complete(&handle, id).get("node_modules"), Some(100));
+    }
+
+    #[test]
+    fn largest_files_from_the_index_or_a_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("docs/deep")).unwrap();
+        fs::write(tmp.path().join("docs/deep/a.bin"), [0u8; 400]).unwrap();
+        fs::write(tmp.path().join("docs/b.txt"), [0u8; 100]).unwrap();
+        fs::write(tmp.path().join("top.txt"), [0u8; 3]).unwrap();
+        let mut handle =
+            IndexHandle::start(CrawlOptions::new(vec![tmp.path().to_path_buf()]), || {});
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        let largest = |handle: &mut IndexHandle, dir: &Path, q: &str| {
+            let id = handle.largest(dir, q, 10, None);
+            let Response::Largest { files, walked, .. } = wait_for(
+                handle,
+                |r| matches!(r, Response::Largest { id: i, .. } if *i == id),
+            ) else {
+                unreachable!()
+            };
+            let names: Vec<_> = files.into_iter().map(|f| (f.name, f.size)).collect();
+            (names, walked)
+        };
+        let (names, walked) = largest(&mut handle, tmp.path(), "");
+        assert!(!walked);
+        assert_eq!(
+            names,
+            [
+                ("a.bin".into(), 400),
+                ("b.txt".into(), 100),
+                ("top.txt".into(), 3)
+            ]
+        );
+        let (names, _) = largest(&mut handle, tmp.path(), "ext:txt");
+        assert_eq!(names, [("b.txt".into(), 100), ("top.txt".into(), 3)]);
+
+        // Outside the indexed roots, the folder is walked.
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir(other.path().join("x")).unwrap();
+        fs::write(other.path().join("x/f"), [0u8; 9]).unwrap();
+        fs::write(other.path().join("g"), [0u8; 4]).unwrap();
+        let (names, walked) = largest(&mut handle, other.path(), "");
+        assert!(walked);
+        assert_eq!(names, [("f".into(), 9), ("g".into(), 4)]);
     }
 }

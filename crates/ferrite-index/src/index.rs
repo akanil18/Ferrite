@@ -217,6 +217,38 @@ impl Index {
         indices
     }
 
+    /// The `limit` biggest files under `dir` (at any depth) that pass
+    /// `query`'s filters and contain its text in their name, biggest first.
+    /// Each thread keeps a bounded heap, so this is one parallel pass.
+    pub fn largest(&self, dir: &Path, query: &Query, now: i64, limit: usize) -> Vec<u32> {
+        let dir = dir.to_string_lossy();
+        let text = query.text.to_lowercase();
+        let keep = |r: &Record| {
+            !r.is_dir
+                && is_under(&r.path, &dir)
+                && (text.is_empty() || r.name().to_lowercase().contains(&text))
+                && (!query.has_filters()
+                    || query.accepts(r.name(), r.is_dir, r.size, r.modified, now))
+                && (query.tags.is_empty()
+                    || query.only.as_ref().is_some_and(|o| o.contains(&*r.path)))
+        };
+        let top = self
+            .records
+            .par_iter()
+            .enumerate()
+            .fold(
+                || TopN::new(limit),
+                |mut top, (i, r)| {
+                    if keep(r) {
+                        top.push(r.size, i as u32);
+                    }
+                    top
+                },
+            )
+            .reduce(|| TopN::new(limit), TopN::merge);
+        top.into_sorted().into_iter().map(|(_, id)| id).collect()
+    }
+
     /// Files modified since `since` (unix seconds), newest first.
     pub fn recent_files(&self, since: i64, limit: usize) -> Vec<u32> {
         let mut ids: Vec<u32> = self
@@ -229,6 +261,64 @@ impl Index {
         ids.sort_unstable_by_key(|&i| std::cmp::Reverse(self.records[i as usize].modified));
         ids.truncate(limit);
         ids
+    }
+}
+
+/// True when `path` is inside `dir` (not `dir` itself). Letter case is
+/// ignored on Windows.
+pub fn is_under(path: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches(['/', '\\']);
+    if path.len() <= dir.len() || !path.is_char_boundary(dir.len()) {
+        return false;
+    }
+    let (head, rest) = path.split_at(dir.len());
+    let same = if cfg!(windows) {
+        head.eq_ignore_ascii_case(dir)
+    } else {
+        head == dir
+    };
+    same && rest.starts_with(['/', '\\'])
+}
+
+/// The `limit` biggest `(size, item)` pairs pushed: a min-heap that drops
+/// the smallest once full.
+pub struct TopN<T: Ord> {
+    limit: usize,
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, T)>>,
+}
+
+impl<T: Ord> TopN<T> {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            heap: std::collections::BinaryHeap::new(),
+        }
+    }
+
+    pub fn push(&mut self, size: u64, item: T) {
+        if self.limit == 0 {
+            return;
+        }
+        if self.heap.len() < self.limit {
+            self.heap.push(std::cmp::Reverse((size, item)));
+        } else if self.heap.peek().is_some_and(|min| size > min.0.0) {
+            self.heap.pop();
+            self.heap.push(std::cmp::Reverse((size, item)));
+        }
+    }
+
+    pub fn merge(mut self, other: Self) -> Self {
+        for std::cmp::Reverse((size, item)) in other.heap {
+            self.push(size, item);
+        }
+        self
+    }
+
+    /// Biggest first.
+    pub fn into_sorted(self) -> Vec<(u64, T)> {
+        let mut out: Vec<_> = self.heap.into_iter().map(|r| r.0).collect();
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        out
     }
 }
 
@@ -251,6 +341,55 @@ mod tests {
             rec("/home/me/docs/report-draft.pdf", 1000, 50, false),
         ]);
         index
+    }
+
+    #[test]
+    fn largest_files_under_a_folder() {
+        let index = sample();
+        let names = |dir: &str, q: &str, limit| {
+            index
+                .largest(Path::new(dir), &Query::parse(q), 1000, limit)
+                .into_iter()
+                .map(|i| index.get(i).unwrap().name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("/home/me", "", 10),
+            ["report.pdf", "main.rs", "report-draft.pdf", "Cargo.toml"]
+        );
+        assert_eq!(names("/home/me", "", 2), ["report.pdf", "main.rs"]);
+        assert_eq!(
+            names("/home/me/projects/", "", 10),
+            ["main.rs", "Cargo.toml"]
+        );
+        assert_eq!(
+            names("/home/me", "ext:pdf", 10),
+            ["report.pdf", "report-draft.pdf"]
+        );
+        assert_eq!(names("/home/me", "draft", 10), ["report-draft.pdf"]);
+        assert_eq!(
+            names("/home/me", "size:>1kb", 10),
+            ["report.pdf", "main.rs"]
+        );
+        assert!(names("/home/me/docs/report.pdf", "", 10).is_empty());
+        assert!(
+            names("/home/m", "", 10).is_empty(),
+            "not a prefix of a name"
+        );
+    }
+
+    #[test]
+    fn top_n_keeps_the_biggest() {
+        let mut a = TopN::new(3);
+        for (s, i) in [(5, 'a'), (1, 'b'), (9, 'c'), (7, 'd')] {
+            a.push(s, i);
+        }
+        let mut b = TopN::new(3);
+        b.push(8, 'e');
+        assert_eq!(a.merge(b).into_sorted(), [(9, 'c'), (8, 'e'), (7, 'd')]);
+        let mut none = TopN::new(0);
+        none.push(1, 'x');
+        assert!(none.into_sorted().is_empty());
     }
 
     fn names(index: &Index, result: &SearchResult) -> Vec<String> {
@@ -365,6 +504,26 @@ mod tests {
             let start = std::time::Instant::now();
             let r = index.search(&query, 2_000_000, 200, &no).unwrap();
             println!("{q:>28}: {:>7} matches in {:?}", r.total, start.elapsed());
+        }
+    }
+
+    /// `cargo test -p ferrite-index --release -- --ignored largest --nocapture`
+    #[test]
+    #[ignore]
+    fn largest_one_million() {
+        let mut index = Index::default();
+        index.extend((0..1_000_000u32).map(|i| {
+            let path = format!("/home/me/d{}/f{i}.bin", i % 1000);
+            let size = u64::from(i.wrapping_mul(2_654_435_761));
+            Record::new(Path::new(&path), size, 0, false)
+        }));
+        let query = Query::parse("");
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let top = index.largest(Path::new("/home/me"), &query, 0, 1000);
+            let took = start.elapsed();
+            println!("top {} of 1M in {took:?}", top.len());
+            assert_eq!(top.len(), 1000);
         }
     }
 }

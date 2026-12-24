@@ -1,5 +1,6 @@
 //! Timeline tab: recently modified files from every indexed folder, grouped
-//! into Today / Yesterday / This week.
+//! into Today / Yesterday / This week. The same list shows the largest
+//! files under a folder (`Shift+L`).
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,22 @@ use crate::theme;
 const ROW_HEIGHT: f32 = 46.0;
 /// Files asked for; the newest win.
 const LIMIT: usize = 3000;
+/// Files in the largest-files list.
+pub const LARGEST: usize = 1000;
+
+/// What the list shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Recent,
+    /// The biggest files under `dir`, filtered by `query`.
+    Largest {
+        dir: PathBuf,
+        query: String,
+        /// The folder is outside the index and was walked.
+        walked: bool,
+    },
+}
 
 /// One line of the list: a group header or a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,13 +72,75 @@ pub struct TimelineView {
     scroll_to_selected: bool,
     scroll_offset: f32,
     pub loaded: bool,
+    pub mode: Mode,
 }
 
 impl TimelineView {
-    /// Asks the index for this week's files.
+    /// The largest files under `dir`.
+    pub fn largest(dir: PathBuf) -> Self {
+        Self {
+            mode: Mode::Largest {
+                dir,
+                query: String::new(),
+                walked: false,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The tab's title.
+    pub fn title(&self) -> &'static str {
+        match self.mode {
+            Mode::Recent => "Timeline",
+            Mode::Largest { .. } => "Largest files",
+        }
+    }
+
+    /// Asks the index for this week's files, or the largest ones.
     pub fn request(&mut self, index: &mut IndexHandle, today_start: i64) {
         self.today_start = today_start;
-        self.waiting = Some(index.recent(today_start - 6 * 24 * 3600, LIMIT));
+        self.waiting = Some(match &self.mode {
+            Mode::Recent => index.recent(today_start - 6 * 24 * 3600, LIMIT),
+            Mode::Largest { dir, query, .. } => index.largest(dir, query, LARGEST, None),
+        });
+    }
+
+    /// The filter of the largest-files list (text and chips such as
+    /// `ext:mp4`); ask again with [`Self::request`].
+    pub fn set_query(&mut self, text: &str) {
+        if let Mode::Largest { query, .. } = &mut self.mode {
+            *query = text.trim().to_owned();
+        }
+    }
+
+    pub fn query(&self) -> Option<&str> {
+        match &self.mode {
+            Mode::Largest { query, .. } => Some(query),
+            Mode::Recent => None,
+        }
+    }
+
+    /// The largest files arrived.
+    pub fn receive_largest(&mut self, id: u64, files: Vec<Found>, walked: bool) {
+        if let Mode::Largest { walked: w, .. } = &mut self.mode {
+            *w = walked;
+        }
+        self.receive(id, files);
+    }
+
+    /// Drops `path` from the list (it was trashed).
+    pub fn remove(&mut self, path: &Path) {
+        let keep = self.selected;
+        self.files.retain(|f| f.path != path);
+        self.lines = self.make_lines();
+        self.selected = keep.min(self.lines.len().saturating_sub(1));
+    }
+
+    fn make_lines(&self) -> Vec<Line> {
+        match self.mode {
+            Mode::Recent => lines(&self.files, self.today_start),
+            Mode::Largest { .. } => (0..self.files.len()).map(Line::File).collect(),
+        }
     }
 
     pub fn receive(&mut self, id: u64, files: Vec<Found>) {
@@ -72,7 +151,7 @@ impl TimelineView {
         self.waiting = None;
         self.loaded = true;
         self.files = files;
-        self.lines = lines(&self.files, self.today_start);
+        self.lines = self.make_lines();
         self.selected = keep
             .and_then(|p| {
                 self.lines
@@ -114,6 +193,27 @@ impl TimelineView {
     }
 
     pub fn status(&self) -> String {
+        if let Mode::Largest { dir, query, walked } = &self.mode {
+            if !self.loaded {
+                return format!("Finding the largest files in {}…", dir.display());
+            }
+            let total: u64 = self.files.iter().map(|f| f.size).sum();
+            let filter = if query.is_empty() {
+                String::new()
+            } else {
+                format!(" matching {query}")
+            };
+            let source = if *walked {
+                " (walked: not indexed)"
+            } else {
+                ""
+            };
+            return format!(
+                "{}{filter} · {}{source}   ·   Enter reveals · Del trashes · Ctrl+F filters · Esc closes",
+                format_count(self.files.len(), "largest file", "largest files"),
+                format_size(total)
+            );
+        }
         if !self.loaded {
             return "Loading timeline…".to_owned();
         }
@@ -129,10 +229,10 @@ impl TimelineView {
         let inner = rect.shrink2(vec2(theme::PREVIEW_PADDING, 10.0));
         let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
         if self.lines.is_empty() {
-            let text = if self.loaded {
-                "Nothing changed in the indexed folders this week"
-            } else {
-                "Loading…"
+            let text = match (&self.mode, self.loaded) {
+                (_, false) => "Loading…",
+                (Mode::Recent, true) => "Nothing changed in the indexed folders this week",
+                (Mode::Largest { .. }, true) => "No files here",
             };
             child.painter().text(
                 inner.center(),
@@ -324,5 +424,29 @@ mod tests {
         assert_eq!(view.selected_path(), Some(PathBuf::from("/x/d")));
         view.move_by(-10);
         assert_eq!(view.selected_path(), Some(PathBuf::from("/x/a")));
+    }
+
+    #[test]
+    fn largest_mode_lists_files_without_headers_and_drops_trashed_ones() {
+        let mut view = TimelineView::largest(PathBuf::from("/x"));
+        assert_eq!(view.title(), "Largest files");
+        view.waiting = Some(3);
+        view.receive_largest(
+            3,
+            vec![file("big", 0), file("mid", 0), file("small", 0)],
+            true,
+        );
+        assert_eq!(view.lines, [Line::File(0), Line::File(1), Line::File(2)]);
+        assert!(
+            view.status().contains("3 largest files"),
+            "{}",
+            view.status()
+        );
+        assert!(view.status().contains("walked"));
+        view.move_by(1);
+        view.remove(Path::new("/x/mid"));
+        assert_eq!(view.selected_path(), Some(PathBuf::from("/x/small")));
+        view.set_query(" ext:mp4 ");
+        assert_eq!(view.query(), Some("ext:mp4"));
     }
 }

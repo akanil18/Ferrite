@@ -102,6 +102,63 @@ pub fn walk_total(dir: &Path, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<u
     (!stop.load(Ordering::Relaxed)).then(|| total.load(Ordering::Relaxed))
 }
 
+/// The `limit` biggest files under `dir` passing `query`, found by
+/// walking the disk (for folders the index does not cover). `None` when
+/// cancelled.
+pub fn walk_largest(
+    dir: &Path,
+    query: &crate::filter::Query,
+    now: i64,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<crate::index::Record>> {
+    use crate::index::{Record, TopN};
+    let text = query.text.to_lowercase();
+    let mut top = TopN::new(limit);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(folder) = stack.pop() {
+        if cancelled() {
+            return None;
+        }
+        let Ok(read) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let modified = crate::crawl::mtime_secs(&meta);
+            let pass = (text.is_empty() || name.to_lowercase().contains(&text))
+                && (!query.has_filters() || query.accepts(&name, false, meta.len(), modified, now))
+                && (query.tags.is_empty()
+                    || query
+                        .only
+                        .as_ref()
+                        .is_some_and(|o| o.contains(&*entry.path().to_string_lossy())));
+            if pass {
+                top.push(meta.len(), (entry.path(), modified));
+            }
+        }
+    }
+    Some(
+        top.into_sorted()
+            .into_iter()
+            .map(|(size, (path, modified))| Record::new(&path, size, modified, false))
+            .collect(),
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Walk<'a> {
     total: &'a AtomicU64,
