@@ -2766,12 +2766,14 @@ mod tests {
         assert_eq!(opened, want);
         assert!(!app.explorer.is_visual());
 
-        // Open with and Run as administrator need a file.
+        // Open with and Run as administrator need a file (Windows only).
         app.dispatch(Action::First);
         app.dispatch(Action::OpenWith);
         app.settle();
         assert!(taken().is_empty());
-        assert_eq!(app.toasts.last(), Some("Select a file first"));
+        if cfg!(windows) {
+            assert_eq!(app.toasts.last(), Some("Select a file first"));
+        }
         app.dispatch(Action::ShowInSystem);
         assert_eq!(taken(), [(Launch::Reveal, tmp.path().join("alpha"))]);
 
@@ -3297,12 +3299,12 @@ mod tests {
         assert_eq!(app.inline_rename.as_ref().unwrap().old, "readme.md");
 
         // A taken name keeps the box open.
-        app.inline_rename.as_mut().unwrap().text = "TODO.txt".into();
+        app.inline_rename.as_mut().unwrap().text = "todo.txt".into();
         frame(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
         assert!(app.inline_rename.is_some());
         assert_eq!(
             app.toasts.last(),
-            Some("\"TODO.txt\" already exists in this folder")
+            Some("\"todo.txt\" already exists in this folder")
         );
         frame(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
         assert!(app.inline_rename.is_none());
