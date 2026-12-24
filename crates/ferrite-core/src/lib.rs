@@ -3,6 +3,7 @@
 pub mod checksum;
 pub mod config;
 pub mod config_watch;
+pub mod csv;
 pub mod dir_watch;
 pub mod entry;
 pub mod format;

@@ -150,6 +150,8 @@ pub struct FerriteApp {
     renaming_workspace: Option<usize>,
     /// `prompt` holds the largest-files filter.
     filtering_largest: bool,
+    /// CSV waiting for `prompt` to name its file.
+    export_csv: Option<String>,
     /// The last workspace deleted in the picker, for Ctrl+Z.
     deleted_workspace: Option<(usize, Workspace)>,
     /// The folder whose sizes were last asked of the index.
@@ -252,6 +254,7 @@ impl FerriteApp {
             new_kinds: NewKinds::default(),
             rename_created: None,
             filtering_largest: false,
+            export_csv: None,
             renaming_workspace: None,
             deleted_workspace: None,
             sizes_for: None,
@@ -1178,6 +1181,120 @@ impl FerriteApp {
         self.timeline_active = true;
     }
 
+    /// Asks where to save the sizes of what is on screen: the largest-files
+    /// list when it is shown, else the current folder.
+    fn export_sizes(&mut self) {
+        let Some(dir) = self.explorer.current.dir.clone() else {
+            return;
+        };
+        let header = [
+            "path",
+            "name",
+            "type",
+            "size",
+            "modified (UTC)",
+            "extension",
+        ];
+        let ext = |name: &str| {
+            Path::new(name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        let largest = self
+            .timeline
+            .as_ref()
+            .filter(|t| self.timeline_active && t.query().is_some());
+        let (rows, what): (Vec<Vec<String>>, String) = match largest {
+            Some(t) => (
+                t.files
+                    .iter()
+                    .map(|f| {
+                        vec![
+                            f.path.to_string_lossy().into_owned(),
+                            f.name.clone(),
+                            "file".to_owned(),
+                            f.size.to_string(),
+                            ferrite_core::csv::utc_time(f.modified),
+                            ext(&f.name),
+                        ]
+                    })
+                    .collect(),
+                "largest files".to_owned(),
+            ),
+            None => {
+                let sizes = self.explorer.sizes.clone();
+                let rows = self
+                    .explorer
+                    .current
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let size = if e.is_dir() {
+                            sizes
+                                .as_ref()
+                                .filter(|s| s.dir == dir)
+                                .and_then(|s| s.get(&e.name))
+                        } else {
+                            Some(e.size)
+                        };
+                        let modified = e
+                            .modified
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map_or(0, |d| d.as_secs() as i64);
+                        vec![
+                            dir.join(&e.name).to_string_lossy().into_owned(),
+                            e.name.clone(),
+                            if e.is_dir() { "folder" } else { "file" }.to_owned(),
+                            size.map(|s| s.to_string()).unwrap_or_default(),
+                            ferrite_core::csv::utc_time(modified),
+                            if e.is_dir() {
+                                String::new()
+                            } else {
+                                ext(&e.name)
+                            },
+                        ]
+                    })
+                    .collect();
+                (rows, "sizes".to_owned())
+            }
+        };
+        let base = dir
+            .file_name()
+            .map_or_else(|| "drive".to_owned(), |n| n.to_string_lossy().into_owned());
+        let Some(path) = self.free_path(&format!("{base} {what}.csv")) else {
+            return;
+        };
+        let count = format_count(rows.len(), "row", "rows");
+        self.export_csv = Some(ferrite_core::csv::document(&header, &rows));
+        self.renaming_workspace = None;
+        self.filtering_largest = false;
+        self.prompt = Some(Prompt::new(
+            "Save the CSV as…",
+            path.to_string_lossy().into_owned(),
+            format!("{count} · a name alone saves in this folder · Ctrl+Z removes the file"),
+        ));
+    }
+
+    /// Writes the exported CSV to `name` (relative to the current folder)
+    /// as an undoable file operation.
+    fn write_csv(&mut self, name: &str, text: String) {
+        let path = PathBuf::from(name.trim());
+        let path = match &self.explorer.current.dir {
+            Some(dir) if path.is_relative() => dir.join(path),
+            _ => path,
+        };
+        self.file_ops.request(Request::Run {
+            ops: vec![Op::CreateFile {
+                path,
+                template: None,
+                data: text.into_bytes(),
+            }],
+            label: None,
+            select: None,
+        });
+    }
+
     /// Applies the largest-files filter typed in the prompt.
     fn filter_largest(&mut self, text: &str) {
         if let (Some(timeline), Some(index)) = (&mut self.timeline, &mut self.index) {
@@ -1315,6 +1432,7 @@ impl FerriteApp {
             Action::FrecencyJump => self.jump = Some(JumpView::default()),
             Action::Timeline => self.open_timeline(),
             Action::LargestFiles => self.open_largest(),
+            Action::ExportCsv => self.export_sizes(),
             Action::ToggleTerminal => self.toggle_terminal(),
             Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(),
@@ -2542,9 +2660,14 @@ impl FerriteApp {
                     self.prompt = None;
                     self.renaming_workspace = None;
                     self.filtering_largest = false;
+                    self.export_csv = None;
                 }
                 prompt::Outcome::Submit(name) => {
                     self.prompt = None;
+                    if let Some(text) = self.export_csv.take() {
+                        self.write_csv(&name, text);
+                        return;
+                    }
                     if std::mem::take(&mut self.filtering_largest) {
                         self.filter_largest(&name);
                         return;
@@ -3011,6 +3134,30 @@ mod tests {
             .join(ferrite_core::ops::link_name(&tmp.path().join("alpha")));
         assert!(std::fs::symlink_metadata(&link).is_ok(), "{link:?}");
         assert_eq!(selected(&app), link.file_name().unwrap().to_string_lossy());
+    }
+
+    #[test]
+    fn exports_the_folder_to_csv_and_undoes() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        app.dispatch(Action::ExportCsv);
+        assert!(app.prompt.is_some());
+        let text = app.export_csv.take().expect("csv waiting for a name");
+        app.prompt = None;
+        app.write_csv("report.csv", text);
+        app.settle();
+        let saved = fs::read_to_string(tmp.path().join("report.csv")).unwrap();
+        let rows = ferrite_core::csv::parse(&saved);
+        assert_eq!(rows[0][..4], ["path", "name", "type", "size"]);
+        let names: Vec<&str> = rows[1..].iter().map(|r| r[1].as_str()).collect();
+        assert_eq!(names, ["alpha", "beta", "readme.md"]);
+        let readme = &rows[3];
+        assert_eq!(readme[0], tmp.path().join("readme.md").to_string_lossy());
+        assert_eq!(readme[2], "file");
+        assert_eq!(readme[5], "md");
+        assert_eq!(rows[1][2], "folder");
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(!tmp.path().join("report.csv").exists());
     }
 
     #[test]
