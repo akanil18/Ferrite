@@ -8,10 +8,12 @@ use egui::{Painter, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, 
 use ferrite_core::entry::{Entry, EntryKind};
 use ferrite_core::format::format_count;
 use ferrite_core::name_filter::NameFilter;
+use ferrite_core::tags::Tags;
 use ferrite_index::git::{Badge, RepoStatus};
 use ferrite_index::sizes::DirSizes;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::Pos2;
 
@@ -182,6 +184,7 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
     ex.visible.clear();
     let visual = ex.visual_range();
     let git = ex.git.clone();
+    let tags = Arc::clone(&ex.tags);
     let mods = ui.input(|i| i.modifiers);
     let sizes = ex
         .sizes
@@ -212,6 +215,7 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
             visual: range,
             picked,
             git: git.as_deref(),
+            tags: &tags,
             sizes: sizes.as_deref().filter(|_| role == ColumnRole::Current),
             hide_extensions: ex.hide_extensions,
         };
@@ -392,6 +396,12 @@ fn column_view(
                     (Some(git), Some(dir)) => git.badge(&dir.join(&entry.name)),
                     _ => None,
                 },
+                tags: match dir {
+                    Some(dir) if !info.tags.is_empty() => {
+                        tag_colors(info.tags, &dir.join(&entry.name))
+                    }
+                    _ => [None; 3],
+                },
                 share: info.sizes.filter(|_| total > 0).map(|sizes| {
                     let size = if entry.is_dir() {
                         sizes.get(&entry.name).unwrap_or(0)
@@ -448,6 +458,7 @@ struct RowInfo<'a> {
     /// Names picked with the mouse or Ctrl+A (current column only).
     picked: Option<&'a std::collections::HashSet<String>>,
     git: Option<&'a RepoStatus>,
+    tags: &'a Tags,
     /// Sizes of the column's children, for size bars.
     sizes: Option<&'a DirSizes>,
     hide_extensions: bool,
@@ -462,6 +473,8 @@ struct RowExtra<'a> {
     filter: Option<&'a NameFilter>,
     badge: Option<Badge>,
     share: Option<f32>,
+    /// Colors of the row's tags (drawn as dots), up to three.
+    tags: [Option<egui::Color32>; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -536,6 +549,19 @@ fn row(
         );
         chevron_space += galley.size().x + 12.0;
     }
+    for color in extra.tags.iter().flatten() {
+        let r = 4.0;
+        let x = pill.right() - chevron_space - 4.0 - r;
+        painter.circle_filled(pos2(x, pill.center().y), r, *color);
+        if selected {
+            painter.circle_stroke(
+                pos2(x, pill.center().y),
+                r,
+                egui::Stroke::new(1.0, theme::text()),
+            );
+        }
+        chevron_space += 2.0 * r + 4.0;
+    }
     let color = if entry.hidden && !selected {
         theme::text_dim()
     } else {
@@ -585,6 +611,18 @@ fn without_extension(name: &str) -> &str {
         Some(i) if i > 0 => &name[..i],
         _ => name,
     }
+}
+
+/// Colors of the tags on `path` that the theme defines.
+fn tag_colors(tags: &Tags, path: &std::path::Path) -> [Option<egui::Color32>; 3] {
+    let mut out = [None; 3];
+    for (slot, color) in out
+        .iter_mut()
+        .zip(tags.of(path).filter_map(theme::tag_color))
+    {
+        *slot = Some(color);
+    }
+    out
 }
 
 /// Letter and color of a git badge (ignored rows are dimmed instead).

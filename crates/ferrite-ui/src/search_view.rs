@@ -45,6 +45,8 @@ pub struct SearchView {
     opened_at: Option<f64>,
     scroll_to_selected: bool,
     scroll_offset: f32,
+    /// For `tag:` filters.
+    pub tags: std::sync::Arc<ferrite_core::tags::Tags>,
 }
 
 impl SearchView {
@@ -66,13 +68,24 @@ impl SearchView {
             return;
         }
         self.sent = Some(self.query.clone());
-        if Query::parse(&self.query).is_empty() {
+        let query = Query::parse(&self.query);
+        if query.is_empty() {
             self.waiting = None;
             self.results.clear();
             self.total = 0;
             return;
         }
-        self.waiting = Some(index.search(&self.query, LIMIT));
+        let only = (!query.tags.is_empty()).then(|| {
+            std::sync::Arc::new(
+                query
+                    .tags
+                    .iter()
+                    .flat_map(|t| self.tags.with_tag(t))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            )
+        });
+        self.waiting = Some(index.search_within(&self.query, LIMIT, only));
     }
 
     pub fn ui(
@@ -108,7 +121,7 @@ impl SearchView {
                 ui,
                 id.with("query"),
                 &mut self.query,
-                "Search files…  ext:pdf  size:>1mb  modified:<7d",
+                "Search files…  ext:pdf  size:>1mb  modified:<7d  tag:review",
             ) {
                 self.selected = 0;
             }

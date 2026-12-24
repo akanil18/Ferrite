@@ -25,6 +25,10 @@ pub struct Query {
     pub older_than: Option<i64>,
     /// Folders only (`type:dir`) or files only (`type:file`).
     pub dirs: Option<bool>,
+    /// Tag names (`tag:review`); the UI resolves them into `only`.
+    pub tags: Vec<String>,
+    /// Full paths a result must be one of (the tagged ones).
+    pub only: Option<std::sync::Arc<std::collections::HashSet<String>>>,
 }
 
 impl Query {
@@ -52,6 +56,7 @@ impl Query {
             || self.newer_than.is_some()
             || self.older_than.is_some()
             || self.dirs.is_some()
+            || !self.tags.is_empty()
     }
 
     /// Applies one `key:value` token; false if it isn't a valid filter.
@@ -96,6 +101,10 @@ impl Query {
                     _ => false,
                 }
             }
+            "tag" if !value.is_empty() => {
+                self.tags.push(value.to_lowercase());
+                true
+            }
             "type" | "is" => match value.to_ascii_lowercase().as_str() {
                 "dir" | "folder" => {
                     self.dirs = Some(true);
@@ -128,6 +137,9 @@ impl Query {
         }
         if let Some(s) = self.older_than {
             chips.push(format!("modified > {}", format_age(s)));
+        }
+        for tag in &self.tags {
+            chips.push(format!("tag:{tag}"));
         }
         match self.dirs {
             Some(true) => chips.push("folders".to_owned()),
@@ -285,5 +297,15 @@ mod tests {
         assert!(!q.accepts("x.pdf", true, 4096, now - 60, now));
         assert!(Query::parse("type:dir").accepts("src", true, 0, 0, now));
         assert!(!Query::parse("modified:<1d").accepts("x", false, 0, 0, now));
+    }
+
+    #[test]
+    fn tag_filters() {
+        let q = Query::parse("plan tag:Review tag:done tag:");
+        assert_eq!(q.tags, ["review", "done"]);
+        assert_eq!(q.text, "plan tag:");
+        assert!(q.has_filters());
+        assert!(q.chips().contains(&"tag:review".to_owned()));
+        assert!(!Query::parse("tag:x").is_empty());
     }
 }

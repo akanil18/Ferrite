@@ -44,6 +44,7 @@ use ferrite_core::layout::{Axis, Node};
 use ferrite_core::opener::Launch;
 use ferrite_core::ops::{Op, unique_destination};
 use ferrite_core::settings::Settings;
+use ferrite_core::tags::Tags;
 use ferrite_core::ui_state::UiState;
 use ferrite_core::workspace::{TabLayout, Workspace, Workspaces};
 use ferrite_index::service::{IndexHandle, Response};
@@ -56,6 +57,8 @@ enum Pending {
     JumpToMark,
     /// `o` was pressed: the next letter picks the sort order.
     Sort,
+    /// `t` was pressed: the next letter toggles a tag (x clears).
+    Tag,
 }
 
 /// Files copied or cut, waiting for a paste.
@@ -200,6 +203,8 @@ pub struct FerriteApp {
     pub frecency: Frecency,
     /// Where frecency is saved, and whether it changed since.
     frecency_file: Option<PathBuf>,
+    tags: Arc<Tags>,
+    tags_file: Option<PathBuf>,
     frecency_dirty: bool,
     frecency_saved_at: f64,
     /// View settings remembered between runs (`ui.toml`).
@@ -281,6 +286,8 @@ impl FerriteApp {
             timeline_active: false,
             frecency: Frecency::default(),
             frecency_file: None,
+            tags: Arc::default(),
+            tags_file: None,
             frecency_dirty: false,
             frecency_saved_at: 0.0,
             ui_state: UiState::default(),
@@ -368,6 +375,84 @@ impl FerriteApp {
     }
 
     /// Uses `frecency` (loaded at startup), saving changes to `file`.
+    /// Uses `tags` (loaded at startup), saving changes to `file`.
+    pub fn set_tags(&mut self, tags: Tags, file: Option<PathBuf>) {
+        self.tags = Arc::new(tags);
+        self.tags_file = file;
+        self.share_tags();
+    }
+
+    fn share_tags(&mut self) {
+        if let Some(search) = &mut self.search {
+            search.tags = Arc::clone(&self.tags);
+        }
+        for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
+            ex.tags = Arc::clone(&self.tags);
+        }
+    }
+
+    /// Applies `change` to the tags, then saves and shows the result.
+    fn change_tags<R>(&mut self, change: impl FnOnce(&mut Tags) -> R) -> R {
+        let out = change(Arc::make_mut(&mut self.tags));
+        self.share_tags();
+        if let Some(path) = self.tags_file.clone() {
+            let bytes = self.tags.to_toml().into_bytes();
+            drop(self.workers.submit(Command::WriteFile { path, bytes }));
+        }
+        out
+    }
+
+    /// `t` then a tag's key: toggles that tag on the selection; `x` clears.
+    fn tag_selection(&mut self, key: char) {
+        let paths = self.explorer.targets();
+        if paths.is_empty() {
+            return;
+        }
+        let count = format_count(paths.len(), "item", "items");
+        if key == 'x' {
+            let n = self.change_tags(|t| t.clear(&paths));
+            self.toasts.info(if n == 0 {
+                "No tags to clear".to_owned()
+            } else {
+                format!("Cleared tags on {}", format_count(n, "item", "items"))
+            });
+            return;
+        }
+        let Some(style) = theme::tag_styles().into_iter().find(|t| t.key == key) else {
+            self.toasts
+                .error(format!("No tag on `{key}`: see [tags] in theme.toml"));
+            return;
+        };
+        let added = self.change_tags(|t| t.toggle(&paths, &style.name));
+        self.toasts.info(if added {
+            format!("Tagged {count} \u{201c}{}\u{201d}", style.name)
+        } else {
+            format!("Removed \u{201c}{}\u{201d} from {count}", style.name)
+        });
+    }
+
+    /// Tags follow Ferrite's own moves, renames and copies.
+    fn tags_follow(&mut self, ops: &[Op]) {
+        if self.tags.is_empty() {
+            return;
+        }
+        let follows = ops
+            .iter()
+            .any(|op| matches!(op, Op::Move { .. } | Op::Copy { .. }));
+        if !follows {
+            return;
+        }
+        self.change_tags(|tags| {
+            for op in ops {
+                match op {
+                    Op::Move { from, to } => tags.moved(from, to),
+                    Op::Copy { from, to } => tags.copied(from, to),
+                    _ => {}
+                }
+            }
+        });
+    }
+
     pub fn set_frecency(&mut self, frecency: Frecency, file: Option<PathBuf>) {
         self.frecency = frecency;
         self.frecency_file = file;
@@ -453,8 +538,11 @@ impl FerriteApp {
         }
         let errors = match name {
             "theme.toml" => {
-                let (palette, errors) = theme::Palette::from_toml(text);
+                let (palette, mut errors) = theme::Palette::from_toml(text);
                 theme::set_palette(palette);
+                let (tags, mut more) = theme::tags_from_toml(text);
+                theme::set_tag_styles(tags);
+                errors.append(&mut more);
                 self.visuals_dirty = true;
                 errors
             }
@@ -891,6 +979,7 @@ impl FerriteApp {
     }
 
     fn finished(&mut self, done: Finished, changed: bool) {
+        self.tags_follow(&done.done);
         match done.message {
             Ok(text) => self.toasts.info(text),
             Err(text) => self.toasts.error(text),
@@ -1058,6 +1147,7 @@ impl FerriteApp {
             Action::HintJump => self.start_hints(),
             Action::SetMark => self.pending = Some(Pending::SetMark),
             Action::SortMenu => self.pending = Some(Pending::Sort),
+            Action::Tag => self.pending = Some(Pending::Tag),
             Action::ToggleHidden => self.toggle_view(
                 |s| &mut s.show_hidden,
                 "Showing hidden files",
@@ -1127,7 +1217,9 @@ impl FerriteApp {
             Action::Refresh => self.explorer.refresh(None),
             Action::Search => {
                 if self.index.is_some() {
-                    self.search = Some(SearchView::default());
+                    let mut search = SearchView::default();
+                    search.tags = Arc::clone(&self.tags);
+                    self.search = Some(search);
                 } else {
                     self.toasts
                         .error("Search needs the file index, which is off");
@@ -1503,6 +1595,7 @@ impl FerriteApp {
         match pending {
             Pending::SetMark => self.set_mark(letter),
             Pending::JumpToMark => self.jump_to_mark(letter),
+            Pending::Tag => self.tag_selection(letter),
             Pending::Sort => match letter {
                 'n' => self.sort_by(SortKey::Name),
                 's' => self.sort_by(SortKey::Size),
@@ -1932,6 +2025,7 @@ impl FerriteApp {
         ex.size_bars = self.size_bars;
         ex.widths = ColumnWidths(self.ui_state.columns).clamped();
         ex.hide_extensions = self.ui_state.hide_extensions;
+        ex.tags = Arc::clone(&self.tags);
         ex
     }
 
@@ -2438,6 +2532,13 @@ impl FerriteApp {
             match p {
                 Pending::SetMark => "Set mark: press a letter   ·   Esc cancels".to_owned(),
                 Pending::JumpToMark => self.marks_hint(),
+                Pending::Tag => {
+                    let tags: Vec<String> = theme::tag_styles()
+                        .iter()
+                        .map(|t| format!("{} {}", t.key, t.name))
+                        .collect();
+                    format!("Tag: {}   x clear   \u{b7}   Esc cancels", tags.join("   "))
+                }
                 Pending::Sort => "Sort by: n name   s size   m modified   t type   r reverse   ·   again reverses   ·   Esc cancels".to_owned(),
             }
         } else if let Some(range) = self.explorer.visual_range() {
@@ -3811,5 +3912,76 @@ mod tests {
         frame(&mut app, vec![key(Key::Escape)]);
         assert!(app.checksum.is_none());
         assert_eq!(selected(&app), "readme.md", "Esc only closed the popup");
+    }
+
+    #[test]
+    fn tags_toggle_follow_renames_and_filter_search() {
+        let tmp = tree();
+        let cfg = tempfile::tempdir().unwrap();
+        let file = cfg.path().join("tags.toml");
+        let mut app = app_at(tmp.path());
+        app.set_tags(Tags::default(), Some(file.clone()));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut FerriteApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        frame(&mut app, vec![]);
+        app.dispatch(Action::Last); // readme.md
+        app.dispatch(Action::Tag);
+        frame(&mut app, vec![egui::Event::Text("r".into())]);
+        let readme = tmp.path().join("readme.md");
+        assert!(app.tags.has(&readme, "review"));
+        assert!(app.explorer.tags.has(&readme, "review"), "rows see it");
+        assert_eq!(
+            app.toasts.last(),
+            Some("Tagged 1 item \u{201c}review\u{201d}")
+        );
+        pump_until(&mut app, |_| {
+            fs::read_to_string(&file)
+                .ok()
+                .and_then(|t| Tags::from_toml(&t).ok())
+                .is_some_and(|t| t.has(&readme, "review"))
+        });
+
+        let notes = tmp.path().join("notes.md");
+        app.file_ops.request(Request::Run {
+            ops: vec![Op::Move {
+                from: readme.clone(),
+                to: notes.clone(),
+            }],
+            label: None,
+            select: None,
+        });
+        app.settle();
+        pump_until(&mut app, |a| a.tags.has(&notes, "review"));
+        assert!(!app.tags.has(&readme, "review"));
+        app.dispatch(Action::Undo);
+        pump_until(&mut app, |a| a.tags.has(&readme, "review"));
+
+        app.set_index(IndexHandle::start(
+            ferrite_index::crawl::CrawlOptions::new(vec![tmp.path().to_path_buf()]),
+            || {},
+        ));
+        pump_until(&mut app, |a| a.index_status.done);
+        app.dispatch(Action::Search);
+        let search = app.search.as_mut().unwrap();
+        search.query = "tag:Review".into();
+        search.refresh(app.index.as_mut().unwrap(), false);
+        pump_until(&mut app, |a| {
+            a.search.as_ref().is_some_and(|s| s.total == 1)
+        });
+        assert_eq!(app.search.as_ref().unwrap().results[0].path, readme);
+
+        app.dispatch(Action::Cancel);
+        app.search = None;
+        app.dispatch(Action::Tag);
+        frame(&mut app, vec![egui::Event::Text("x".into())]);
+        assert!(app.tags.is_empty());
     }
 }

@@ -415,6 +415,8 @@ pub struct Explorer {
     workers: Workers,
     /// Git status of the repository the current folder is in.
     pub git: Option<Arc<RepoStatus>>,
+    /// Tags to draw as dots on rows (shared with the app).
+    pub tags: Arc<ferrite_core::tags::Tags>,
     git_job: Option<JobHandle>,
     /// The folder git status was last asked for.
     git_for: Option<PathBuf>,
@@ -457,6 +459,7 @@ impl Explorer {
             summary_cache: std::cell::Cell::new(None),
             workers,
             git: None,
+            tags: Arc::default(),
             git_job: None,
             git_for: None,
             sizes: None,

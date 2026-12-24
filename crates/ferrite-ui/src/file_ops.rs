@@ -52,6 +52,9 @@ pub struct Finished {
     pub message: Result<String, String>,
     /// Entry to select after refreshing.
     pub select: Option<String>,
+    /// The operations that ran (for an undo, the inverse ones), so state
+    /// keyed by path (tags) can follow moves.
+    pub done: Vec<Op>,
 }
 
 #[derive(Default)]
@@ -134,11 +137,12 @@ impl FileOps {
                     Ok(()) => {
                         self.log.record(Batch {
                             label: label.clone(),
-                            ops,
+                            ops: ops.clone(),
                         });
                         Finished {
                             message: Ok(label),
                             select,
+                            done: ops,
                         }
                     }
                     Err(e) => error(e),
@@ -150,6 +154,7 @@ impl FileOps {
                     Ok(()) => Finished {
                         select: landing_name(&batch.undo_ops()),
                         message: Ok(undo_message(&batch)),
+                        done: batch.undo_ops(),
                     },
                     Err(e) => error(format!("Undo failed: {e}")),
                 }
@@ -160,6 +165,7 @@ impl FileOps {
                     Ok(()) => Finished {
                         select: landing_name(&batch.ops),
                         message: Ok(redo_message(&batch)),
+                        done: batch.ops.clone(),
                     },
                     Err(e) => error(format!("Redo failed: {e}")),
                 }
@@ -173,6 +179,7 @@ fn info(text: &str) -> Finished {
     Finished {
         message: Ok(text.to_owned()),
         select: None,
+        done: Vec::new(),
     }
 }
 
@@ -180,6 +187,7 @@ fn error(text: String) -> Finished {
     Finished {
         message: Err(text),
         select: None,
+        done: Vec::new(),
     }
 }
 

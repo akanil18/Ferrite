@@ -22,6 +22,7 @@ pub mod rename;
 pub mod settings;
 pub mod shortcut;
 pub mod sys_clipboard;
+pub mod tags;
 pub mod testdata;
 pub mod time;
 pub mod treemap;

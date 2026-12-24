@@ -2,7 +2,7 @@
 //! it live with `notify`, and answers requests by message. The UI never
 //! touches the index directly, so it never waits on it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +25,8 @@ pub enum Request {
         id: u64,
         query: String,
         limit: usize,
+        /// For `tag:` filters: the tagged paths.
+        only: Option<Arc<HashSet<String>>>,
     },
     /// Files modified since `since` (unix seconds), newest first.
     Recent { id: u64, since: i64, limit: usize },
@@ -165,6 +167,16 @@ impl IndexHandle {
 
     /// Sends a search; returns its id. Older searches are abandoned.
     pub fn search(&mut self, query: &str, limit: usize) -> u64 {
+        self.search_within(query, limit, None)
+    }
+
+    /// Like [`Self::search`]; `tag:` filters keep only paths in `only`.
+    pub fn search_within(
+        &mut self,
+        query: &str,
+        limit: usize,
+        only: Option<Arc<HashSet<String>>>,
+    ) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.latest_search.store(id, Ordering::Relaxed);
@@ -172,6 +184,7 @@ impl IndexHandle {
             id,
             query: query.to_owned(),
             limit,
+            only,
         });
         id
     }
@@ -416,13 +429,19 @@ impl Service {
         match request {
             #[cfg(test)]
             Request::Crash => panic!("index bug"),
-            Request::Search { id, query, limit } => {
+            Request::Search {
+                id,
+                query,
+                limit,
+                only,
+            } => {
                 // Skip searches already replaced by a newer one.
                 if self.latest_search.load(Ordering::Relaxed) != id {
                     return;
                 }
                 let start = Instant::now();
-                let query = Query::parse(&query);
+                let mut query = Query::parse(&query);
+                query.only = only;
                 let latest = &self.latest_search;
                 let superseded = || latest.load(Ordering::Relaxed) != id;
                 let Some(result) = self.index.search(&query, now_secs(), limit, &superseded) else {

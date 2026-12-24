@@ -159,6 +159,7 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ToggleTerminal, &["ctrl+t"]),
     (Action::DiskMap, &["shift+m"]),
     (Action::FrameStats, &["f12"]),
+    (Action::Tag, &["t"]),
     (Action::Checksum, &[]),
     (Action::CopyName, &[]),
     (Action::CopyPath, &["ctrl+shift+c"]),

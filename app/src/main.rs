@@ -11,6 +11,7 @@ use ferrite_core::config;
 use ferrite_core::config_watch::{self, ConfigWatcher};
 use ferrite_core::frecency::Frecency;
 use ferrite_core::settings::Settings;
+use ferrite_core::tags::Tags;
 use ferrite_core::ui_state::UiState;
 use ferrite_core::workspace::Workspaces;
 use ferrite_index::crawl::CrawlOptions;
@@ -71,6 +72,8 @@ fn main() -> eframe::Result {
             }
             let (frecency, file) = load_state("frecency.toml", Frecency::from_toml);
             app.set_frecency(frecency, file);
+            let (tags, file) = load_state("tags.toml", Tags::from_toml);
+            app.set_tags(tags, file);
             let (workspaces, file) = load_state("workspaces.toml", Workspaces::from_toml);
             app.set_workspaces(workspaces, file);
             let (mut ui_state, file) = load_state("ui.toml", UiState::from_toml);

@@ -116,6 +116,88 @@ struct ThemeFile {
     colors: std::collections::BTreeMap<String, String>,
 }
 
+/// A file tag: the key that toggles it (after `t`), its name and color.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TagStyle {
+    pub key: char,
+    pub name: String,
+    pub color: Color32,
+}
+
+/// Built-in tags, used when `theme.toml` has no `[tags]` table.
+pub fn default_tags() -> Vec<TagStyle> {
+    [
+        ('i', "important", 0xE8743B),
+        ('r', "review", 0xD9A441),
+        ('d', "done", 0x8FD19E),
+        ('w', "waiting", 0x5FA8AD),
+    ]
+    .into_iter()
+    .map(|(key, name, rgb)| TagStyle {
+        key,
+        name: name.to_owned(),
+        color: hex(rgb),
+    })
+    .collect()
+}
+
+thread_local! {
+    static TAGS: std::cell::RefCell<Vec<TagStyle>> = std::cell::RefCell::new(default_tags());
+}
+
+/// The tags in use (on the UI thread).
+pub fn tag_styles() -> Vec<TagStyle> {
+    TAGS.with(|t| t.borrow().clone())
+}
+
+pub fn set_tag_styles(tags: Vec<TagStyle>) {
+    TAGS.with(|t| *t.borrow_mut() = tags);
+}
+
+/// Color of the tag named `name`, if it is defined.
+pub fn tag_color(name: &str) -> Option<Color32> {
+    TAGS.with(|t| t.borrow().iter().find(|s| s.name == name).map(|s| s.color))
+}
+
+/// Reads `[tags]` from `theme.toml`: `key = ["name", "#RRGGBB"]`, one
+/// letter or digit per tag (`x` is kept for "clear"). No table means the
+/// defaults.
+pub fn tags_from_toml(text: &str) -> (Vec<TagStyle>, Vec<String>) {
+    #[derive(serde::Deserialize)]
+    struct File {
+        tags: Option<std::collections::BTreeMap<String, (String, String)>>,
+    }
+    let Ok(File { tags: Some(table) }) = toml::from_str::<File>(text) else {
+        return (default_tags(), Vec::new());
+    };
+    let mut errors = Vec::new();
+    let mut out = Vec::new();
+    for (key, (name, color)) in table {
+        let mut chars = key.chars();
+        let (Some(k), None) = (chars.next(), chars.next()) else {
+            errors.push(format!("tag key `{key}` must be one letter"));
+            continue;
+        };
+        if !k.is_alphanumeric() || k == 'x' {
+            errors.push(format!(
+                "tag key `{key}` must be a letter or digit other than x"
+            ));
+            continue;
+        }
+        match parse_color(&color) {
+            Some(color) => out.push(TagStyle {
+                key: k,
+                name: name.trim().to_owned(),
+                color,
+            }),
+            None => errors.push(format!(
+                "tag `{name}`: expected \"#RRGGBB\", got \"{color}\""
+            )),
+        }
+    }
+    (out, errors)
+}
+
 impl Palette {
     /// Reads `theme.toml`: the default palette with the colors it names
     /// replaced. Problems are returned alongside; good lines still apply.
@@ -145,6 +227,21 @@ impl Palette {
              # Delete a line to go back to its default.\n\n[colors]\n",
         );
         let d = Palette::DEFAULT;
+        let mut tags = String::from(
+            "\n# File tags: key = [\"name\", \"#RRGGBB\"]. Press t then the key to toggle a\n\
+             # tag on the selection (t x clears); search with tag:name.\n[tags]\n",
+        );
+        for t in default_tags() {
+            let c = t.color;
+            tags.push_str(&format!(
+                "{} = [\"{}\", \"#{:02X}{:02X}{:02X}\"]\n",
+                t.key,
+                t.name,
+                c.r(),
+                c.g(),
+                c.b()
+            ));
+        }
         for name in Palette::NAMES {
             if let Some(c) = d.get(name) {
                 out.push_str(&format!(
@@ -155,6 +252,7 @@ impl Palette {
                 ));
             }
         }
+        out.push_str(&tags);
         out
     }
 }
@@ -515,5 +613,27 @@ mod tests {
         assert_eq!(text_dim().a(), (TEXT_DIM_OPACITY * 255.0).round() as u8);
         assert_eq!(with_opacity(ember(), 2.0).a(), 255);
         assert_eq!(with_opacity(ember(), -1.0).a(), 0);
+    }
+
+    #[test]
+    fn tags_come_from_theme_toml() {
+        let (tags, errors) = tags_from_toml(&Palette::default_toml());
+        assert!(errors.is_empty(), "{errors:?}");
+        let by_key = |mut t: Vec<TagStyle>| {
+            t.sort_by_key(|s| s.key);
+            t
+        };
+        assert_eq!(by_key(tags), by_key(default_tags()));
+        let (palette, errors) = Palette::from_toml(&Palette::default_toml());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(palette.ember, Palette::DEFAULT.ember);
+
+        let (tags, errors) = tags_from_toml(
+            "[tags]\nu = [\"urgent\", \"#FF0000\"]\nx = [\"no\", \"#000000\"]\nab = [\"no\", \"#000000\"]\nq = [\"bad\", \"red\"]\n",
+        );
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(tags.len(), 1);
+        assert_eq!((tags[0].key, tags[0].name.as_str()), ('u', "urgent"));
+        assert_eq!(tags_from_toml("[colors]\n").0, default_tags());
     }
 }

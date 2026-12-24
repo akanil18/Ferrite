@@ -166,6 +166,11 @@ impl Index {
                         {
                             continue;
                         }
+                        if !query.tags.is_empty()
+                            && !query.only.as_ref().is_some_and(|o| o.contains(&*r.path))
+                        {
+                            continue;
+                        }
                         hits.push(Hit {
                             id: (base + i) as u32,
                             score,
