@@ -18,6 +18,7 @@ pub mod paths;
 pub mod priority;
 pub mod recycle_bin;
 pub mod rename;
+pub mod settings;
 pub mod shortcut;
 pub mod sys_clipboard;
 pub mod testdata;

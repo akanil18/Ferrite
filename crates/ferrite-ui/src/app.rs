@@ -41,6 +41,7 @@ use ferrite_core::frecency::Frecency;
 use ferrite_core::layout::{Axis, Node};
 use ferrite_core::opener::Launch;
 use ferrite_core::ops::{Op, unique_destination};
+use ferrite_core::settings::Settings;
 use ferrite_core::ui_state::UiState;
 use ferrite_core::workspace::{TabLayout, Workspace, Workspaces};
 use ferrite_index::service::{IndexHandle, Response};
@@ -70,6 +71,9 @@ struct HintMode {
 }
 
 pub type PaneId = u32;
+
+/// Starts an index service over some roots.
+type IndexStarter = Box<dyn Fn(Vec<PathBuf>) -> IndexHandle>;
 
 /// A command palette entry: a built-in action or a plugin command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +181,15 @@ pub struct FerriteApp {
     rename: Option<RenameSession>,
     index: Option<IndexHandle>,
     index_status: IndexStatus,
+    /// Starts an index over the given roots (set by the binary), for
+    /// config.toml changes.
+    index_starter: Option<IndexStarter>,
+    index_roots: Vec<PathBuf>,
+    /// Roots used when config.toml lists none.
+    fallback_roots: Vec<PathBuf>,
+    /// A new index crawling changed roots; the old one answers until it
+    /// is done.
+    next_index: Option<IndexHandle>,
     search: Option<SearchView>,
     jump: Option<JumpView>,
     timeline: Option<TimelineView>,
@@ -254,6 +267,10 @@ impl FerriteApp {
             rename: None,
             index: None,
             index_status: IndexStatus::default(),
+            index_starter: None,
+            index_roots: Vec::new(),
+            fallback_roots: Vec::new(),
+            next_index: None,
             search: None,
             jump: None,
             timeline: None,
@@ -272,6 +289,78 @@ impl FerriteApp {
     /// Connects the search index (started by the binary).
     pub fn set_index(&mut self, index: IndexHandle) {
         self.index = Some(index);
+    }
+
+    /// Indexes `roots` with `start`, and again whenever config.toml's
+    /// `[index] roots` change (`fallback` when it lists none).
+    pub fn set_index_roots(
+        &mut self,
+        roots: Vec<PathBuf>,
+        fallback: Vec<PathBuf>,
+        start: impl Fn(Vec<PathBuf>) -> IndexHandle + 'static,
+    ) {
+        self.index = Some(start(roots.clone()));
+        self.index_roots = roots;
+        self.fallback_roots = fallback;
+        self.index_starter = Some(Box::new(start));
+        self.next_index = None;
+    }
+
+    /// config.toml changed: re-index when the roots differ.
+    fn apply_settings(&mut self, text: &str) -> Vec<String> {
+        let settings = match Settings::from_toml(text) {
+            Ok(s) => s,
+            Err(e) => return vec![e],
+        };
+        let roots = settings.roots_or(&self.fallback_roots);
+        let Some(start) = &self.index_starter else {
+            return Vec::new();
+        };
+        if roots == self.index_roots {
+            return Vec::new();
+        }
+        self.next_index = Some(start(roots.clone()));
+        let names: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+        self.toasts.info(format!(
+            "Indexing {}: search uses the old index until it finishes",
+            names.join(", ")
+        ));
+        self.index_roots = roots;
+        Vec::new()
+    }
+
+    /// Swaps in the new index once its first crawl is done.
+    fn pump_next_index(&mut self) {
+        let Some(next) = &self.next_index else { return };
+        let mut ready = None;
+        while let Some(response) = next.try_recv() {
+            if let Response::Progress {
+                records,
+                done: true,
+            } = response
+            {
+                ready = Some(records);
+            }
+        }
+        let Some(records) = ready else { return };
+        self.index = self.next_index.take();
+        self.index_status = IndexStatus {
+            records,
+            done: true,
+        };
+        self.sizes_for = None;
+        if let Some(index) = &mut self.index {
+            if let Some(search) = &mut self.search {
+                search.refresh(index, true);
+            }
+            if let Some(timeline) = &mut self.timeline {
+                timeline.request(index, today_start());
+            }
+        }
+        self.toasts.info(format!(
+            "Index ready: {}",
+            format_count(records, "item", "items")
+        ));
     }
 
     /// Uses `frecency` (loaded at startup), saving changes to `file`.
@@ -365,6 +454,7 @@ impl FerriteApp {
                 self.visuals_dirty = true;
                 errors
             }
+            "config.toml" => self.apply_settings(text),
             "keys.toml" => {
                 let (keymap, errors) = Keymap::from_toml(text);
                 self.keymap = keymap;
@@ -744,6 +834,7 @@ impl FerriteApp {
     }
 
     fn pump_index(&mut self) {
+        self.pump_next_index();
         let Some(index) = &mut self.index else { return };
         if let Some(dir) = &self.explorer.current.dir
             && self.sizes_for.as_ref() != Some(dir)
@@ -3582,5 +3673,54 @@ mod tests {
         };
         let _ = ctx.run_ui(input, |ui| app.ui(ui));
         pump_until(&mut app, |a| a.toasts.last() == Some("1 line in 1 file"));
+    }
+
+    #[test]
+    fn config_toml_roots_reindex_and_swap_when_done() {
+        let tmp = tree();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        fs::write(first.path().join("first-only.txt"), "1").unwrap();
+        fs::write(second.path().join("second-only.txt"), "2").unwrap();
+        let mut app = app_at(tmp.path());
+        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&started);
+        app.set_index_roots(
+            vec![first.path().to_path_buf()],
+            vec![first.path().to_path_buf()],
+            move |roots| {
+                log.lock().unwrap().push(roots.clone());
+                IndexHandle::start(ferrite_index::crawl::CrawlOptions::new(roots), || {})
+            },
+        );
+        pump_until(&mut app, |a| a.index_status.done);
+
+        app.apply_config("config.toml", "[index]\nroots = []\n");
+        assert_eq!(started.lock().unwrap().len(), 1, "same roots: no restart");
+        let toml = format!(
+            "[index]\nroots = [{:?}]\n",
+            second.path().to_string_lossy().replace('\\', "/")
+        );
+        app.apply_config("config.toml", &toml);
+        assert_eq!(started.lock().unwrap().len(), 2);
+        assert!(app.next_index.is_some() && app.index.is_some());
+        pump_until(&mut app, |a| a.next_index.is_none());
+        assert!(app.toasts.last().unwrap().starts_with("Index ready"));
+
+        app.dispatch(Action::Search);
+        let search = app.search.as_mut().unwrap();
+        search.query = "second-only".into();
+        search.refresh(app.index.as_mut().unwrap(), false);
+        pump_until(&mut app, |a| {
+            a.search
+                .as_ref()
+                .is_some_and(|s| s.results.iter().any(|h| h.name == "second-only.txt"))
+        });
+        app.apply_config("config.toml", "[index]\nroots = 3\n");
+        assert_eq!(
+            started.lock().unwrap().len(),
+            2,
+            "a broken file changes nothing"
+        );
     }
 }
