@@ -11,6 +11,7 @@ use egui::{Context, Key, Modifiers, Order, Rect, Ui, UiBuilder, pos2, vec2};
 use ferrite_core::format::{format_count, format_size, group_thousands};
 
 use crate::actions::Action;
+use crate::checksum_view::{self, ChecksumView};
 use crate::chrome::{self, Mode, Shell};
 use crate::disk_map;
 use crate::explorer::view::{self, ColumnWidths, DropZone};
@@ -34,6 +35,7 @@ use crate::theme;
 use crate::timeline_view::TimelineView;
 use crate::toast::Toasts;
 use crate::workers::{Command, Workers};
+use ferrite_core::checksum::Algo;
 use ferrite_core::config_watch::{ConfigEvent, ConfigWatcher};
 use ferrite_core::dir_watch::DirWatcher;
 use ferrite_core::entry::{SortKey, SortOrder};
@@ -135,6 +137,7 @@ pub struct FerriteApp {
     workspaces_file: Option<PathBuf>,
     prompt: Option<Prompt>,
     workspace_picker: Option<Picker<usize>>,
+    checksum: Option<ChecksumView>,
     /// Slot being renamed while `prompt` is open.
     renaming_workspace: Option<usize>,
     /// The last workspace deleted in the picker, for Ctrl+Z.
@@ -232,6 +235,7 @@ impl FerriteApp {
             workspaces_file: None,
             prompt: None,
             workspace_picker: None,
+            checksum: None,
             renaming_workspace: None,
             deleted_workspace: None,
             sizes_for: None,
@@ -664,6 +668,7 @@ impl FerriteApp {
         self.search_ui(&ctx, ui.max_rect());
         self.jump_ui(&ctx, ui.max_rect());
         self.workspace_ui(&ctx, ui.max_rect());
+        self.checksum_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
         self.toasts.show(&ctx, layout.body);
@@ -909,6 +914,7 @@ impl FerriteApp {
             || self.jump.is_some()
             || self.prompt.is_some()
             || self.workspace_picker.is_some()
+            || self.checksum.is_some()
         {
             return; // they read their own keys while drawing
         }
@@ -1036,6 +1042,14 @@ impl FerriteApp {
             // carry the old name.
             Action::Open if self.file_ops.is_busy() => {}
             Action::Rename => self.start_inline_rename(),
+            Action::Checksum => {
+                let files = self.explorer.target_files();
+                if files.is_empty() {
+                    self.toasts.error("Select a file first");
+                } else {
+                    self.checksum = Some(ChecksumView::new(files, Algo::Sha256));
+                }
+            }
             Action::CommandPalette => self.palette = Some(Picker::new("Type a command…")),
             Action::EditPath => {
                 let start = self.explorer.current.dir.clone().unwrap_or_default();
@@ -2217,6 +2231,14 @@ impl FerriteApp {
             .enumerate()
             .map(|(i, w)| (i + 1, w.name.clone()))
             .collect()
+    }
+
+    fn checksum_ui(&mut self, ctx: &Context, screen: Rect) {
+        if let Some(view) = &mut self.checksum
+            && let checksum_view::Outcome::Close = view.ui(ctx, screen)
+        {
+            self.checksum = None;
+        }
     }
 
     fn workspace_ui(&mut self, ctx: &Context, screen: Rect) {
@@ -3724,5 +3746,70 @@ mod tests {
             2,
             "a broken file changes nothing"
         );
+    }
+
+    #[test]
+    fn checksums_switch_algorithms_and_compare_with_a_pasted_hash() {
+        let tmp = tree();
+        fs::write(tmp.path().join("readme.md"), "abc").unwrap();
+        let mut app = app_at(tmp.path());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut FerriteApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        app.dispatch(Action::First);
+        app.dispatch(Action::Checksum);
+        assert!(app.checksum.is_none(), "folders have no checksum");
+        assert_eq!(app.toasts.last(), Some("Select a file first"));
+
+        app.dispatch(Action::Last); // readme.md
+        app.dispatch(Action::Checksum);
+        let wait = |app: &mut FerriteApp| {
+            let start = Instant::now();
+            while !app.checksum.as_ref().unwrap().finished() {
+                assert!(start.elapsed().as_secs() < 10);
+                frame(app, vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.checksum.as_mut().unwrap().hashes()
+        };
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(wait(&mut app), [Some(Ok(sha.to_owned()))]);
+        assert_eq!(
+            app.checksum.as_ref().unwrap().listing(),
+            format!("{sha}  readme.md\n")
+        );
+
+        frame(&mut app, vec![key(Key::Num3)]);
+        assert_eq!(app.checksum.as_ref().unwrap().algo, Algo::Md5);
+        let md5 = "900150983cd24fb0d6963f7d28e17f72";
+        assert_eq!(wait(&mut app), [Some(Ok(md5.to_owned()))]);
+        frame(
+            &mut app,
+            vec![egui::Event::Paste(format!(
+                "{}  readme.md",
+                md5.to_uppercase()
+            ))],
+        );
+        assert_eq!(app.checksum.as_ref().unwrap().matches(), [0]);
+        frame(&mut app, vec![egui::Event::Paste("nope".into())]);
+        assert!(app.checksum.as_ref().unwrap().matches().is_empty());
+
+        frame(&mut app, vec![key(Key::Escape)]);
+        assert!(app.checksum.is_none());
+        assert_eq!(selected(&app), "readme.md", "Esc only closed the popup");
     }
 }

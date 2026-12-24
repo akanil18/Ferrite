@@ -19,6 +19,9 @@ notify.workspace = true
 crossbeam-channel.workspace = true
 log.workspace = true
 regex.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+blake3.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

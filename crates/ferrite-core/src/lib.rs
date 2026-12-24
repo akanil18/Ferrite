@@ -1,5 +1,6 @@
 //! File operations, undo log, paths, config and frecency. No GUI dependencies.
 
+pub mod checksum;
 pub mod config;
 pub mod config_watch;
 pub mod dir_watch;

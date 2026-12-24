@@ -19,6 +19,10 @@ license = "MIT OR Apache-2.0"
 # eframe 0.35 is the newest release that supports Rust 1.92 (0.38 needs 1.95).
 eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
 egui = "0.35"
+sha2 = "0.11"
+md-5 = "0.11"
+# "pure": no C or assembly build step.
+blake3 = { version = "1.8", features = ["pure"] }
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 crossbeam-channel = "0.5"
 tempfile = "3"

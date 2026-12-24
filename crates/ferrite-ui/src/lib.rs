@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod app;
+pub mod checksum_view;
 pub mod chrome;
 pub mod disk_map;
 pub mod explorer;
