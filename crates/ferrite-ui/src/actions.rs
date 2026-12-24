@@ -339,10 +339,7 @@ impl Action {
     /// False for actions this system can't do (Windows-only shell
     /// features elsewhere): they are left out of the palette and ignored.
     pub fn available(self) -> bool {
-        match self {
-            Action::OpenWith | Action::RunAsAdmin => cfg!(windows),
-            _ => true,
-        }
+        cfg!(windows) || !matches!(self, Action::OpenWith | Action::RunAsAdmin)
     }
 
     pub fn from_id(id: &str) -> Option<Action> {
