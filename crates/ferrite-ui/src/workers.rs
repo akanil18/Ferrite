@@ -131,6 +131,37 @@ pub struct Workers {
     pub options: ListOptions,
 }
 
+/// Saves go through one thread, in the order they were asked for, so an
+/// older save of a file never lands after a newer one (and two writes never
+/// share the temporary file).
+fn save_in_order(path: PathBuf, bytes: Vec<u8>) {
+    type Save = (PathBuf, Vec<u8>);
+    static SAVER: std::sync::OnceLock<Option<Sender<Save>>> = std::sync::OnceLock::new();
+    let saver = SAVER.get_or_init(|| {
+        let (tx, rx) = crossbeam_channel::unbounded::<Save>();
+        std::thread::Builder::new()
+            .name("ferrite-saver".into())
+            .spawn(move || {
+                for (path, bytes) in rx {
+                    if let Err(err) = ferrite_core::config::write_atomic(&path, &bytes) {
+                        log::warn!("could not save {}: {err}", path.display());
+                    }
+                }
+            })
+            .map_err(|err| log::warn!("could not start the saver thread: {err}"))
+            .ok()
+            .map(|_| tx)
+    });
+    match saver {
+        Some(tx) => drop(tx.send((path, bytes))),
+        None => {
+            if let Err(err) = ferrite_core::config::write_atomic(&path, &bytes) {
+                log::warn!("could not save {}: {err}", path.display());
+            }
+        }
+    }
+}
+
 impl Workers {
     /// `waker` is called after every event is sent, e.g. to request a repaint.
     pub fn new(waker: impl Fn() + Send + Sync + 'static) -> Self {
@@ -188,6 +219,10 @@ impl Workers {
         self.next_id += 1;
         let job = self.next_id;
         let token = CancelToken::new();
+        if let Command::WriteFile { path, bytes } = command {
+            save_in_order(path, bytes);
+            return JobHandle::new(job, token);
+        }
         let ctx = JobContext {
             job,
             token: token.clone(),
@@ -252,11 +287,7 @@ impl JobContext {
             Command::RunOps(batch) => self.run_ops(batch),
             #[cfg(test)]
             Command::CrashPreview => panic!("a preview decoder bug"),
-            Command::WriteFile { path, bytes } => {
-                if let Err(err) = ferrite_core::config::write_atomic(&path, &bytes) {
-                    log::warn!("could not save {}: {err}", path.display());
-                }
-            }
+            Command::WriteFile { path, bytes } => save_in_order(path, bytes),
             Command::Transfer {
                 sources,
                 dest,
