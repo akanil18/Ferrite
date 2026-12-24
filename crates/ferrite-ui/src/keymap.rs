@@ -122,6 +122,8 @@ pub struct Binding {
 pub struct Keymap {
     /// Most-modified chords first, so Ctrl+Shift+Z wins over Ctrl+Z.
     bindings: Vec<Binding>,
+    /// `plugin.<id> = [...]` chords, most modifiers first.
+    plugins: Vec<(Chord, String)>,
 }
 
 /// Default bindings, as `(action, chords)`. CLAUDE.md section 5.
@@ -230,7 +232,13 @@ impl Keymap {
             }
         }
         bindings.sort_by_key(|b| std::cmp::Reverse(b.chord.modifier_count()));
-        (Self { bindings }, errors)
+        (
+            Self {
+                bindings,
+                plugins: Vec::new(),
+            },
+            errors,
+        )
     }
 
     /// Default bindings with `overrides` (`action id -> chords`) replacing
@@ -264,22 +272,54 @@ impl Keymap {
             One(String),
             Many(Vec<String>),
         }
+        impl Chords {
+            fn list(self) -> Vec<String> {
+                match self {
+                    Chords::One(c) => vec![c],
+                    Chords::Many(c) => c,
+                }
+            }
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Entry {
+            Chords(Chords),
+            Plugins(BTreeMap<String, Chords>),
+        }
         #[derive(serde::Deserialize)]
         struct KeysFile {
             #[serde(default)]
-            keys: BTreeMap<String, Chords>,
+            keys: BTreeMap<String, Entry>,
         }
         match toml::from_str::<KeysFile>(text) {
             Ok(file) => {
-                let overrides = file
-                    .keys
-                    .into_iter()
-                    .map(|(id, chords)| match chords {
-                        Chords::One(c) => (id, vec![c]),
-                        Chords::Many(c) => (id, c),
-                    })
-                    .collect();
-                Self::with_overrides(&overrides)
+                let mut overrides = BTreeMap::new();
+                let mut plugins = BTreeMap::new();
+                let mut errors = Vec::new();
+                for (id, entry) in file.keys {
+                    match entry {
+                        Entry::Chords(chords) => {
+                            overrides.insert(id, chords.list());
+                        }
+                        Entry::Plugins(table) if id == "plugin" => {
+                            plugins = table.into_iter().map(|(k, c)| (k, c.list())).collect();
+                        }
+                        Entry::Plugins(_) => errors.push(format!("unknown action `{id}`")),
+                    }
+                }
+                let (mut map, mut more) = Self::with_overrides(&overrides);
+                errors.append(&mut more);
+                for (id, chords) in plugins {
+                    for text in chords {
+                        match Chord::parse(&text) {
+                            Ok(chord) => map.plugins.push((chord, id.clone())),
+                            Err(e) => errors.push(format!("plugin.{id}: {e}")),
+                        }
+                    }
+                }
+                map.plugins
+                    .sort_by_key(|(c, _)| std::cmp::Reverse(c.modifier_count()));
+                (map, errors)
             }
             Err(err) => (Self::default(), vec![err.to_string()]),
         }
@@ -291,13 +331,42 @@ impl Keymap {
         let mut out = String::from(
             "# Ferrite key bindings: action = [chords]. Saved changes apply at once.\n\
              # Chords look like \"j\", \"ctrl+k\", \"ctrl+shift+z\", \"space\", \"f2\".\n\
-             # An empty list unbinds an action; a missing one keeps its default.\n\n[keys]\n",
+             # An empty list unbinds an action; a missing one keeps its default.\n\
+             # Plugin commands take chords too: plugin.count_lines = [\"ctrl+alt+c\"]\n\n[keys]\n",
         );
         for (action, chords) in DEFAULT_BINDINGS {
             let list: Vec<String> = chords.iter().map(|c| format!("{c:?}")).collect();
             out.push_str(&format!("{} = [{}]\n", action.id(), list.join(", ")));
         }
         out
+    }
+
+    /// Plugin command ids that have chords.
+    pub fn plugin_ids(&self) -> impl Iterator<Item = &str> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.plugins
+            .iter()
+            .map(|(_, id)| id.as_str())
+            .filter(move |id| seen.insert(*id))
+    }
+
+    /// The simplest chord bound to plugin command `id`.
+    pub fn plugin_shortcut(&self, id: &str) -> Option<Chord> {
+        self.plugins
+            .iter()
+            .filter(|(_, p)| p == id)
+            .map(|(c, _)| *c)
+            .min_by_key(Chord::modifier_count)
+    }
+
+    /// Consumes pressed plugin chords; returns the command ids to run.
+    pub fn take_plugin_commands(&self, input: &mut InputState) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (chord, id) in &self.plugins {
+            let presses = input.count_and_consume_key(chord.modifiers, chord.key);
+            ids.extend(std::iter::repeat_n(id.clone(), presses));
+        }
+        ids
     }
 
     pub fn bindings(&self) -> &[Binding] {
@@ -368,6 +437,35 @@ mod tests {
         );
         let (_, errors) = Keymap::from_toml("keys = 3");
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn plugin_commands_take_chords() {
+        let (map, errors) = Keymap::from_toml(
+            "[keys]\nplugin.count_lines = [\"ctrl+alt+c\", \"g\"]\nplugin.home = \"ctrl+alt+h\"\n\
+             plugin.bad = [\"hyper+x\"]\nsearch = \"ctrl+f\"\nnope = { a = \"x\" }\n",
+        );
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with("plugin.bad")));
+        assert_eq!(map.plugin_shortcut("count_lines").unwrap().label(), "G");
+        assert_eq!(map.plugin_shortcut("home").unwrap().label(), "Ctrl+Alt+H");
+        assert!(map.plugin_shortcut("nope").is_none());
+        assert_eq!(
+            map.plugin_ids().collect::<Vec<_>>(),
+            ["count_lines", "home"]
+        );
+        assert!(map.shortcut(Action::Search).is_some());
+
+        let mut input = egui::InputState::default();
+        input.events = vec![egui::Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::ALT,
+        }];
+        assert_eq!(map.take_plugin_commands(&mut input), ["count_lines"]);
+        assert!(input.events.is_empty());
     }
 
     #[test]

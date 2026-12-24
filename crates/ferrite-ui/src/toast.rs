@@ -10,6 +10,7 @@ const FADE: f64 = 0.25;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
+    Warning,
     Error,
 }
 
@@ -28,6 +29,11 @@ pub struct Toasts {
 impl Toasts {
     pub fn info(&mut self, text: impl Into<String>) {
         self.push(text.into(), ToastKind::Info);
+    }
+
+    /// Something worth knowing that may sort itself out (amber).
+    pub fn warn(&mut self, text: impl Into<String>) {
+        self.push(text.into(), ToastKind::Warning);
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
@@ -80,6 +86,7 @@ impl Toasts {
             let rect = Rect::from_min_size(pos2(area.center().x - size.x / 2.0, y - size.y), size);
             let accent = match t.kind {
                 ToastKind::Info => theme::ember(),
+                ToastKind::Warning => theme::git_modified(),
                 ToastKind::Error => theme::peach(),
             };
             painter.rect_filled(

@@ -143,6 +143,8 @@ pub struct FerriteApp {
     git_checked_at: f64,
     plugins: Option<PluginHost>,
     pub plugin_commands: Vec<PluginCommand>,
+    /// The plugin host has reported its commands at least once.
+    plugins_loaded: bool,
     config: Option<ConfigWatcher>,
     /// Follows the folders on screen, so changes made elsewhere show up.
     dir_watch: Option<DirWatcher>,
@@ -225,6 +227,7 @@ impl FerriteApp {
             git_checked_at: 0.0,
             plugins: None,
             plugin_commands: Vec::new(),
+            plugins_loaded: false,
             config: None,
             dir_watch: DirWatcher::start(workers.waker()).ok(),
             launcher: Launcher::new(workers.waker()),
@@ -365,6 +368,7 @@ impl FerriteApp {
             "keys.toml" => {
                 let (keymap, errors) = Keymap::from_toml(text);
                 self.keymap = keymap;
+                self.warn_unknown_plugin_keys();
                 errors
             }
             _ => return,
@@ -407,6 +411,8 @@ impl FerriteApp {
                 HostEvent::Loaded(catalog) => {
                     let reload = !self.plugin_commands.is_empty();
                     self.plugin_commands = catalog.commands;
+                    self.plugins_loaded = true;
+                    self.warn_unknown_plugin_keys();
                     if let Some(first) = catalog.errors.first() {
                         self.toasts.error(format!("Plugin error: {first}"));
                     } else if reload {
@@ -423,6 +429,26 @@ impl FerriteApp {
                     Err(err) => self.toasts.error(format!("Plugin command failed: {err}")),
                 },
             }
+        }
+    }
+
+    /// keys.toml may name plugin commands that don't exist (yet): a
+    /// warning, not an error, as plugins load after the keys.
+    fn warn_unknown_plugin_keys(&mut self) {
+        if !self.plugins_loaded {
+            return;
+        }
+        let unknown: Vec<String> = self
+            .keymap
+            .plugin_ids()
+            .filter(|id| !self.plugin_commands.iter().any(|c| c.id == *id))
+            .map(|id| format!("plugin.{id}"))
+            .collect();
+        if !unknown.is_empty() {
+            self.toasts.warn(format!(
+                "keys.toml: no plugin command for {}",
+                unknown.join(", ")
+            ));
         }
     }
 
@@ -849,8 +875,12 @@ impl FerriteApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        let commands = ctx.input_mut(|i| self.keymap.take_plugin_commands(i));
+        for id in &commands {
+            self.run_plugin(id);
+        }
         let actions = ctx.input_mut(|i| self.keymap.take_actions(i));
-        if !actions.is_empty() {
+        if !actions.is_empty() || !commands.is_empty() {
             // The key that opened a text popup ("/", "z") must not be typed
             // into it.
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
@@ -1547,7 +1577,11 @@ impl FerriteApp {
         let keymap = &self.keymap;
         let detail = |entry: &PaletteEntry| match entry {
             PaletteEntry::Action(a) => palette::shortcut_label(keymap, a),
-            PaletteEntry::Plugin(_) => Some("plugin".to_owned()),
+            PaletteEntry::Plugin(id) => Some(
+                keymap
+                    .plugin_shortcut(id)
+                    .map_or_else(|| "plugin".to_owned(), |c| c.label()),
+            ),
         };
         match picker.ui(ctx, screen, &items, detail) {
             PickerOutcome::Open => {}
@@ -3505,5 +3539,48 @@ mod tests {
                 .and_then(|p| p.content.as_deref())
                 .is_some_and(|c| matches!(c, ferrite_preview::Preview::Code { language, .. } if language == "Table"))
         });
+    }
+
+    #[test]
+    fn keys_toml_binds_plugin_commands() {
+        let tmp = tree();
+        let plugins = tempfile::tempdir().unwrap();
+        fs::write(
+            plugins.path().join("example.lua"),
+            include_str!("../../../assets/plugins/example.lua"),
+        )
+        .unwrap();
+        let mut app = app_at(tmp.path());
+        app.apply_config(
+            "keys.toml",
+            "[keys]\nplugin.count_lines = \"ctrl+alt+c\"\nplugin.later = \"ctrl+alt+l\"\n",
+        );
+        assert!(
+            app.toasts.last().is_none(),
+            "no warning before plugins load"
+        );
+        app.set_plugins(PluginHost::start(plugins.path().to_path_buf(), || {}));
+        pump_until(&mut app, |a| !a.plugin_commands.is_empty());
+        assert_eq!(
+            app.toasts.last(),
+            Some("keys.toml: no plugin command for plugin.later")
+        );
+
+        app.explorer.perform(Action::Last); // readme.md
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+            events: vec![egui::Event::Key {
+                key: Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND | Modifiers::ALT,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        pump_until(&mut app, |a| a.toasts.last() == Some("1 line in 1 file"));
     }
 }
