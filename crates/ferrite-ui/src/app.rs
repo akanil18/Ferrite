@@ -2538,6 +2538,7 @@ impl FerriteApp {
         };
         self.shell.path_editing = self.path_edit.is_some();
         self.shell.path_extra = self.explorer.git.as_ref().and_then(|g| g.summary());
+        self.shell.path_extra_dim = self.explorer.git.as_ref().and_then(|g| g.guessed());
         self.shell.busy = self.explorer.is_busy() || self.file_ops.is_busy();
 
         let (chosen, chosen_bytes) = self.explorer.chosen_summary();

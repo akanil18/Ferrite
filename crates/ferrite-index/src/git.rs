@@ -41,6 +41,9 @@ pub struct RepoStatus {
     pub branch: Option<String>,
     pub ahead: usize,
     pub behind: usize,
+    /// Set when the branch has no upstream and the counts compare against
+    /// this guess instead (`origin/<branch>` or the remote's default).
+    pub base: Option<String>,
     /// Repo-relative paths (`/`-separated) of changed files.
     files: HashMap<String, Badge>,
     /// Folders containing changes, with the strongest badge inside.
@@ -127,16 +130,37 @@ impl RepoStatus {
         }
     }
 
-    /// For the path bar: `main ↑2 ↓1`.
+    /// For the path bar: `main ↑2 ↓1`. Counts against a guessed base are
+    /// left out here and come from [`Self::guessed`].
     pub fn summary(&self) -> Option<String> {
         let mut text = self.branch.clone()?;
+        if self.base.is_none() {
+            text.push_str(&self.counts());
+        }
+        Some(text)
+    }
+
+    /// Drawn dimmed next to the branch: `↑3 vs origin/main`.
+    pub fn guessed(&self) -> Option<String> {
+        let base = self.base.as_ref()?;
+        let counts = self.counts();
+        let counts = counts.trim_start();
+        Some(if counts.is_empty() {
+            format!("vs {base}")
+        } else {
+            format!("{counts} vs {base}")
+        })
+    }
+
+    fn counts(&self) -> String {
+        let mut text = String::new();
         if self.ahead > 0 {
             text.push_str(&format!(" ↑{}", self.ahead));
         }
         if self.behind > 0 {
             text.push_str(&format!(" ↓{}", self.behind));
         }
-        Some(text)
+        text
     }
 
     pub fn change_count(&self) -> usize {
@@ -163,7 +187,7 @@ pub fn status(dir: &Path, interrupt: Arc<AtomicBool>) -> Result<Option<RepoStatu
         .status(gix::progress::Discard)
         .map_err(|e| e.to_string())?
         .untracked_files(gix::status::UntrackedFiles::Collapsed)
-        .index_worktree_submodules(None)
+        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
         .dirwalk_options(|o| o.emit_ignored(Some(gix::dir::walk::EmissionMode::CollapseDirectory)))
         .should_interrupt_owned(interrupt);
     let iter = platform
@@ -177,9 +201,10 @@ pub fn status(dir: &Path, interrupt: Arc<AtomicBool>) -> Result<Option<RepoStatu
     }
     let mut status = RepoStatus::new(workdir, changes);
     status.branch = branch(&repo);
-    if let Some((ahead, behind)) = ahead_behind(&repo) {
+    if let Some((ahead, behind, base)) = ahead_behind(&repo) {
         status.ahead = ahead;
         status.behind = behind;
+        status.base = base;
     }
     Ok(Some(status))
 }
@@ -223,19 +248,27 @@ fn branch(repo: &gix::Repository) -> Option<String> {
     }
 }
 
-/// Commits on HEAD not on its upstream, and the other way round.
-fn ahead_behind(repo: &gix::Repository) -> Option<(usize, usize)> {
+/// Commits on HEAD not on its upstream, and the other way round. Without an
+/// upstream, compares against `origin/<branch>` or the remote's default
+/// branch and names that guess.
+fn ahead_behind(repo: &gix::Repository) -> Option<(usize, usize, Option<String>)> {
     let head_name = repo.head_name().ok().flatten()?;
-    let upstream = repo
-        .branch_remote_tracking_ref_name(head_name.as_ref(), gix::remote::Direction::Fetch)?
-        .ok()?;
     let local = repo.head_id().ok()?.detach();
-    let remote = repo
-        .find_reference(upstream.as_ref())
-        .ok()?
-        .into_fully_peeled_id()
-        .ok()?
-        .detach();
+    let peel = |name: &str| {
+        repo.find_reference(name)
+            .ok()?
+            .into_fully_peeled_id()
+            .ok()
+            .map(|id| id.detach())
+    };
+    let upstream = repo
+        .branch_remote_tracking_ref_name(head_name.as_ref(), gix::remote::Direction::Fetch)
+        .and_then(Result::ok)
+        .and_then(|name| peel(&name.to_string()));
+    let (remote, base) = match upstream {
+        Some(id) => (id, None),
+        None => guess_base(repo, &head_name.shorten().to_string(), &peel)?,
+    };
     let count = |from: gix::ObjectId, hide: gix::ObjectId| {
         repo.rev_walk([from])
             .with_hidden([hide])
@@ -243,7 +276,33 @@ fn ahead_behind(repo: &gix::Repository) -> Option<(usize, usize)> {
             .map(|walk| walk.filter_map(Result::ok).count())
             .ok()
     };
-    Some((count(local, remote)?, count(remote, local)?))
+    Some((count(local, remote)?, count(remote, local)?, base))
+}
+
+/// The first of `origin/<branch>`, `origin/HEAD`, `origin/main`,
+/// `origin/master` that exists.
+fn guess_base(
+    repo: &gix::Repository,
+    branch: &str,
+    peel: &dyn Fn(&str) -> Option<gix::ObjectId>,
+) -> Option<(gix::ObjectId, Option<String>)> {
+    let default = repo
+        .find_reference("refs/remotes/origin/HEAD")
+        .ok()
+        .and_then(|r| match r.target() {
+            gix::refs::TargetRef::Symbolic(name) => Some(name.shorten().to_string()),
+            gix::refs::TargetRef::Object(_) => None,
+        });
+    let candidates = [
+        Some(format!("origin/{branch}")),
+        default,
+        Some("origin/main".to_owned()),
+        Some("origin/master".to_owned()),
+    ];
+    candidates.into_iter().flatten().find_map(|short| {
+        let id = peel(&format!("refs/remotes/{short}"))?;
+        Some((id, Some(short)))
+    })
 }
 
 #[cfg(test)]
@@ -292,6 +351,13 @@ mod tests {
         s.ahead = 2;
         s.behind = 1;
         assert_eq!(s.summary().unwrap(), "main ↑2 ↓1");
+        assert_eq!(s.guessed(), None);
+        s.base = Some("origin/main".into());
+        assert_eq!(s.summary().unwrap(), "main");
+        assert_eq!(s.guessed().unwrap(), "↑2 ↓1 vs origin/main");
+        s.ahead = 0;
+        s.behind = 0;
+        assert_eq!(s.guessed().unwrap(), "vs origin/main");
     }
 
     /// A real repository, made with the `git` command line (skipped when
@@ -338,5 +404,56 @@ mod tests {
 
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(status(outside.path(), Arc::default()).unwrap(), None);
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "protocol.file.allow=always"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// A branch never pushed counts against `origin/main`, and a dirty
+    /// submodule marks its folder.
+    #[test]
+    fn guesses_a_base_and_reads_submodules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        if !git_in(&sub, &["init", "-q", "-b", "main"]) {
+            eprintln!("git not available; skipping");
+            return;
+        }
+        std::fs::write(sub.join("s.txt"), "s").unwrap();
+        assert!(git_in(&sub, &["add", "."]));
+        assert!(git_in(&sub, &["commit", "-q", "-m", "s"]));
+
+        assert!(git_in(&dir, &["init", "-q", "-b", "main"]));
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        assert!(git_in(&dir, &["add", "."]));
+        assert!(git_in(&dir, &["commit", "-q", "-m", "one"]));
+        assert!(git_in(
+            &dir,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"]
+        ));
+        assert!(git_in(&dir, &["checkout", "-q", "-b", "feature"]));
+        let url = sub.to_string_lossy().replace('\\', "/");
+        assert!(git_in(&dir, &["submodule", "add", "-q", &url, "libs/sub"]));
+        assert!(git_in(&dir, &["commit", "-q", "-m", "two"]));
+
+        let s = status(&dir, Arc::default()).unwrap().unwrap();
+        assert_eq!(s.summary().as_deref(), Some("feature"));
+        assert_eq!(s.guessed().as_deref(), Some("↑1 vs origin/main"));
+        assert_eq!(s.badge(&dir.join("libs/sub")), None);
+
+        std::fs::write(dir.join("libs/sub/s.txt"), "changed").unwrap();
+        let s = status(&dir, Arc::default()).unwrap().unwrap();
+        assert_eq!(s.badge(&dir.join("libs/sub")), Some(Badge::Modified));
+        assert_eq!(s.badge(&dir.join("libs")), Some(Badge::Modified));
     }
 }

@@ -50,6 +50,8 @@ pub struct Shell {
     pub path_editing: bool,
     /// Right side of the path bar (git branch, ahead/behind).
     pub path_extra: Option<String>,
+    /// Dimmed text after `path_extra`: counts against a guessed base.
+    pub path_extra_dim: Option<String>,
 }
 
 /// Where things went, from [`begin`]; pass it to [`end`].
@@ -318,12 +320,24 @@ fn window_button(ui: &mut Ui, rect: Rect, kind: WindowButton) -> bool {
 /// bar rect and whether it was clicked.
 fn path_bar(ui: &mut Ui, shell: &Shell) -> (Rect, bool) {
     let bar = ui.max_rect();
+    let mut right = bar.right() - theme::BAR_PADDING_X;
+    let font = theme::mono_font(theme::STATUS_FONT_SIZE);
+    if let Some(dim) = &shell.path_extra_dim {
+        let r = ui.painter().text(
+            pos2(right, bar.center().y),
+            Align2::RIGHT_CENTER,
+            dim,
+            font.clone(),
+            theme::text_dim(),
+        );
+        right = r.left() - 8.0;
+    }
     if let Some(extra) = &shell.path_extra {
         ui.painter().text(
-            pos2(bar.right() - theme::BAR_PADDING_X, bar.center().y),
+            pos2(right, bar.center().y),
             Align2::RIGHT_CENTER,
             extra,
-            theme::mono_font(theme::STATUS_FONT_SIZE),
+            font,
             theme::success(),
         );
     }
@@ -481,7 +495,8 @@ mod tests {
             mode: Mode::Visual,
             status: "3 items".into(),
             busy: true,
-            path_extra: Some("main ↑1".into()),
+            path_extra: Some("main".into()),
+            path_extra_dim: Some("↑1 vs origin/main".into()),
             ..Default::default()
         };
         let input = egui::RawInput {
