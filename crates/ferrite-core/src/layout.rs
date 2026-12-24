@@ -18,6 +18,28 @@ pub enum Axis {
 /// `[x, y, width, height]`.
 pub type Area = [f32; 4];
 
+/// The draggable gap of one split (see [`Node::dividers`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Divider {
+    pub path: Vec<bool>,
+    pub axis: Axis,
+    pub gap: Area,
+    pub span: Area,
+}
+
+impl Divider {
+    /// The ratio that puts the gap's middle at `pos` (x or y by axis).
+    pub fn ratio_at(&self, pos: f32, gap: f32) -> f32 {
+        let [x, y, w, h] = self.span;
+        let (start, len) = match self.axis {
+            Axis::Vertical => (x, w),
+            Axis::Horizontal => (y, h),
+        };
+        let usable = (len - gap).max(1.0);
+        ((pos - start - gap / 2.0) / usable).clamp(0.1, 0.9)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Node<T> {
@@ -138,6 +160,78 @@ impl<T: Clone + PartialEq> Node<T> {
         }
     }
 
+    /// The gap between each split's two sides, for dragging: the split's
+    /// path (false = first, true = second at each level), its axis, the
+    /// gap's area and the whole split's area.
+    pub fn dividers(&self, area: Area, gap: f32) -> Vec<Divider> {
+        let mut out = Vec::new();
+        self.collect_dividers(area, gap, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn collect_dividers(
+        &self,
+        [x, y, w, h]: Area,
+        gap: f32,
+        path: &mut Vec<bool>,
+        out: &mut Vec<Divider>,
+    ) {
+        let Node::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return;
+        };
+        let ratio = ratio.clamp(0.1, 0.9);
+        let (gap_area, a, b) = match axis {
+            Axis::Vertical => {
+                let a = ((w - gap) * ratio).max(0.0);
+                (
+                    [x + a, y, gap, h],
+                    [x, y, a, h],
+                    [x + a + gap, y, (w - a - gap).max(0.0), h],
+                )
+            }
+            Axis::Horizontal => {
+                let a = ((h - gap) * ratio).max(0.0);
+                (
+                    [x, y + a, w, gap],
+                    [x, y, w, a],
+                    [x, y + a + gap, w, (h - a - gap).max(0.0)],
+                )
+            }
+        };
+        out.push(Divider {
+            path: path.clone(),
+            axis: *axis,
+            gap: gap_area,
+            span: [x, y, w, h],
+        });
+        path.push(false);
+        first.collect_dividers(a, gap, path, out);
+        path.pop();
+        path.push(true);
+        second.collect_dividers(b, gap, path, out);
+        path.pop();
+    }
+
+    /// Sets the ratio of the split at `path` (clamped to 0.1–0.9).
+    pub fn set_ratio(&mut self, path: &[bool], value: f32) -> bool {
+        match (self, path.split_first()) {
+            (Node::Split { ratio, .. }, None) => {
+                *ratio = value.clamp(0.1, 0.9);
+                true
+            }
+            (Node::Split { first, second, .. }, Some((&side, rest))) => {
+                if side { second } else { first }.set_ratio(rest, value)
+            }
+            (Node::Leaf { .. }, _) => false,
+        }
+    }
+
     /// The same tree with every leaf mapped (pane ids ↔ saved paths).
     pub fn map<U>(&self, f: &mut impl FnMut(&T) -> U) -> Node<U> {
         match self {
@@ -194,5 +288,30 @@ mod tests {
         let named = root.map(&mut |id| format!("/p{id}"));
         assert_eq!(named.leaves(), vec!["/p1".to_owned(), "/p2".to_owned()]);
         assert!(named.contains(&"/p2".to_owned()));
+    }
+
+    #[test]
+    fn dividers_hit_and_drag_ratios() {
+        let mut root = Node::leaf(1);
+        root.split(&1, Axis::Vertical, 2);
+        root.split(&2, Axis::Horizontal, 3);
+        let ds = root.dividers([0.0, 0.0, 210.0, 110.0], 10.0);
+        assert_eq!(ds.len(), 2);
+        assert_eq!(ds[0].path, Vec::<bool>::new());
+        assert_eq!(ds[0].gap, [100.0, 0.0, 10.0, 110.0]);
+        assert_eq!(ds[1].path, [true]);
+        assert_eq!(ds[1].axis, Axis::Horizontal);
+        assert_eq!(ds[1].gap, [110.0, 50.0, 100.0, 10.0]);
+
+        let r = ds[0].ratio_at(55.0, 10.0);
+        assert!((r - 0.25).abs() < 1e-6, "{r}");
+        assert_eq!(ds[0].ratio_at(-50.0, 10.0), 0.1);
+        assert_eq!(ds[0].ratio_at(500.0, 10.0), 0.9);
+        assert!(root.set_ratio(&ds[0].path, r));
+        assert!(root.set_ratio(&[true], 0.95));
+        let placed = root.layout([0.0, 0.0, 210.0, 110.0], 10.0);
+        assert_eq!(placed[0], (1, [0.0, 0.0, 50.0, 110.0]));
+        assert_eq!(placed[1].1[3], 90.0, "clamped to 0.9");
+        assert!(!root.set_ratio(&[false, true], 0.5), "no split there");
     }
 }

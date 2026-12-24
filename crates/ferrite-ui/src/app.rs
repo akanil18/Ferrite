@@ -1975,10 +1975,57 @@ impl FerriteApp {
             }
         }
         self.zones = zones;
+        if multi {
+            self.pane_dividers(ui, area, gap);
+        }
         if let Some(id) = clicked {
             self.focus_pane(id);
         }
         active
+    }
+
+    /// Dragging the gap between panes changes their split ratio.
+    fn pane_dividers(&mut self, ui: &mut Ui, area: Rect, gap: f32) {
+        let tab = self.active_tab;
+        let dividers = self.tabs[tab]
+            .root
+            .dividers([area.left(), area.top(), area.width(), area.height()], gap);
+        let mut changed = None;
+        for d in dividers {
+            let [x, y, w, h] = d.gap;
+            let gap_rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
+            let id = egui::Id::new(("ferrite_pane_divider", tab, &d.path));
+            let response = ui.interact(gap_rect.expand(3.0), id, egui::Sense::drag());
+            let vertical = d.axis == Axis::Vertical;
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(if vertical {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                });
+                let color = if response.dragged() {
+                    theme::ember()
+                } else {
+                    theme::with_opacity(theme::ember(), 0.5)
+                };
+                let c = gap_rect.center();
+                let line = if vertical {
+                    Rect::from_center_size(c, vec2(2.0, h - 16.0))
+                } else {
+                    Rect::from_center_size(c, vec2(w - 16.0, 2.0))
+                };
+                ui.painter().rect_filled(line, 1.0, color);
+            }
+            if response.dragged()
+                && let Some(p) = response.interact_pointer_pos()
+            {
+                let at = if vertical { p.x } else { p.y };
+                changed = Some((d.path.clone(), d.ratio_at(at, gap)));
+            }
+        }
+        if let Some((path, ratio)) = changed {
+            self.tabs[tab].root.set_ratio(&path, ratio);
+        }
     }
 
     /// Makes `pane` of tab `tab` the focused explorer.
@@ -3983,5 +4030,57 @@ mod tests {
         app.dispatch(Action::Tag);
         frame(&mut app, vec![egui::Event::Text("x".into())]);
         assert!(app.tags.is_empty());
+    }
+
+    #[test]
+    fn dragging_the_pane_gap_resizes_the_split() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::SplitVertical);
+        app.settle();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut FerriteApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        let ratio = |app: &FerriteApp| match &app.tabs[app.active_tab].root {
+            Node::Split { ratio, .. } => *ratio,
+            Node::Leaf { .. } => panic!("not split"),
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let pane_rects: Vec<Rect> = app
+            .zones
+            .iter()
+            .map(|(_, z)| z.iter().map(|d| d.rect).reduce(|a, b| a.union(b)).unwrap())
+            .collect();
+        assert_eq!(pane_rects.len(), 2);
+        let gap_x = (pane_rects[0].right() + pane_rects[1].left()) / 2.0;
+        let y = pane_rects[0].center().y;
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(pos2(gap_x, y))]);
+        frame(&mut app, vec![button(pos2(gap_x, y), true)]);
+        for step in 1..=10 {
+            let x = gap_x - 30.0 * step as f32;
+            frame(&mut app, vec![egui::Event::PointerMoved(pos2(x, y))]);
+        }
+        frame(&mut app, vec![button(pos2(gap_x - 300.0, y), false)]);
+        let r = ratio(&app);
+        assert!((0.1..0.4).contains(&r), "{r}");
+        let saved = app.snapshot("w");
+        assert!(
+            matches!(saved.tabs[0].panes, Node::Split { ratio, .. } if (ratio - r).abs() < 1e-6),
+            "workspaces keep the ratio"
+        );
     }
 }
