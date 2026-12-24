@@ -158,6 +158,7 @@ pub struct FerriteApp {
     sizes_for: Option<PathBuf>,
     size_bars: bool,
     disk_map_active: bool,
+    disk_types: disk_map::Types,
     /// When git status was last refreshed (app time, seconds).
     git_checked_at: f64,
     plugins: Option<PluginHost>,
@@ -260,6 +261,7 @@ impl FerriteApp {
             sizes_for: None,
             size_bars: true,
             disk_map_active: false,
+            disk_types: disk_map::Types::default(),
             git_checked_at: 0.0,
             plugins: None,
             plugin_commands: Vec::new(),
@@ -746,7 +748,8 @@ impl FerriteApp {
             }
         } else if self.disk_map_active {
             let index_on = self.index.is_some();
-            match disk_map::show(&mut body, panes_rect, &self.explorer, index_on) {
+            let types = &mut self.disk_types;
+            match disk_map::show(&mut body, panes_rect, &self.explorer, index_on, types) {
                 disk_map::Outcome::None => {}
                 disk_map::Outcome::Open(dir) => self.explorer.navigate_to(dir, None),
                 disk_map::Outcome::Reveal(path) => {
@@ -951,6 +954,11 @@ impl FerriteApp {
             index.sizes(dir);
             self.sizes_for = Some(dir.clone());
         }
+        if self.disk_map_active
+            && let Some(dir) = &self.explorer.current.dir
+        {
+            self.disk_types.refresh(index, dir);
+        }
         while let Some(response) = index.try_recv() {
             match response {
                 Response::Progress { records, done } => {
@@ -965,6 +973,7 @@ impl FerriteApp {
                     if done {
                         // Files changed (or the crawl finished): sizes are stale.
                         self.sizes_for = None;
+                        self.disk_types.stale = true;
                     }
                 }
                 Response::Search {
@@ -982,6 +991,12 @@ impl FerriteApp {
                         timeline.receive(id, files);
                     }
                 }
+                Response::Types {
+                    id,
+                    dir,
+                    types,
+                    covered,
+                } => self.disk_types.receive(id, dir, types, covered),
                 Response::Largest {
                     id, files, walked, ..
                 } => {
@@ -1385,6 +1400,7 @@ impl FerriteApp {
                 self.set_sort(order.choose(order.key));
             }
             Action::JumpToMark => self.pending = Some(Pending::JumpToMark),
+            Action::Cancel if self.disk_map_active && self.disk_types.clear_highlight() => {}
             Action::Cancel => {
                 self.explorer.select_none();
                 self.filtering = None;
@@ -2844,7 +2860,7 @@ impl FerriteApp {
         self.shell.status = if let (true, Some(t)) = (self.timeline_active, &self.timeline) {
             t.status()
         } else if self.disk_map_active {
-            "Disk map   ·   click a folder to zoom in   ·   h up   ·   Esc closes".to_owned()
+            "Disk map   ·   click a folder to zoom in   ·   click a file type to highlight it   ·   h up   ·   Esc closes".to_owned()
         } else if self.rename.is_some() {
             "Bulk rename   ·   :w or Ctrl+S applies   ·   Esc, :q cancels".to_owned()
         } else if self.file_ops.is_busy() {
@@ -4107,6 +4123,22 @@ mod tests {
         assert_eq!(blocks[0].name, "beta");
         app.dispatch(Action::ToggleSizeBars);
         assert!(!app.explorer.size_bars);
+
+        // The type panel totals the folder per extension.
+        pump_until(&mut app, |a| !a.disk_types.totals.is_empty());
+        let keys: Vec<_> = app
+            .disk_types
+            .totals
+            .iter()
+            .map(|t| (t.key.as_str(), t.size))
+            .collect();
+        assert_eq!(keys, [("bin", 2000), ("pdf", 3), ("md", 2)]);
+        frames(&mut app, 1);
+        app.disk_types.highlight = Some("bin".into());
+        frames(&mut app, 1);
+        app.dispatch(Action::Cancel);
+        assert!(app.disk_map_active, "Esc first clears the highlight");
+        assert!(app.disk_types.highlight.is_none());
         app.dispatch(Action::Cancel);
         assert!(!app.disk_map_active);
         frames(&mut app, 1);

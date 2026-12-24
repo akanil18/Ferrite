@@ -291,6 +291,21 @@ pub fn disk_block(share: f32) -> Color32 {
         SIZE_BAR_OPACITY + (SIZE_BAR_DISK_OPACITY - SIZE_BAR_OPACITY) * t,
     )
 }
+/// Color of the `i`th file type in the disk map's type list (dim after
+/// the palette runs out).
+pub fn type_color(i: usize) -> Color32 {
+    let colors = [
+        ember(),
+        teal(),
+        folder(),
+        file(),
+        peach(),
+        success(),
+        git_modified(),
+        selection(),
+    ];
+    colors.get(i).copied().unwrap_or_else(text_dim)
+}
 /// Divider lines: white at 6–8%.
 pub const DIVIDER_OPACITY: f32 = 0.07;
 /// Selection pill in a column that does not have focus (the parent column).

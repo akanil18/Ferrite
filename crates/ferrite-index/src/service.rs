@@ -32,6 +32,8 @@ pub enum Request {
     Recent { id: u64, since: i64, limit: usize },
     /// Sizes of a folder's children; a newer request cancels an older one.
     Sizes { id: u64, dir: PathBuf },
+    /// Bytes and files per extension under `dir`.
+    Types { id: u64, dir: PathBuf },
     /// The biggest files under `dir` passing `query` (text and filters).
     Largest {
         id: u64,
@@ -78,6 +80,13 @@ pub enum Response {
     Sizes {
         id: u64,
         sizes: DirSizes,
+    },
+    Types {
+        id: u64,
+        dir: PathBuf,
+        types: Vec<sizes::TypeTotal>,
+        /// `dir` is inside the indexed roots (otherwise `types` is empty).
+        covered: bool,
     },
     Largest {
         id: u64,
@@ -183,6 +192,18 @@ impl IndexHandle {
             next_id: 0,
             stop,
         }
+    }
+
+    /// Asks for totals per file type under `dir` (answered as
+    /// [`Response::Types`]).
+    pub fn types(&mut self, dir: &Path) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        let _ = self.tx.send(Request::Types {
+            id,
+            dir: dir.to_path_buf(),
+        });
+        id
     }
 
     /// Asks for the `limit` biggest files under `dir` (answered as
@@ -526,6 +547,20 @@ impl Service {
                 self.send(Response::Recent { id, files });
             }
             Request::Sizes { id, dir } => self.sizes(id, dir),
+            Request::Types { id, dir } => {
+                let covered = !self.options.is_skipped(&dir.join("x"));
+                let types = if covered {
+                    sizes::by_extension(&dir, self.index.records())
+                } else {
+                    Vec::new()
+                };
+                self.send(Response::Types {
+                    id,
+                    dir,
+                    types,
+                    covered,
+                });
+            }
             Request::Largest {
                 id,
                 dir,
@@ -950,6 +985,20 @@ mod tests {
         );
         let (names, _) = largest(&mut handle, tmp.path(), "ext:txt");
         assert_eq!(names, [("b.txt".into(), 100), ("top.txt".into(), 3)]);
+
+        let id = handle.types(tmp.path());
+        let Response::Types { types, covered, .. } = wait_for(
+            &handle,
+            |r| matches!(r, Response::Types { id: i, .. } if *i == id),
+        ) else {
+            unreachable!()
+        };
+        assert!(covered);
+        let keys: Vec<_> = types
+            .iter()
+            .map(|t| (t.key.as_str(), t.size, t.files))
+            .collect();
+        assert_eq!(keys, [("bin", 400, 1), ("txt", 103, 2)]);
 
         // Outside the indexed roots, the folder is walked.
         let other = tempfile::tempdir().unwrap();

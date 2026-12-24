@@ -1,12 +1,16 @@
 //! Disk map: a squarified treemap of the current folder. Each block is a
 //! child, sized by how much it holds; click a folder to zoom in. It follows
 //! the explorer, so it updates when sizes are recomputed after changes.
+//! A side panel totals the folder by file type; clicking a type highlights
+//! its files in the map.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Rect, Sense, Stroke, Ui, pos2, vec2};
 use ferrite_core::format::{format_count, format_size};
 use ferrite_core::treemap::squarify;
+use ferrite_index::service::IndexHandle;
+use ferrite_index::sizes::{self, TypeTotal};
 
 use crate::explorer::Explorer;
 use crate::explorer::view::{paint_file, paint_folder, single_line};
@@ -16,6 +20,88 @@ use crate::theme;
 const MAX_BLOCKS: usize = 80;
 const HEADER: f32 = 44.0;
 const PAD: f32 = 12.0;
+/// The type panel's width, shown when the map is wide enough.
+const PANEL: f32 = 300.0;
+const TYPE_ROW: f32 = 30.0;
+/// Types listed before "N more".
+const MAX_TYPES: usize = 40;
+
+/// The type panel's data and choices.
+#[derive(Default)]
+pub struct Types {
+    /// Totals per extension for `dir`.
+    pub dir: Option<PathBuf>,
+    pub totals: Vec<TypeTotal>,
+    /// `dir` is inside the index (otherwise there are no totals).
+    pub covered: bool,
+    /// Group by category instead of extension.
+    pub by_category: bool,
+    /// The highlighted extension or category.
+    pub highlight: Option<String>,
+    waiting: Option<u64>,
+    /// The index changed since `totals` were computed.
+    pub stale: bool,
+}
+
+impl Types {
+    /// Asks the index again when the folder changed or files did.
+    pub fn refresh(&mut self, index: &mut IndexHandle, dir: &Path) {
+        if self.waiting.is_some() || (self.dir.as_deref() == Some(dir) && !self.stale) {
+            return;
+        }
+        if self.dir.as_deref() != Some(dir) {
+            self.highlight = None;
+            self.totals.clear();
+            self.dir = Some(dir.to_path_buf());
+        }
+        self.stale = false;
+        self.waiting = Some(index.types(dir));
+    }
+
+    pub fn receive(&mut self, id: u64, dir: PathBuf, totals: Vec<TypeTotal>, covered: bool) {
+        if self.waiting != Some(id) {
+            return;
+        }
+        self.waiting = None;
+        if self.dir.as_ref() == Some(&dir) {
+            self.totals = totals;
+            self.covered = covered;
+        }
+    }
+
+    /// The rows shown: per extension or per category.
+    pub fn rows(&self) -> Vec<TypeTotal> {
+        if self.by_category {
+            sizes::by_category(&self.totals)
+        } else {
+            self.totals.clone()
+        }
+    }
+
+    /// The key a file name falls under in the current grouping.
+    pub fn key_of(&self, name: &str) -> String {
+        let ext = sizes::extension(name);
+        if self.by_category {
+            sizes::category(&ext).to_owned()
+        } else {
+            ext
+        }
+    }
+
+    /// Clears the highlight; false when there was none.
+    pub fn clear_highlight(&mut self) -> bool {
+        self.highlight.take().is_some()
+    }
+}
+
+/// "(no extension)", ".mp4" or a category name.
+fn type_label(key: &str, by_category: bool) -> String {
+    match (by_category, key) {
+        (true, _) => key.to_owned(),
+        (false, "") => "(no extension)".to_owned(),
+        (false, ext) => format!(".{ext}"),
+    }
+}
 
 pub enum Outcome {
     None,
@@ -75,7 +161,7 @@ pub fn blocks(ex: &Explorer) -> Option<Vec<Block>> {
 /// Draws the map into `rect`. `index_on` says sizes can come at all.
 /// Blocks show as soon as the index's totals arrive; folders still being
 /// measured fill in as they finish.
-pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool) -> Outcome {
+pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool, types: &mut Types) -> Outcome {
     let sizes = ex.current_sizes();
     let measuring = sizes.map_or(index_on, |s| !s.complete);
     let pending = sizes.map_or(0, |s| s.measuring.len());
@@ -113,10 +199,17 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool) -> Outcome {
         theme::ember(),
     );
 
-    let area = Rect::from_min_max(
+    let mut area = Rect::from_min_max(
         pos2(rect.left() + PAD, rect.top() + HEADER),
         pos2(rect.right() - PAD, rect.bottom() - PAD),
     );
+    let colors = if area.width() > PANEL * 2.5 {
+        let panel = Rect::from_min_max(pos2(area.right() - PANEL, area.top()), area.max);
+        area.max.x = panel.left() - PAD;
+        type_panel(ui, panel, types)
+    } else {
+        Vec::new()
+    };
     let Some(blocks) = blocks.filter(|b| !b.is_empty()) else {
         let text = if measuring {
             "Measuring…"
@@ -148,7 +241,18 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool) -> Outcome {
         }
         let share = block.size as f32 / total.max(1) as f32;
         let response = ui.interact(cell, ui.id().with(("disk_block", i)), Sense::click());
-        painter.rect_filled(cell, 6, theme::disk_block(share));
+        let fill = match &types.highlight {
+            None => theme::disk_block(share),
+            Some(key) if !block.is_dir && block.rest == 0 && &types.key_of(&block.name) == key => {
+                let color = colors
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map_or_else(theme::ember, |(_, c)| *c);
+                theme::with_opacity(color, 0.85)
+            }
+            Some(_) => theme::disk_block(share).gamma_multiply(0.3),
+        };
+        painter.rect_filled(cell, 6, fill);
         if response.hovered() && block.rest == 0 {
             painter.rect_stroke(
                 cell,
@@ -171,6 +275,121 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool) -> Outcome {
         }
     }
     outcome
+}
+
+/// The per-type list: a grouping switch, then one row per type with its
+/// color, size, share and file count. Clicking a row toggles its
+/// highlight. Returns each listed key with its color.
+fn type_panel(ui: &mut Ui, panel: Rect, types: &mut Types) -> Vec<(String, egui::Color32)> {
+    let painter = ui.painter().clone();
+    painter.rect_filled(panel, 10, theme::panel());
+    let small = theme::mono_font(theme::BADGE_FONT_SIZE + 0.5);
+    let mut x = panel.left() + 12.0;
+    let top = panel.top() + 10.0;
+    for (label, category) in [("By extension", false), ("By category", true)] {
+        let on = types.by_category == category;
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            small.clone(),
+            if on {
+                theme::ember()
+            } else {
+                theme::text_dim()
+            },
+        );
+        let chip = Rect::from_min_size(pos2(x, top), galley.size() + vec2(16.0, 8.0));
+        if on {
+            painter.rect_filled(chip, 8, theme::with_opacity(theme::ember(), 0.18));
+        }
+        painter.galley(chip.min + vec2(8.0, 4.0), galley, theme::text());
+        let id = ui.id().with(("type_group", category));
+        if ui.interact(chip, id, Sense::click()).clicked() && !on {
+            types.by_category = category;
+            types.highlight = None;
+        }
+        x = chip.right() + 6.0;
+    }
+    let rows = types.rows();
+    let list_top = top + 34.0;
+    if rows.is_empty() {
+        let text = if types.covered || types.dir.is_none() {
+            "Counting file types…"
+        } else {
+            "File types need this folder in the index"
+        };
+        painter.text(
+            pos2(panel.left() + 12.0, list_top + 6.0),
+            egui::Align2::LEFT_TOP,
+            text,
+            theme::ui_font(theme::STATUS_FONT_SIZE),
+            theme::text_dim(),
+        );
+        return Vec::new();
+    }
+    let total: u64 = rows.iter().map(|t| t.size).sum();
+    let fit = (((panel.bottom() - list_top - 8.0) / TYPE_ROW).floor() as usize).min(MAX_TYPES);
+    let shown = rows
+        .len()
+        .min(fit.saturating_sub(usize::from(rows.len() > fit)));
+    let mut colors = Vec::new();
+    for (i, t) in rows.iter().take(shown).enumerate() {
+        let row = Rect::from_min_size(
+            pos2(panel.left() + 6.0, list_top + i as f32 * TYPE_ROW),
+            vec2(panel.width() - 12.0, TYPE_ROW),
+        );
+        let color = theme::type_color(i);
+        colors.push((t.key.clone(), color));
+        let response = ui.interact(row, ui.id().with(("type_row", i)), Sense::click());
+        let lit = types.highlight.as_ref() == Some(&t.key);
+        if lit {
+            painter.rect_filled(row, 8, theme::selection());
+        } else if response.hovered() {
+            painter.rect_filled(row, 8, theme::hover_fill());
+        }
+        if response.clicked() {
+            types.highlight = if lit { None } else { Some(t.key.clone()) };
+        }
+        let swatch =
+            Rect::from_center_size(pos2(row.left() + 14.0, row.center().y), vec2(12.0, 12.0));
+        painter.rect_filled(swatch, 3, color);
+        let label = single_line(
+            type_label(&t.key, types.by_category),
+            theme::ui_font(theme::STATUS_FONT_SIZE),
+            theme::text(),
+            110.0,
+        );
+        let galley = painter.layout_job(label);
+        painter.galley(
+            pos2(row.left() + 28.0, row.center().y - galley.size().y / 2.0),
+            galley,
+            theme::text(),
+        );
+        let share = t.size as f64 * 100.0 / total.max(1) as f64;
+        painter.text(
+            pos2(row.right() - 8.0, row.center().y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{}  {share:>4.1}%  {:>6}", format_size(t.size), t.files),
+            small.clone(),
+            if lit {
+                theme::text()
+            } else {
+                theme::text_dim()
+            },
+        );
+    }
+    if rows.len() > shown {
+        painter.text(
+            pos2(
+                panel.left() + 34.0,
+                list_top + shown as f32 * TYPE_ROW + TYPE_ROW / 2.0,
+            ),
+            egui::Align2::LEFT_CENTER,
+            format!("{} more", rows.len() - shown),
+            small,
+            theme::text_dim(),
+        );
+    }
+    colors
 }
 
 /// Icon, name and size, as much as fits.
@@ -250,5 +469,37 @@ mod tests {
         assert_eq!(last.rest, 22);
         assert_eq!(last.size, 220);
         assert_eq!(blocks.iter().map(|b| b.size).sum::<u64>(), 6000);
+    }
+
+    #[test]
+    fn types_group_label_and_highlight() {
+        let mut types = Types {
+            dir: Some(PathBuf::from("/r")),
+            totals: vec![
+                TypeTotal {
+                    key: "mp4".into(),
+                    size: 100,
+                    files: 2,
+                },
+                TypeTotal {
+                    key: "".into(),
+                    size: 5,
+                    files: 1,
+                },
+            ],
+            covered: true,
+            ..Default::default()
+        };
+        assert_eq!(types.key_of("Clip.MP4"), "mp4");
+        assert_eq!(type_label("", false), "(no extension)");
+        assert_eq!(type_label("mp4", false), ".mp4");
+        types.by_category = true;
+        assert_eq!(types.key_of("Clip.MP4"), "Video");
+        let rows = types.rows();
+        assert_eq!(rows[0].key, "Video");
+        assert_eq!(rows[1].key, "Other");
+        types.highlight = Some("Video".into());
+        assert!(types.clear_highlight());
+        assert!(!types.clear_highlight());
     }
 }

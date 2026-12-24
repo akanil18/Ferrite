@@ -83,6 +83,96 @@ pub fn aggregate(dir: &Path, records: &[Record]) -> DirSizes {
     }
 }
 
+/// Bytes and files of one file type under a folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TypeTotal {
+    /// Lowercase extension without the dot ("" for none), or a category
+    /// name when grouped by category.
+    pub key: String,
+    pub size: u64,
+    pub files: usize,
+}
+
+/// Totals per extension of every file under `dir` (any depth), biggest
+/// first. One parallel pass over the records.
+pub fn by_extension(dir: &Path, records: &[Record]) -> Vec<TypeTotal> {
+    let dir = dir.to_string_lossy();
+    let map = records
+        .par_chunks(16 * 1024)
+        .fold(
+            HashMap::new,
+            |mut acc: HashMap<String, (u64, usize)>, chunk| {
+                for r in chunk {
+                    if r.is_dir || !crate::index::is_under(&r.path, &dir) {
+                        continue;
+                    }
+                    let slot = acc.entry(extension(r.name())).or_default();
+                    slot.0 += r.size;
+                    slot.1 += 1;
+                }
+                acc
+            },
+        )
+        .reduce(HashMap::new, |mut a, b| {
+            for (k, (size, files)) in b {
+                let slot = a.entry(k).or_default();
+                slot.0 += size;
+                slot.1 += files;
+            }
+            a
+        });
+    sorted(map)
+}
+
+/// The same totals merged into categories ([`category`]).
+pub fn by_category(types: &[TypeTotal]) -> Vec<TypeTotal> {
+    let mut map: HashMap<String, (u64, usize)> = HashMap::new();
+    for t in types {
+        let slot = map.entry(category(&t.key).to_owned()).or_default();
+        slot.0 += t.size;
+        slot.1 += t.files;
+    }
+    sorted(map)
+}
+
+fn sorted(map: HashMap<String, (u64, usize)>) -> Vec<TypeTotal> {
+    let mut out: Vec<TypeTotal> = map
+        .into_iter()
+        .map(|(key, (size, files))| TypeTotal { key, size, files })
+        .collect();
+    out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.key.cmp(&b.key)));
+    out
+}
+
+/// Lowercase extension of a file name; "" when it has none (a leading dot
+/// alone, as in `.bashrc`, is not an extension).
+pub fn extension(name: &str) -> String {
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => name[i + 1..].to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// A broad category for an extension (lowercase, no dot).
+pub fn category(ext: &str) -> &'static str {
+    match ext {
+        "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" => "Video",
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "heic" | "tif" | "tiff" | "svg"
+        | "ico" | "raw" | "cr2" | "nef" | "psd" => "Images",
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" => "Audio",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
+        | "txt" | "md" | "rtf" | "csv" | "epub" => "Documents",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso" | "cab" => "Archives",
+        "exe" | "dll" | "msi" | "so" | "dylib" | "sys" | "bin" | "app" | "dmg" | "deb" | "rpm" => {
+            "Programs"
+        }
+        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "cs" | "java"
+        | "go" | "rb" | "php" | "swift" | "kt" | "lua" | "sh" | "ps1" | "html" | "css" | "json"
+        | "toml" | "yaml" | "yml" | "xml" | "sql" => "Code",
+        _ => "Other",
+    }
+}
+
 /// Total size of the files under `dir`, walking the disk. Folders are
 /// read in parallel on the shared low-priority pool (one thread on hard
 /// disks), and file sizes come with the
@@ -278,5 +368,47 @@ mod tests {
         let total = walk_total(tmp.path(), &|| false);
         println!("200k files in {:?}", start.elapsed());
         assert_eq!(total, Some(600_000));
+    }
+
+    #[test]
+    fn totals_by_extension_and_category() {
+        let rec = |p: &str, size, is_dir| Record::new(Path::new(p), size, 0, is_dir);
+        let records = [
+            rec("/r/a/Movie.MP4", 1000, false),
+            rec("/r/a/b/clip.mp4", 500, false),
+            rec("/r/notes.txt", 10, false),
+            rec("/r/.bashrc", 7, false),
+            rec("/r/Makefile", 3, false),
+            rec("/r/photo.jpg", 200, false),
+            rec("/r/a", 0, true),
+            rec("/other/x.mp4", 9999, false),
+        ];
+        let types = by_extension(Path::new("/r"), &records);
+        let keys: Vec<(&str, u64, usize)> = types
+            .iter()
+            .map(|t| (t.key.as_str(), t.size, t.files))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("mp4", 1500, 2),
+                ("jpg", 200, 1),
+                ("", 10, 2),
+                ("txt", 10, 1)
+            ]
+        );
+        let cats = by_category(&types);
+        let keys: Vec<(&str, u64)> = cats.iter().map(|t| (t.key.as_str(), t.size)).collect();
+        assert_eq!(
+            keys,
+            [
+                ("Video", 1500),
+                ("Images", 200),
+                ("Documents", 10),
+                ("Other", 10)
+            ]
+        );
+        assert_eq!(extension("archive.tar.gz"), "gz");
+        assert_eq!(extension("trailing."), "");
     }
 }
