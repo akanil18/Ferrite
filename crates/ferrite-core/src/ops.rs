@@ -28,6 +28,14 @@ pub enum Op {
         sources: Vec<PathBuf>,
         dest: PathBuf,
     },
+    /// Create a new file: a copy of `template` if given, else `data`.
+    CreateFile {
+        path: PathBuf,
+        template: Option<PathBuf>,
+        data: Vec<u8>,
+    },
+    /// Create a shortcut (`.lnk`) on Windows, a symlink elsewhere.
+    Link { target: PathBuf, path: PathBuf },
 }
 
 impl Op {
@@ -44,6 +52,7 @@ impl Op {
             Op::CreateDir { path } => Op::RemoveDir { path: path.clone() },
             Op::RemoveDir { path } => Op::CreateDir { path: path.clone() },
             Op::Zip { dest, .. } => Op::Trash { path: dest.clone() },
+            Op::CreateFile { path, .. } | Op::Link { path, .. } => Op::Trash { path: path.clone() },
         }
     }
 
@@ -58,6 +67,9 @@ impl Op {
             | Op::CreateDir { path }
             | Op::RemoveDir { path } => parent(path).into_iter().collect(),
             Op::Zip { dest, .. } => parent(dest).into_iter().collect(),
+            Op::CreateFile { path, .. } | Op::Link { path, .. } => {
+                parent(path).into_iter().collect()
+            }
         }
     }
 }
@@ -265,6 +277,59 @@ fn run(op: &Op, trash: &dyn TrashBackend) -> io::Result<()> {
                 let _ = fs::remove_file(dest); // our own partial output
             })
         }
+        Op::CreateFile {
+            path,
+            template,
+            data,
+        } => create_file(path, template.as_deref(), data),
+        Op::Link { target, path } => {
+            ensure_free(path)?;
+            make_link(target, path)
+        }
+    }
+}
+
+fn create_file(path: &Path, template: Option<&Path>, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let bytes = match template {
+        Some(t) => fs::read(t)?,
+        None => data.to_vec(),
+    };
+    // create_new refuses to replace anything already there.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(&bytes).inspect_err(|_| {
+        drop(fs::remove_file(path));
+    })
+}
+
+#[cfg(windows)]
+fn make_link(target: &Path, path: &Path) -> io::Result<()> {
+    let ids = crate::shortcut::id_list(target);
+    let bytes = crate::shortcut::write(target, target.is_dir(), ids.as_deref());
+    create_file(path, None, &bytes)
+}
+
+#[cfg(unix)]
+fn make_link(target: &Path, path: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, path)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn make_link(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::other("links are not supported here"))
+}
+
+/// Where a new shortcut to `target` goes in `dir`: `name - Shortcut.lnk`
+/// on Windows, `name (link)` elsewhere.
+pub fn link_name(target: &Path) -> String {
+    let name = file_name(target);
+    if cfg!(windows) {
+        format!("{name} - Shortcut.lnk")
+    } else {
+        format!("{name} (link)")
     }
 }
 
@@ -333,7 +398,12 @@ pub fn describe(op: &Op) -> String {
         Op::Restore { path } => format!("{} is back in {}", file_name(path), dir_name(path)),
         Op::CreateDir { path } => format!("Created folder {}", file_name(path)),
         Op::RemoveDir { path } => format!("Removed folder {}", file_name(path)),
-        Op::Zip { dest, .. } => format!("Created {}", file_name(dest)),
+        Op::Zip { dest, .. } | Op::CreateFile { path: dest, .. } => {
+            format!("Created {}", file_name(dest))
+        }
+        Op::Link { target, path } => {
+            format!("Created {} to {}", file_name(path), file_name(target))
+        }
     }
 }
 
@@ -384,6 +454,8 @@ pub fn describe_undo(ops: &[Op]) -> String {
         }
         [Op::Copy { to: gone, .. }]
         | [Op::Zip { dest: gone, .. }]
+        | [Op::CreateFile { path: gone, .. }]
+        | [Op::Link { path: gone, .. }]
         | [Op::CreateDir { path: gone }]
         | [Op::Restore { path: gone }] => format!("Undone: removed {}", file_name(gone)),
         [Op::RemoveDir { path }] => format!("Undone: {} is back", file_name(path)),
@@ -584,6 +656,58 @@ mod tests {
         assert!(f.p("new").is_dir());
         f.undo(&ops).unwrap();
         assert!(!f.p("new").exists());
+    }
+
+    #[test]
+    fn create_files_from_data_or_template_and_undo() {
+        let f = Fixture::new();
+        fs::write(f.p("template.docx"), "TEMPLATE").unwrap();
+        let ops = [
+            Op::CreateFile {
+                path: f.p("a.txt"),
+                template: None,
+                data: Vec::new(),
+            },
+            Op::CreateFile {
+                path: f.p("b.zip"),
+                template: None,
+                data: b"PK".to_vec(),
+            },
+            Op::CreateFile {
+                path: f.p("c.docx"),
+                template: Some(f.p("template.docx")),
+                data: Vec::new(),
+            },
+        ];
+        f.run(&ops).unwrap();
+        assert_eq!(fs::read(f.p("a.txt")).unwrap(), b"");
+        assert_eq!(fs::read(f.p("b.zip")).unwrap(), b"PK");
+        assert_eq!(fs::read(f.p("c.docx")).unwrap(), b"TEMPLATE");
+        // Never replaces an existing file.
+        assert!(f.run(&ops[..1]).is_err());
+        f.undo(&ops).unwrap();
+        assert!(!f.p("a.txt").exists() && !f.p("b.zip").exists() && !f.p("c.docx").exists());
+    }
+
+    #[test]
+    fn links_point_at_their_target_and_undo() {
+        let f = Fixture::new();
+        fs::create_dir(f.p("docs")).unwrap();
+        let path = f.p(&link_name(&f.p("docs")));
+        let ops = [Op::Link {
+            target: f.p("docs"),
+            path: path.clone(),
+        }];
+        f.run(&ops).unwrap();
+        if cfg!(windows) {
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(crate::shortcut::target(&bytes), Some(f.p("docs")));
+        } else {
+            assert_eq!(fs::read_link(&path).unwrap(), f.p("docs"));
+        }
+        f.undo(&ops).unwrap();
+        assert!(fs::symlink_metadata(&path).is_err());
+        assert!(f.p("docs").is_dir(), "the target stays");
     }
 
     #[test]

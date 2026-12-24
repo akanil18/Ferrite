@@ -210,7 +210,9 @@ fn landing_name(ops: &[Op]) -> Option<String> {
     let path = ops.iter().find_map(|op| match op {
         Op::Copy { to, .. } | Op::Move { to, .. } => Some(to),
         Op::CreateDir { path } | Op::Restore { path } => Some(path),
-        Op::Zip { dest, .. } => Some(dest),
+        Op::Zip { dest, .. } | Op::CreateFile { path: dest, .. } | Op::Link { path: dest, .. } => {
+            Some(dest)
+        }
         Op::Trash { .. } | Op::RemoveDir { .. } => None,
     })?;
     // Temp names from two-phase renames are not worth selecting.

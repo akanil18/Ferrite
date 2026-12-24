@@ -13,6 +13,7 @@ pub mod layout;
 pub mod listing;
 pub mod logging;
 pub mod name_filter;
+pub mod new_file;
 pub mod opener;
 pub mod ops;
 pub mod paths;

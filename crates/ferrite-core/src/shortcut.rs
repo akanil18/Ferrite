@@ -20,6 +20,110 @@ const USERS_FILES: [u8; 16] = [
     0x47, 0x1A, 0x03, 0x59, 0x72, 0x3F, 0xA7, 0x44, 0x89, 0xC5, 0x55, 0x95, 0xFE, 0x6B, 0x30, 0xEE,
 ];
 
+/// {00021401-0000-0000-C000-000000000046}, the shell link class.
+const LINK_CLSID: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+/// A minimal shortcut to `target` (a local path): the header, the shell's
+/// item ID list when given (Windows resolves links through it), and a
+/// LinkInfo block with the path in both ANSI and UTF-16.
+pub fn write(target: &std::path::Path, is_dir: bool, id_list: Option<&[u8]>) -> Vec<u8> {
+    let path = target.to_string_lossy().replace('/', "\\");
+    let ansi: Vec<u8> = path
+        .chars()
+        .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+        .chain([0])
+        .collect();
+    let wide: Vec<u8> = path
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut out = Vec::new();
+    let u32le = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+    u32le(&mut out, HEADER_SIZE as u32);
+    out.extend_from_slice(&LINK_CLSID);
+    let id_flag = if id_list.is_some() { HAS_ID_LIST } else { 0 };
+    u32le(&mut out, id_flag | HAS_LINK_INFO | IS_UNICODE);
+    u32le(&mut out, if is_dir { 0x10 } else { 0x20 });
+    out.resize(out.len() + 24 + 4 + 4, 0); // times, size, icon index
+    u32le(&mut out, 1); // show normally
+    out.resize(HEADER_SIZE, 0); // hotkey and reserved
+    if let Some(ids) = id_list {
+        out.extend_from_slice(&(ids.len() as u16).to_le_bytes());
+        out.extend_from_slice(ids);
+    }
+
+    const INFO_HEADER: u32 = 0x24;
+    const VOLUME_ID: u32 = 17; // size, type, serial, label offset, ""
+    let volume_at = INFO_HEADER;
+    let base_at = volume_at + VOLUME_ID;
+    let suffix_at = base_at + ansi.len() as u32;
+    let base_wide_at = suffix_at + 1;
+    let suffix_wide_at = base_wide_at + wide.len() as u32;
+    let size = suffix_wide_at + 2;
+    for v in [
+        size,
+        INFO_HEADER,
+        VOLUME_ID_AND_LOCAL_BASE_PATH,
+        volume_at,
+        base_at,
+        0, // no network link
+        suffix_at,
+        base_wide_at,
+        suffix_wide_at,
+    ] {
+        u32le(&mut out, v);
+    }
+    for v in [VOLUME_ID, 3, 0, 0x10] {
+        u32le(&mut out, v); // a fixed drive, no serial, empty label
+    }
+    out.push(0);
+    out.extend_from_slice(&ansi);
+    out.push(0);
+    out.extend_from_slice(&wide);
+    out.extend_from_slice(&[0, 0]);
+    u32le(&mut out, 0); // no extra data
+    out
+}
+
+/// The shell's item ID list for `path` (as stored in a shortcut, with its
+/// terminator), if the shell can parse the path.
+#[cfg(windows)]
+pub fn id_list(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{ILFree, ILGetSize, SHParseDisplayName};
+    let slash = u16::from(b'/');
+    let name: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == slash { u16::from(b'\\') } else { u })
+        .chain([0])
+        .collect();
+    let mut pidl = std::ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated; on success `pidl` is ours to free.
+    let hr = unsafe {
+        SHParseDisplayName(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut pidl,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if hr != 0 || pidl.is_null() {
+        return None;
+    }
+    // SAFETY: `pidl` is a valid ID list of `ILGetSize` bytes; freed once.
+    unsafe {
+        let size = ILGetSize(pidl) as usize;
+        let bytes = std::slice::from_raw_parts(pidl.cast::<u8>(), size).to_vec();
+        ILFree(pidl);
+        (size <= usize::from(u16::MAX)).then_some(bytes)
+    }
+}
+
 /// True for names Windows treats as shortcuts to read.
 pub fn is_shortcut(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".lnk")
@@ -406,5 +510,16 @@ mod tests {
         assert_eq!(target(&no_info), None);
         assert_eq!(target(b"not a shortcut at all"), None);
         assert!(is_shortcut("Desktop.LNK") && !is_shortcut("notes.txt"));
+    }
+
+    #[test]
+    fn written_shortcuts_read_back() {
+        for (path, is_dir) in [
+            (r"C:\Users\me\Documents", true),
+            (r"D:\Fotos\Été 2024\plage.jpg", false),
+        ] {
+            let bytes = write(std::path::Path::new(path), is_dir, None);
+            assert_eq!(target(&bytes), Some(PathBuf::from(path)), "{path}");
+        }
     }
 }

@@ -23,6 +23,7 @@ use crate::inline_rename::{Apply, InlineRename};
 use crate::jump_view::{self, JumpView};
 use crate::keymap::Keymap;
 use crate::launcher::{Launcher, Outcome};
+use crate::new_menu::{Choice, NewKinds, NewMenu};
 use crate::palette::{self, Outcome as PickerOutcome, Picker};
 use crate::path_edit::{self, PathEdit};
 use crate::perf::FrameStats;
@@ -141,6 +142,10 @@ pub struct FerriteApp {
     prompt: Option<Prompt>,
     workspace_picker: Option<Picker<usize>>,
     checksum: Option<ChecksumView>,
+    new_menu: Option<NewMenu>,
+    new_kinds: NewKinds,
+    /// A file just created: renamed in place once the listing shows it.
+    rename_created: Option<PathBuf>,
     /// Slot being renamed while `prompt` is open.
     renaming_workspace: Option<usize>,
     /// The last workspace deleted in the picker, for Ctrl+Z.
@@ -241,6 +246,9 @@ impl FerriteApp {
             prompt: None,
             workspace_picker: None,
             checksum: None,
+            new_menu: None,
+            new_kinds: NewKinds::default(),
+            rename_created: None,
             renaming_workspace: None,
             deleted_workspace: None,
             sizes_for: None,
@@ -757,6 +765,7 @@ impl FerriteApp {
         self.jump_ui(&ctx, ui.max_rect());
         self.workspace_ui(&ctx, ui.max_rect());
         self.checksum_ui(&ctx, ui.max_rect());
+        self.new_menu_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
         self.toasts.show(&ctx, layout.body);
@@ -803,6 +812,7 @@ impl FerriteApp {
             self.finished(done, false);
         }
         self.pump_index();
+        self.rename_when_created();
         self.pump_terminal();
         self.pump_config();
         self.pump_dir_watch();
@@ -982,7 +992,10 @@ impl FerriteApp {
         self.tags_follow(&done.done);
         match done.message {
             Ok(text) => self.toasts.info(text),
-            Err(text) => self.toasts.error(text),
+            Err(text) => {
+                self.rename_created = None;
+                self.toasts.error(text);
+            }
         }
         if changed {
             self.explorer.exit_visual();
@@ -1004,6 +1017,7 @@ impl FerriteApp {
             || self.prompt.is_some()
             || self.workspace_picker.is_some()
             || self.checksum.is_some()
+            || self.new_menu.is_some()
         {
             return; // they read their own keys while drawing
         }
@@ -1213,6 +1227,20 @@ impl FerriteApp {
             Action::Trash => self.trash(),
             Action::BulkRename => self.start_rename(),
             Action::NewFolder => self.new_folder(),
+            Action::NewFile => {
+                let kind = self.new_kinds.text();
+                self.new_file(kind);
+            }
+            Action::NewItem => {
+                self.new_kinds.load();
+                let name = self
+                    .explorer
+                    .current
+                    .selected_entry()
+                    .map(|e| e.name.clone());
+                self.new_menu = Some(NewMenu::new(name));
+            }
+            Action::NewShortcut => self.new_shortcut(),
             Action::Compress => self.compress(),
             Action::Refresh => self.explorer.refresh(None),
             Action::Search => {
@@ -1380,6 +1408,70 @@ impl FerriteApp {
             label: None,
             select,
         });
+    }
+
+    /// Creates a file of `kind` and starts renaming it in place.
+    fn new_file(&mut self, kind: ferrite_core::new_file::NewKind) {
+        let Some(path) = self.free_path(&kind.file_name()) else {
+            return;
+        };
+        let select = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.rename_created = Some(path.clone());
+        self.file_ops.request(Request::Run {
+            ops: vec![Op::CreateFile {
+                path,
+                template: kind.template,
+                data: kind.data,
+            }],
+            label: None,
+            select,
+        });
+    }
+
+    /// A shortcut (`.lnk`, or a symlink off Windows) to the selected item.
+    fn new_shortcut(&mut self) {
+        let Some(target) = self.explorer.current.selected_path() else {
+            return;
+        };
+        let Some(path) = self.free_path(&ferrite_core::ops::link_name(&target)) else {
+            return;
+        };
+        let select = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.file_ops.request(Request::Run {
+            ops: vec![Op::Link { target, path }],
+            label: None,
+            select,
+        });
+    }
+
+    /// Starts the in-place rename of a just-created file once it is the
+    /// selected row.
+    fn rename_when_created(&mut self) {
+        let Some(want) = &self.rename_created else {
+            return;
+        };
+        if self.explorer.current.selected_path().as_ref() == Some(want) {
+            self.rename_created = None;
+            self.start_inline_rename();
+        } else if self.explorer.current.dir.as_deref() != want.parent() {
+            self.rename_created = None; // the user went elsewhere
+        }
+    }
+
+    fn new_menu_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some(menu) = &mut self.new_menu else {
+            return;
+        };
+        let Some(outcome) = menu.ui(ctx, screen, self.new_kinds.get()) else {
+            return;
+        };
+        self.new_menu = None;
+        match outcome {
+            Some(Choice::Folder) => self.new_folder(),
+            Some(Choice::Shortcut) => self.new_shortcut(),
+            Some(Choice::File(kind)) => self.new_file(kind),
+            None => {}
+        }
     }
 
     fn compress(&mut self) {
@@ -2792,6 +2884,68 @@ mod tests {
         app.dispatch(Action::Undo);
         app.settle();
         assert!(!tmp.path().join("New folder (copy).zip").exists());
+    }
+
+    #[test]
+    fn new_file_renames_in_place_menu_and_shortcut() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut FerriteApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        let enter = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![]);
+
+        // Ctrl+Alt+N: an empty text file, already being renamed.
+        app.dispatch(Action::NewFile);
+        app.settle();
+        frame(&mut app, vec![]);
+        assert!(tmp.path().join("New Text Document.txt").is_file());
+        let edit = app.inline_rename.as_ref().expect("renaming the new file");
+        assert_eq!(edit.text, "New Text Document.txt");
+        app.inline_rename = None;
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(!tmp.path().join("New Text Document.txt").exists());
+
+        // New… lists Markdown; picking it creates the file.
+        app.dispatch(Action::NewItem);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("markdown".into())]);
+        frame(&mut app, vec![enter]);
+        assert!(app.new_menu.is_none());
+        app.settle();
+        assert!(
+            tmp.path().join("New Markdown Document.md").is_file(),
+            "{:?}",
+            names(&app)
+        );
+
+        // A shortcut to the selected folder.
+        app.inline_rename = None;
+        app.explorer
+            .navigate_to(tmp.path().to_path_buf(), Some("alpha".into()));
+        app.settle();
+        assert_eq!(selected(&app), "alpha");
+        app.dispatch(Action::NewShortcut);
+        app.settle();
+        let link = tmp
+            .path()
+            .join(ferrite_core::ops::link_name(&tmp.path().join("alpha")));
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "{link:?}");
+        assert_eq!(selected(&app), link.file_name().unwrap().to_string_lossy());
     }
 
     #[test]
