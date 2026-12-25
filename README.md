@@ -164,6 +164,33 @@ cargo run -p ferrite --release              # opens the current folder
 cargo run -p ferrite --release -- ~/Projects # or a folder of your choice
 ```
 
+#### Command line and default file manager
+
+`ferrite <folder>` opens a folder, and `ferrite <file>` opens its folder with
+the file selected. Explorer's arguments work too (`/select,<file>`,
+`/root,<folder>`, `/e`, `/n`), so tools that start `explorer.exe` can start
+Ferrite instead. A second launch hands its folder to the Ferrite that is
+already running, which opens it in a new tab and comes to the front;
+`--new-window` starts a separate Ferrite.
+
+On Windows, the palette command "Make Ferrite the default file manager"
+makes folders open in Ferrite (double-clicking a folder on the desktop,
+"Open folder" in other apps, drives in This PC) and points Win+E at it. It
+writes only to your own registry hive, so it needs no admin rights:
+
+- `HKCU\Software\Classes\Directory\shell\ferrite`,
+  `Directory\Background\shell\ferrite` and `Drive\shell\ferrite`: an
+  "Open in Ferrite" verb running `"ferrite.exe" "%V"`;
+- the default value of `Directory\shell` and `Drive\shell` set to `ferrite`
+  (the previous values are kept in `HKCU\Software\Ferrite\DefaultFileManager`);
+- `CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command`
+  for Win+E (skipped when something else already set it).
+
+"Restore File Explorer as default" removes these keys and puts the old
+values back. Run either command again after moving `ferrite.exe`. "Show in
+folder" in browsers and some other apps talks to Explorer directly, not
+through these keys, so it still opens File Explorer.
+
 ### PDF previews
 
 PDF support is built in by default (`--no-default-features` leaves it out).

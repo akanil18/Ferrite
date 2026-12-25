@@ -22,7 +22,9 @@ pub fn open(dir: &Path) {
 #[cfg(not(test))]
 fn spawn(dir: &Path) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
+    // Not handed to this Ferrite as a new tab (single instance).
     std::process::Command::new(exe)
+        .arg("--new-window")
         .arg(dir)
         .current_dir(dir)
         .spawn()

@@ -59,6 +59,8 @@ pub enum Action {
     ViewGrid,
     MoveLeft,
     MoveRight,
+    RestoreFileExplorer,
+    MakeDefaultFileManager,
     GroupByKind,
     GroupBySize,
     GroupByModified,
@@ -159,6 +161,8 @@ impl Action {
         Action::ViewGrid,
         Action::MoveLeft,
         Action::MoveRight,
+        Action::RestoreFileExplorer,
+        Action::MakeDefaultFileManager,
         Action::GroupByKind,
         Action::GroupBySize,
         Action::GroupByModified,
@@ -324,6 +328,8 @@ impl Action {
             Action::ViewGrid => "view_grid",
             Action::MoveLeft => "move_left",
             Action::MoveRight => "move_right",
+            Action::RestoreFileExplorer => "restore_file_explorer",
+            Action::MakeDefaultFileManager => "make_default_file_manager",
             Action::GroupByKind => "group_kind",
             Action::GroupBySize => "group_size",
             Action::GroupByModified => "group_modified",
@@ -469,6 +475,8 @@ impl Action {
             Action::ViewGrid => "View: thumbnail grid",
             Action::MoveLeft => "Move left (grid view)",
             Action::MoveRight => "Move right (grid view)",
+            Action::RestoreFileExplorer => "Restore File Explorer as default",
+            Action::MakeDefaultFileManager => "Make Ferrite the default file manager",
             Action::GroupByKind => "Group by: kind",
             Action::GroupBySize => "Group by: size",
             Action::GroupByModified => "Group by: date modified",
@@ -569,6 +577,8 @@ impl Action {
                     | Action::MountImage
                     | Action::KeepOnDevice
                     | Action::FreeUpSpace
+                    | Action::MakeDefaultFileManager
+                    | Action::RestoreFileExplorer
             )
     }
 

@@ -158,6 +158,10 @@ pub struct FerriteApp {
     send_to: Option<crate::send_to::SendTo>,
     /// The Windows share sheet being opened on a thread.
     share_job: Option<crossbeam_channel::Receiver<Result<(), String>>>,
+    /// Setting or restoring the default file manager (Windows).
+    default_job: Option<crossbeam_channel::Receiver<Result<String, String>>>,
+    /// Folders handed over by later launches of Ferrite.
+    launches: Option<crossbeam_channel::Receiver<ferrite_core::launch::Request>>,
     /// "Always keep on this device" / "Free up space" running on a thread.
     cloud_job: Option<crossbeam_channel::Receiver<(bool, usize, Vec<String>)>>,
     /// Ejects running on a helper thread: the drive and how it went.
@@ -370,6 +374,8 @@ impl FerriteApp {
             cloud_job: None,
             send_to: None,
             share_job: None,
+            default_job: None,
+            launches: None,
             launcher: Launcher::new(workers.waker()),
             sys_clip: SysClip::new(workers.waker()),
             config_texts: BTreeMap::new(),
@@ -1180,6 +1186,51 @@ impl FerriteApp {
         }
     }
 
+    /// Opens what a launch asked for (`ferrite <folder>`, `/select,<file>`),
+    /// in a new tab when `new_tab`.
+    pub fn open_request(&mut self, request: ferrite_core::launch::Request, new_tab: bool) {
+        if new_tab {
+            self.new_tab();
+        }
+        match (request.dir, request.select) {
+            (_, Some(item)) => self.explorer.reveal(&item),
+            (Some(dir), None) => self.explorer.navigate_to(dir, None),
+            (None, None) => {}
+        }
+    }
+
+    /// Later launches of Ferrite send their folders here.
+    pub fn set_launch_requests(
+        &mut self,
+        requests: crossbeam_channel::Receiver<ferrite_core::launch::Request>,
+    ) {
+        self.launches = Some(requests);
+    }
+
+    /// Makes Ferrite (or File Explorer again) the default file manager.
+    /// Registry writes under HKCU, on a thread.
+    fn set_default_manager(&mut self, ferrite: bool) {
+        if !cfg!(windows) || self.default_job.is_some() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let waker = self.workers.waker();
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-default".into())
+            .spawn(move || {
+                let result = if cfg!(test) {
+                    Err("not in tests".to_owned())
+                } else {
+                    default_manager(ferrite)
+                };
+                let _ = tx.send(result);
+                waker();
+            });
+        if spawned.is_ok() {
+            self.default_job = Some(rx);
+        }
+    }
+
     /// Share: the Windows share sheet; elsewhere the paths are copied.
     fn share(&mut self) {
         let paths = self.explorer.targets();
@@ -1260,6 +1311,18 @@ impl FerriteApp {
     }
 
     fn pump_cloud(&mut self) {
+        while let Some(request) = self.launches.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.open_request(request, true);
+        }
+        if let Some(result) = self.default_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.default_job = None;
+            match result {
+                Ok(done) => self.toasts.info(done),
+                Err(e) => self
+                    .toasts
+                    .error(format!("Couldn't change the default: {e}")),
+            }
+        }
         if let Some(result) = self.share_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.share_job = None;
             if let Err(e) = result {
@@ -2098,6 +2161,8 @@ impl FerriteApp {
                 self.toasts.info(format!("Zoom {percent}%"));
             }
             Action::Share => self.share(),
+            Action::MakeDefaultFileManager => self.set_default_manager(true),
+            Action::RestoreFileExplorer => self.set_default_manager(false),
             Action::SendTo => {
                 if !self.explorer.targets().is_empty() {
                     self.send_to = Some(crate::send_to::SendTo::new(now_secs() as f64));
@@ -4623,6 +4688,25 @@ fn grid_arrows(input: &mut egui::InputState, letters: bool) -> Vec<Action> {
     actions
 }
 
+/// Registry work behind [`FerriteApp::set_default_manager`].
+#[cfg(windows)]
+fn default_manager(ferrite: bool) -> Result<String, String> {
+    let registry = ferrite_core::default_manager::Registry::user();
+    if ferrite {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        registry.make_default(&exe)?;
+        Ok("Folders and Win+E now open in Ferrite".into())
+    } else {
+        registry.restore()?;
+        Ok("File Explorer is the default file manager again".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn default_manager(_ferrite: bool) -> Result<String, String> {
+    Err("only on Windows".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4825,6 +4909,24 @@ mod tests {
         assert_eq!(app.explorer.current.dir.as_deref(), Some(tmp.path()));
         app.dispatch(Action::ViewGrid);
         assert_eq!(app.explorer.view, ViewMode::Columns);
+    }
+
+    #[test]
+    fn later_launches_open_in_new_tabs() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        app.set_launch_requests(rx);
+        let line = format!("\t{}", tmp.path().join("beta").display());
+        tx.send(ferrite_core::launch::Request::from_line(&line))
+            .unwrap();
+        app.settle();
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.explorer.current.dir.as_deref(), Some(tmp.path()));
+        assert_eq!(
+            app.explorer.current.selected_path(),
+            Some(tmp.path().join("beta"))
+        );
     }
 
     #[test]

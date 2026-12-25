@@ -239,6 +239,8 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ViewGrid, &["g", "ctrl+shift+3"]),
     (Action::MoveLeft, &[]),
     (Action::MoveRight, &[]),
+    (Action::RestoreFileExplorer, &[]),
+    (Action::MakeDefaultFileManager, &[]),
     (Action::GroupByKind, &[]),
     (Action::GroupBySize, &[]),
     (Action::GroupByModified, &[]),

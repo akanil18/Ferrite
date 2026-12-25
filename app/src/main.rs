@@ -1,6 +1,9 @@
 //! Ferrite: a fast, keyboard-first file explorer.
 //!
-//! Usage: `ferrite [folder]` (defaults to the current folder).
+//! Usage: `ferrite [folder]` (defaults to the current folder). Explorer's
+//! arguments work too (`/select,<file>`, `/root,<folder>`). A second launch
+//! hands its folder to the running Ferrite, which opens it in a new tab;
+//! `--new-window` starts another Ferrite instead.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -39,7 +42,30 @@ fn main() -> eframe::Result {
     // The configured language replaces this once config.toml is read.
     ferrite_ui::i18n::set_language("auto");
     let home = std::env::home_dir();
-    let start = start_dir(home.as_ref());
+    let new_window = args.iter().skip(1).any(|a| a == "--new-window");
+    let rest: Vec<String> = args
+        .iter()
+        .skip(1)
+        .filter(|a| *a != "--new-window")
+        .cloned()
+        .collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let request = ferrite_core::launch::parse(&rest).resolve(&cwd, |p| p.is_file());
+    // Scripted debug runs (FERRITE_ACTIONS) always get their own window.
+    let single =
+        !new_window && !(cfg!(debug_assertions) && std::env::var_os("FERRITE_ACTIONS").is_some());
+    let channel = ferrite_core::instance::name(
+        debug_env("CONFIG_DIR")
+            .or_else(config::config_dir)
+            .as_deref(),
+    );
+    if single && ferrite_core::instance::send(&channel, &request.to_line()) {
+        return Ok(());
+    }
+    let start = request
+        .dir
+        .clone()
+        .unwrap_or_else(|| start_dir(home.as_ref()));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Ferrite")
@@ -64,6 +90,12 @@ fn main() -> eframe::Result {
             let settings = config_dir.as_deref().map(load_settings).unwrap_or_default();
             let fallback = vec![home.clone().unwrap_or_else(|| start.clone())];
             let mut app = FerriteApp::new(move || ctx.request_repaint(), start, home);
+            if request.select.is_some() {
+                app.open_request(request, false);
+            }
+            if single {
+                serve_launches(&mut app, &channel, &cc.egui_ctx);
+            }
             if let Some(dir) = &config_dir {
                 setup_config(&mut app, dir, &cc.egui_ctx);
             }
@@ -155,11 +187,24 @@ fn install_window_frame(cc: &eframe::CreationContext<'_>) {
 
 /// The folder from the command line, else the working directory, else home.
 /// (Reading the working directory is process state, not disk I/O.)
+/// Listens for later launches; each one opens a tab and raises the window.
+fn serve_launches(app: &mut FerriteApp, channel: &str, ctx: &egui::Context) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let ctx = ctx.clone();
+    let serving = ferrite_core::instance::serve(channel, move |line| {
+        let _ = tx.send(ferrite_core::launch::Request::from_line(&line));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    });
+    if serving {
+        app.set_launch_requests(rx);
+    }
+}
+
 fn start_dir(home: Option<&PathBuf>) -> PathBuf {
-    std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
+    std::env::current_dir()
+        .ok()
         .or_else(|| home.cloned())
         .unwrap_or_else(|| PathBuf::from("/"))
 }
