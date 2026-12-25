@@ -473,6 +473,8 @@ pub const TITLE_FONT_SIZE: f32 = 14.0;
 pub const PATH_FONT_SIZE: f32 = 14.0;
 pub const STATUS_FONT_SIZE: f32 = 13.0;
 pub const BADGE_FONT_SIZE: f32 = 11.5;
+/// Detail columns (size, %, items, modified) in rows.
+pub const DETAIL_FONT_SIZE: f32 = 12.5;
 pub const CODE_FONT_SIZE: f32 = 13.0;
 pub const PREVIEW_TITLE_FONT_SIZE: f32 = 16.0;
 

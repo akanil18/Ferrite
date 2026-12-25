@@ -187,10 +187,15 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
     let git = ex.git.clone();
     let tags = Arc::clone(&ex.tags);
     let mods = ui.input(|i| i.modifiers);
-    let sizes = ex
-        .sizes
-        .clone()
-        .filter(|s| ex.size_bars && ex.current.dir.as_deref() == Some(s.dir.as_path()));
+    let sizes = ex.sizes.clone().filter(|s| {
+        (ex.size_bars || ex.details) && ex.current.dir.as_deref() == Some(s.dir.as_path())
+    });
+    let today = ex.details.then(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        ferrite_core::time::local_day_start(now)
+    });
 
     for &(role, rect) in &layout.columns {
         let column = match role {
@@ -227,6 +232,8 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
             git: git.as_deref(),
             tags: &tags,
             sizes: sizes.as_deref().filter(|_| role == ColumnRole::Current),
+            bars: ex.size_bars,
+            details: today.filter(|_| role == ColumnRole::Current),
             hide_extensions: ex.hide_extensions,
         };
         if let Some((index, double)) = column_view(
@@ -399,6 +406,15 @@ fn column_view(
                 RowStyle::Plain
             };
             let entry = &entries[i];
+            let size = if entry.is_dir() {
+                info.sizes.and_then(|s| s.get(&entry.name))
+            } else {
+                Some(entry.size)
+            };
+            let share = info
+                .sizes
+                .filter(|_| total > 0)
+                .map(|_| (size.unwrap_or(0) as f64 / total as f64).min(1.0) as f32);
             let extra = RowExtra {
                 diff: info.diffs.and_then(|d| d.get(&entry.name).copied()),
                 hide_extension: info.hide_extensions,
@@ -413,13 +429,20 @@ fn column_view(
                     }
                     _ => [None; 3],
                 },
-                share: info.sizes.filter(|_| total > 0).map(|sizes| {
-                    let size = if entry.is_dir() {
-                        sizes.get(&entry.name).unwrap_or(0)
-                    } else {
-                        entry.size
-                    };
-                    (size as f64 / total as f64).min(1.0) as f32
+                share: share.filter(|_| info.bars),
+                details: info.details.map(|today| Details {
+                    size,
+                    share,
+                    items: info
+                        .sizes
+                        .filter(|_| entry.is_dir())
+                        .and_then(|s| s.items_in(&entry.name)),
+                    modified: entry.modified.and_then(|m| {
+                        m.duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .map(|d| d.as_secs() as i64)
+                    }),
+                    today,
                 }),
             };
             let (rect, click, dragged) = row(ui, entry, style, role, extra);
@@ -472,8 +495,12 @@ struct RowInfo<'a> {
     picked: Option<&'a std::collections::HashSet<String>>,
     git: Option<&'a RepoStatus>,
     tags: &'a Tags,
-    /// Sizes of the column's children, for size bars.
+    /// Sizes of the column's children, for size bars and details.
     sizes: Option<&'a DirSizes>,
+    /// Draw size bars (sizes may be here for the details alone).
+    bars: bool,
+    /// Detail columns, with the start of today for short dates.
+    details: Option<i64>,
     hide_extensions: bool,
 }
 
@@ -490,6 +517,81 @@ struct RowExtra<'a> {
     tags: [Option<egui::Color32>; 3],
     /// How the row differs from the other pane.
     diff: Option<Diff>,
+    /// Detail columns to draw right of the name.
+    details: Option<Details>,
+}
+
+/// Values of one row's detail columns.
+#[derive(Clone, Copy)]
+struct Details {
+    size: Option<u64>,
+    share: Option<f32>,
+    items: Option<u64>,
+    modified: Option<i64>,
+    today: i64,
+}
+
+/// Detail columns as `(width, priority)` in display order: Size, %, Items,
+/// Modified. Lower priority numbers stay longest as the column narrows.
+const DETAIL_COLUMNS: [(f32, u8); 4] = [(72.0, 0), (44.0, 2), (64.0, 3), (88.0, 1)];
+/// Room the name keeps before detail columns start dropping out.
+const DETAIL_NAME_MIN: f32 = 110.0;
+
+/// Which detail columns fit in `room` pixels (in display order).
+fn detail_columns_shown(room: f32) -> [bool; 4] {
+    let mut shown = [false; 4];
+    let mut left = room - DETAIL_NAME_MIN;
+    for priority in 0..4u8 {
+        if let Some(i) = DETAIL_COLUMNS.iter().position(|c| c.1 == priority) {
+            let width = DETAIL_COLUMNS[i].0;
+            if width > left {
+                break;
+            }
+            left -= width;
+            shown[i] = true;
+        }
+    }
+    shown
+}
+
+/// Paints the detail columns ending at `right`; returns the width used.
+fn paint_details(
+    painter: &Painter,
+    right: f32,
+    room: f32,
+    y: f32,
+    d: Details,
+    selected: bool,
+) -> f32 {
+    let shown = detail_columns_shown(room);
+    let texts = [
+        d.size.map(ferrite_core::format::format_size),
+        d.share.map(|s| format!("{:.0}%", s * 100.0)),
+        d.items
+            .map(|n| ferrite_core::format::group_thousands(n as usize)),
+        d.modified
+            .map(|m| ferrite_core::time::short_time(m, d.today)),
+    ];
+    let color = if selected {
+        theme::text()
+    } else {
+        theme::text_dim()
+    };
+    let font = theme::mono_font(theme::DETAIL_FONT_SIZE);
+    let mut x = right;
+    let mut used = 0.0;
+    for i in (0..4).rev().filter(|&i| shown[i]) {
+        let text = texts[i].clone().unwrap_or_else(|| "—".to_owned());
+        let galley = painter.layout_no_wrap(text, font.clone(), color);
+        painter.galley(
+            pos2(x - galley.size().x, y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+        x -= DETAIL_COLUMNS[i].0;
+        used += DETAIL_COLUMNS[i].0;
+    }
+    used
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -550,6 +652,20 @@ fn row(
 
     let name_left = icon.right() + 12.0;
     let mut chevron_space = if entry.is_dir() { 22.0 } else { 12.0 };
+    if let Some(details) = extra.details {
+        // Same right edge on every row, so the columns line up.
+        chevron_space = 22.0;
+        let right = pill.right() - chevron_space - 6.0;
+        chevron_space += 6.0
+            + paint_details(
+                painter,
+                right,
+                right - name_left,
+                pill.center().y,
+                details,
+                selected,
+            );
+    }
     let diff = extra.diff.map(diff_style);
     if let Some((letter, color)) = diff.or_else(|| extra.badge.and_then(badge_style)) {
         let galley = painter.layout_no_wrap(
@@ -939,28 +1055,51 @@ mod tests {
             let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
             start.elapsed()
         };
-        for _ in 0..3 {
-            frame(&mut ex); // warm up fonts and galley caches
+        // Plain rows, then with the detail columns on.
+        for details in [false, true] {
+            ex.details = details;
+            for _ in 0..3 {
+                frame(&mut ex); // warm up fonts and galley caches
+            }
+            let mut worst = Duration::ZERO;
+            let mut total = Duration::ZERO;
+            let frames = 60;
+            for _ in 0..frames {
+                ex.perform(Action::PageDown);
+                let t = frame(&mut ex);
+                worst = worst.max(t);
+                total += t;
+            }
+            let avg = total / frames;
+            println!("100k rows (details {details}): avg frame {avg:?}, worst {worst:?}");
+            assert!(
+                ex.current.selected.unwrap() > 100,
+                "selection should have moved"
+            );
+            if !cfg!(debug_assertions) {
+                assert!(avg < Duration::from_millis(8), "avg frame {avg:?}");
+                assert!(worst < Duration::from_millis(16), "worst frame {worst:?}");
+            }
         }
-        let mut worst = Duration::ZERO;
-        let mut total = Duration::ZERO;
-        let frames = 60;
-        for _ in 0..frames {
-            ex.perform(Action::PageDown);
-            let t = frame(&mut ex);
-            worst = worst.max(t);
-            total += t;
-        }
-        let avg = total / frames;
-        println!("100k rows: avg frame {avg:?}, worst {worst:?}");
-        assert!(
-            ex.current.selected.unwrap() > 100,
-            "selection should have moved"
+    }
+
+    #[test]
+    fn detail_columns_drop_out_as_the_column_narrows() {
+        // Size, %, Items, Modified; Size goes last, then Modified.
+        assert_eq!(detail_columns_shown(1000.0), [true; 4]);
+        assert_eq!(
+            detail_columns_shown(110.0 + 72.0 + 88.0 + 44.0),
+            [true, true, false, true]
         );
-        if !cfg!(debug_assertions) {
-            assert!(avg < Duration::from_millis(8), "avg frame {avg:?}");
-            assert!(worst < Duration::from_millis(16), "worst frame {worst:?}");
-        }
+        assert_eq!(
+            detail_columns_shown(110.0 + 72.0 + 88.0),
+            [true, false, false, true]
+        );
+        assert_eq!(
+            detail_columns_shown(110.0 + 72.0),
+            [true, false, false, false]
+        );
+        assert_eq!(detail_columns_shown(180.0), [false; 4]);
     }
 
     fn layout(width: f32, preview: bool) -> ColumnsLayout {

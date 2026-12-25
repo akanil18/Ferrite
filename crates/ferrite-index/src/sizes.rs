@@ -17,6 +17,8 @@ use crate::index::Record;
 pub struct DirSizes {
     pub dir: PathBuf,
     pub children: HashMap<String, u64>,
+    /// Files and folders inside each child folder, where the index knows.
+    pub items: HashMap<String, u64>,
     /// Child folders still being measured. A size they already have is
     /// provisional (from an earlier measurement).
     pub measuring: BTreeSet<String>,
@@ -31,6 +33,11 @@ impl DirSizes {
 
     pub fn get(&self, name: &str) -> Option<u64> {
         self.children.get(name).copied()
+    }
+
+    /// Files and folders anywhere inside the child folder `name`.
+    pub fn items_in(&self, name: &str) -> Option<u64> {
+        self.items.get(name).copied()
     }
 
     /// Children, biggest first (ties by name), without empty ones.
@@ -52,33 +59,46 @@ pub fn aggregate(dir: &Path, records: &[Record]) -> DirSizes {
     if !prefix.ends_with(['/', '\\']) {
         prefix.push(MAIN_SEPARATOR);
     }
-    let children = records
+    type Acc = (HashMap<String, u64>, HashMap<String, u64>);
+    let (children, items) = records
         .par_chunks(16 * 1024)
-        .fold(HashMap::new, |mut acc: HashMap<String, u64>, chunk| {
+        .fold(Acc::default, |(mut sizes, mut items): Acc, chunk| {
             for r in chunk {
                 let Some(rest) = r.path.strip_prefix(prefix.as_str()) else {
                     continue;
                 };
-                let child = rest.split(['/', '\\']).next().unwrap_or(rest);
+                let (child, inside) = match rest.find(['/', '\\']) {
+                    Some(i) => (&rest[..i], !rest[i + 1..].is_empty()),
+                    None => (rest, false),
+                };
                 if child.is_empty() {
                     continue;
                 }
-                let slot = acc.entry(child.to_owned()).or_default();
+                let slot = sizes.entry(child.to_owned()).or_default();
                 if !r.is_dir {
                     *slot += r.size;
                 }
+                if inside {
+                    *items.entry(child.to_owned()).or_default() += 1;
+                } else if r.is_dir {
+                    items.entry(child.to_owned()).or_default();
+                }
             }
-            acc
+            (sizes, items)
         })
-        .reduce(HashMap::new, |mut a, b| {
+        .reduce(Acc::default, |(mut a, mut ai), (b, bi)| {
             for (k, v) in b {
                 *a.entry(k).or_default() += v;
             }
-            a
+            for (k, v) in bi {
+                *ai.entry(k).or_default() += v;
+            }
+            (a, ai)
         });
     DirSizes {
         dir: dir.to_path_buf(),
         children,
+        items,
         ..DirSizes::default()
     }
 }
@@ -331,6 +351,9 @@ mod tests {
         assert_eq!(sizes.get("empty"), Some(0));
         assert_eq!(sizes.get("other.txt"), None, "/rr is not under /r");
         assert_eq!(sizes.total(), 157);
+        assert_eq!(sizes.items_in("a"), Some(2));
+        assert_eq!(sizes.items_in("empty"), Some(0));
+        assert_eq!(sizes.items_in("b.txt"), None, "files hold no items");
         assert_eq!(
             sizes.sorted(),
             vec![("a".to_owned(), 150), ("b.txt".to_owned(), 7)]

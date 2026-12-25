@@ -435,6 +435,8 @@ pub struct Explorer {
     pub widths_changed: bool,
     /// Show file names without their extension.
     pub hide_extensions: bool,
+    /// Detail columns (size, %, items, modified) in the current column.
+    pub details: bool,
     /// Folders visited, for back and forward.
     history: History,
     /// What was selected in the current folder as of the last poll (the
@@ -475,6 +477,7 @@ impl Explorer {
             history: History::default(),
             last_selected: None,
             hide_extensions: false,
+            details: false,
         }
     }
 

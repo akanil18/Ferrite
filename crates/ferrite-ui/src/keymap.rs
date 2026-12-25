@@ -229,6 +229,7 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ToggleTerminal, &["ctrl+t"]),
     (Action::DiskMap, &["shift+m"]),
     (Action::FrameStats, &["f12"]),
+    (Action::ToggleDetails, &["ctrl+d"]),
     (Action::DiskChanges, &[]),
     (Action::TrashGroup, &["shift+x"]),
     (Action::CleanUp, &["shift+c"]),

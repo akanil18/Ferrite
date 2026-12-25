@@ -25,6 +25,8 @@ pub struct UiState {
     pub show_system: bool,
     /// Show file names without their extension.
     pub hide_extensions: bool,
+    /// Size, %, items and modified columns in the current folder.
+    pub details: bool,
     /// Marks (`m<letter>`), by letter.
     pub marks: BTreeMap<String, PathBuf>,
 }
@@ -37,6 +39,7 @@ impl Default for UiState {
             show_hidden: false,
             show_system: false,
             hide_extensions: false,
+            details: false,
             marks: BTreeMap::new(),
         }
     }
@@ -91,6 +94,7 @@ mod tests {
             show_hidden: true,
             show_system: false,
             hide_extensions: true,
+            details: true,
             marks: [("a".to_owned(), PathBuf::from("/home/me/notes.md"))].into(),
         };
         assert_eq!(UiState::from_toml(&state.to_toml()).unwrap(), state);

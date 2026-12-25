@@ -205,6 +205,7 @@ command palette:
 | `Ctrl+T` | Toggle terminal (focus it if it's open but unfocused) |
 | `Shift+M` | Disk map (palette: "Disk map: what grew since last time" compares with a daily snapshot) |
 | `Shift+S` | Toggle size bars |
+| `Ctrl+D` | Toggle detail columns (size, % of parent, items, modified; they drop out as the column narrows) |
 | `Shift+L` | Largest files under this folder |
 | `Shift+U` | Duplicate files under this folder (`Shift+K` keeps the selected copy and trashes the others) |
 | `Shift+V` | Drives with free and used space (`Enter` opens, `A` disk map) |

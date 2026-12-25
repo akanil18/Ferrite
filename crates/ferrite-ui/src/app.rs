@@ -552,10 +552,12 @@ impl FerriteApp {
     fn apply_list_options(&mut self) {
         let options = self.ui_state.list_options();
         let hide_extensions = self.ui_state.hide_extensions;
+        let details = self.ui_state.details;
         self.workers.options = options;
         for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
             ex.set_list_options(options);
             ex.hide_extensions = hide_extensions;
+            ex.details = details;
         }
     }
 
@@ -1535,6 +1537,11 @@ impl FerriteApp {
                 |s| &mut s.hide_extensions,
                 "Hiding file extensions",
                 "Showing file extensions",
+            ),
+            Action::ToggleDetails => self.toggle_view(
+                |s| &mut s.details,
+                "Showing detail columns",
+                "Hiding detail columns",
             ),
             Action::Back => {
                 self.explorer.go_back();
@@ -2780,6 +2787,7 @@ impl FerriteApp {
         ex.size_bars = self.size_bars;
         ex.widths = ColumnWidths(self.ui_state.columns).clamped();
         ex.hide_extensions = self.ui_state.hide_extensions;
+        ex.details = self.ui_state.details;
         ex.tags = Arc::clone(&self.tags);
         ex
     }
@@ -5115,6 +5123,25 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(press, |ui| app.ui(ui));
+    }
+
+    #[test]
+    fn ctrl_d_toggles_detail_columns_and_remembers_them() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.settle();
+        assert!(!app.explorer.details);
+        app.dispatch(Action::ToggleDetails);
+        assert!(app.explorer.details && app.ui_state.details && app.ui_state_dirty);
+        // New panes start with the details on too.
+        let ex = app.new_explorer(tmp.path().to_path_buf());
+        assert!(ex.details);
+        app.dispatch(Action::ToggleDetails);
+        assert!(!app.explorer.details);
+        assert_eq!(
+            Keymap::default().shortcut(Action::ToggleDetails),
+            crate::keymap::Chord::parse("ctrl+d").ok()
+        );
     }
 
     #[test]
