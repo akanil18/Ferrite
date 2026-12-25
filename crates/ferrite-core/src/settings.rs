@@ -12,6 +12,15 @@ pub struct Settings {
     pub cleanup: crate::cleanup::CleanupSettings,
     #[serde(default)]
     pub path_bar: PathBarSettings,
+    #[serde(default)]
+    pub copy: CopySettings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct CopySettings {
+    /// Read every copied file back and compare it with the original.
+    #[serde(default)]
+    pub verify: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -58,7 +67,11 @@ impl Settings {
          [path_bar]\n\
          # Typing a program (cmd, wt, \"code .\") starts it in the current\n\
          # folder when the text is no file, folder or place.\n\
-         run_commands = true\n"
+         run_commands = true\n\n\
+         [copy]\n\
+         # Read every copied file back and compare it with the original.\n\
+         # Safer for bad disks and cables, but takes about twice as long.\n\
+         verify = false\n"
     }
 
     /// The roots to index: the configured ones, else `fallback`.
@@ -89,5 +102,8 @@ mod tests {
         assert!(Settings::from_toml("").unwrap().path_bar.run_commands);
         let off = Settings::from_toml("[path_bar]\nrun_commands = false").unwrap();
         assert!(!off.path_bar.run_commands);
+        assert!(!def.copy.verify);
+        let on = Settings::from_toml("[copy]\nverify = true").unwrap();
+        assert!(on.copy.verify);
     }
 }

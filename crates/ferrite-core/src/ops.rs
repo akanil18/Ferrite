@@ -4,9 +4,13 @@
 //! A batch runs as a transaction: if one step fails, the steps already done
 //! are rolled back (in reverse) before the error is reported.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use crate::copy::{self, Control, Mode};
+use crate::journal::{Group, Interrupted, Journal};
 
 /// One primitive, re-executable file operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,32 +233,343 @@ impl std::fmt::Display for OpError {
 
 /// Runs `ops` in order as one transaction.
 pub fn execute(ops: &[Op], trash: &dyn TrashBackend) -> Result<(), OpError> {
-    execute_with(ops, trash, |_| {})
+    Runner::new(trash, &Control::default()).run(ops)
 }
 
-/// [`execute`], calling `step` with the number of ops done after each one
-/// (for a progress display).
-pub fn execute_with(
-    ops: &[Op],
-    trash: &dyn TrashBackend,
-    mut step: impl FnMut(usize),
-) -> Result<(), OpError> {
-    for (i, op) in ops.iter().enumerate() {
-        let result = run(op, trash);
-        step(i + 1);
-        if let Err(error) = result {
-            let rollback_error = ops[..i]
-                .iter()
-                .rev()
-                .find_map(|done| run(&done.inverse(), trash).err());
-            return Err(OpError {
-                op: op.clone(),
-                error,
-                rollback_error,
-            });
+/// Runs batches as transactions, with progress, pause and cancel through
+/// its [`Control`] and, optionally, a journal that survives a crash.
+pub struct Runner<'a> {
+    trash: &'a dyn TrashBackend,
+    control: &'a Control,
+    /// Compare every copied file with its original.
+    pub verify: bool,
+    /// Where to keep journals; `None` for no crash safety.
+    pub journal_dir: Option<&'a Path>,
+    rename: fn(&Path, &Path) -> io::Result<()>,
+}
+
+/// Why a batch stopped.
+struct Failure {
+    /// Ops before this one are done and need rolling back.
+    done: usize,
+    /// The op that failed.
+    at: usize,
+    error: io::Error,
+    /// Cleaning up after the failed op itself failed too.
+    cleanup_error: Option<io::Error>,
+}
+
+impl Failure {
+    fn new(at: usize, error: io::Error) -> Self {
+        Self {
+            done: at,
+            at,
+            error,
+            cleanup_error: None,
         }
     }
-    Ok(())
+
+    fn into_error(self, ops: &[Op], rollback_error: Option<io::Error>) -> OpError {
+        OpError {
+            op: ops[self.at].clone(),
+            error: self.error,
+            rollback_error: rollback_error.or(self.cleanup_error),
+        }
+    }
+}
+
+impl<'a> Runner<'a> {
+    pub fn new(trash: &'a dyn TrashBackend, control: &'a Control) -> Self {
+        Self {
+            trash,
+            control,
+            verify: false,
+            journal_dir: None,
+            rename: |from, to| fs::rename(from, to),
+        }
+    }
+
+    /// Runs `ops`; if one fails (or the job is cancelled), everything done
+    /// before it is rolled back.
+    pub fn run(&self, ops: &[Op]) -> Result<(), OpError> {
+        let mut journal = self.journal_dir.and_then(|dir| {
+            Journal::create(dir, ops).unwrap_or_else(|err| {
+                log::warn!("no crash journal for this job: {err}");
+                None
+            })
+        });
+        let result = self.steps(ops, 0, None, false, &mut journal);
+        let result = result.map_err(|failure| {
+            let rollback_error = self.roll_back_ops(&ops[..failure.done]);
+            failure.into_error(ops, rollback_error)
+        });
+        if let Some(journal) = journal {
+            journal.finish();
+        }
+        result
+    }
+
+    /// Goes on with a batch a crash interrupted. If that fails nothing is
+    /// rolled back and the journal stays, so it can be tried again.
+    pub fn resume(&self, job: Interrupted) -> Result<(), OpError> {
+        let Interrupted {
+            journal,
+            ops,
+            done,
+            group,
+        } = job;
+        let mut journal = Some(journal);
+        self.steps(&ops, done, group, true, &mut journal)
+            .map_err(|failure| failure.into_error(&ops, None))?;
+        if let Some(journal) = journal {
+            journal.finish();
+        }
+        Ok(())
+    }
+
+    /// Undoes what a batch did before a crash interrupted it. Unfinished
+    /// copies go to the trash. Goes on after errors and returns the first.
+    pub fn roll_back(&self, job: Interrupted) -> io::Result<()> {
+        let mut first_error = None;
+        let mut attempt = |result: io::Result<()>| {
+            if let Err(err) = result {
+                first_error.get_or_insert(err);
+            }
+        };
+        let mut done = job.done;
+        if let Some(group) = &job.group {
+            for (from, to) in pairs(&job.ops[group.start..group.end]) {
+                if group.copied && !exists(&from) {
+                    attempt(self.trash.restore(&from));
+                }
+                // Only drop the copy when the original is there.
+                if exists(&to) && exists(&from) {
+                    attempt(self.trash.trash(&to));
+                }
+            }
+            done = group.start;
+        } else {
+            // Steps that finished after the journal last reached the disk.
+            while job.ops.get(done).is_some_and(is_complete) {
+                done += 1;
+            }
+        }
+        for op in job.ops[..done].iter().rev() {
+            attempt(run(&op.inverse(), self));
+        }
+        job.journal.finish();
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Runs inverses, newest first, stopping at the first error. Never
+    /// paused or cancelled: a half rolled back batch is worse.
+    fn roll_back_ops(&self, ops: &[Op]) -> Option<io::Error> {
+        let control = Control::default();
+        let quiet = Runner {
+            control: &control,
+            verify: false,
+            journal_dir: None,
+            ..*self
+        };
+        ops.iter()
+            .rev()
+            .find_map(|done| run(&done.inverse(), &quiet).err())
+    }
+
+    /// Runs `ops[i..]`. `group` is a copy that was interrupted at `i`; when
+    /// `resuming`, steps that turn out to be done already are skipped.
+    fn steps(
+        &self,
+        ops: &[Op],
+        mut i: usize,
+        mut group: Option<Group>,
+        resuming: bool,
+        journal: &mut Option<Journal>,
+    ) -> Result<(), Failure> {
+        self.control.set_steps(i, ops.len());
+        while i < ops.len() {
+            self.control
+                .checkpoint()
+                .map_err(|error| Failure::new(i, error))?;
+            i = if let Some(group) = group.take() {
+                self.run_group(ops, group, Mode::Resume, journal)?;
+                group.end
+            } else if resuming && is_complete(&ops[i]) {
+                i + 1
+            } else {
+                self.next_step(ops, i, journal)?
+            };
+            if let Some(journal) = journal {
+                journal.done(i);
+            }
+            self.control.set_steps(i, ops.len());
+        }
+        Ok(())
+    }
+
+    /// Runs the op at `i`, together with the ones after it that can be
+    /// copied at the same time. Returns the index of the next op.
+    fn next_step(
+        &self,
+        ops: &[Op],
+        i: usize,
+        journal: &mut Option<Journal>,
+    ) -> Result<usize, Failure> {
+        let fail = |error| Failure::new(i, error);
+        match &ops[i] {
+            Op::Copy { to, .. } => ensure_free(to).map_err(fail)?,
+            Op::Move { from, to } => {
+                if self.try_rename(from, to).map_err(fail)? {
+                    return Ok(i + 1);
+                }
+            }
+            op => {
+                run(op, self).map_err(fail)?;
+                return Ok(i + 1);
+            }
+        }
+        let group = Group {
+            start: i,
+            end: group_end(ops, i),
+            copied: false,
+        };
+        self.run_group(ops, group, Mode::Fresh, journal)?;
+        Ok(group.end)
+    }
+
+    /// Renames; `false` when the data has to be copied (another volume).
+    fn try_rename(&self, from: &Path, to: &Path) -> io::Result<bool> {
+        // On case-insensitive systems `to` "exists" when only the case
+        // changes (a.txt -> A.txt): that is the file itself.
+        if !only_case_differs(from, to) {
+            ensure_free(to)?;
+        }
+        match (self.rename)(from, to) {
+            Ok(()) => Ok(true),
+            Err(_) if exists(from) && to.parent().is_some_and(Path::exists) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Copies a group of ops at once. Moves then send the originals to the
+    /// trash.
+    fn run_group(
+        &self,
+        ops: &[Op],
+        group: Group,
+        mode: Mode,
+        journal: &mut Option<Journal>,
+    ) -> Result<(), Failure> {
+        let Group { start, end, copied } = group;
+        let pairs = pairs(&ops[start..end]);
+        if !copied {
+            if let (Mode::Fresh, Some(journal)) = (mode, journal.as_mut()) {
+                journal.start(start, end);
+            }
+            let discard = |path: &Path| self.trash.trash(path);
+            copy::copy_all(&pairs, mode, self.verify, self.control, &discard).map_err(|e| {
+                Failure {
+                    done: start,
+                    ..Failure::new(start + e.pair, e.error)
+                }
+            })?;
+        }
+        if !matches!(ops[start], Op::Move { .. }) {
+            return Ok(());
+        }
+        if let (false, Some(journal)) = (copied, journal.as_mut()) {
+            journal.copied(start, end);
+        }
+        for (n, (from, _)) in pairs.iter().enumerate() {
+            if mode == Mode::Resume && !exists(from) {
+                continue;
+            }
+            if let Err(error) = self.trash.trash(from) {
+                let cleanup_error = match mode {
+                    Mode::Fresh => self.take_back(&pairs, n),
+                    Mode::Resume => None,
+                };
+                return Err(Failure {
+                    done: start,
+                    at: start + n,
+                    error,
+                    cleanup_error,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// A move across volumes could not trash original number `trashed`:
+    /// brings the ones before it back and removes the copies.
+    fn take_back(&self, pairs: &[(PathBuf, PathBuf)], trashed: usize) -> Option<io::Error> {
+        let mut first_error = None;
+        for (n, (from, to)) in pairs.iter().enumerate() {
+            let restored = if n < trashed {
+                self.trash.restore(from)
+            } else {
+                Ok(())
+            };
+            // Keep the copy if the original did not come back.
+            if let Err(err) = restored.and_then(|()| self.trash.trash(to)) {
+                first_error.get_or_insert(err);
+            }
+        }
+        first_error
+    }
+}
+
+fn exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+fn pairs(ops: &[Op]) -> Vec<(PathBuf, PathBuf)> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Copy { from, to } | Op::Move { from, to } => Some((from.clone(), to.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// End of the run of ops from `start` that can be copied together: the same
+/// kind, into the same folder (moves also out of the same folder), to paths
+/// that are free, and from sources no earlier op of the run changes.
+fn group_end(ops: &[Op], start: usize) -> usize {
+    let (Op::Copy { from: a, to: first } | Op::Move { from: a, to: first }) = &ops[start] else {
+        return start + 1;
+    };
+    let is_copy = matches!(ops[start], Op::Copy { .. });
+    let into = first.parent();
+    let mut made: HashSet<&Path> = HashSet::from([first.as_path()]);
+    let mut end = start + 1;
+    for op in &ops[end..] {
+        let (from, to) = match op {
+            Op::Copy { from, to } if is_copy => (from, to),
+            Op::Move { from, to } if !is_copy && from.parent() == a.parent() => (from, to),
+            _ => break,
+        };
+        // The source is, is in, or contains something this run creates.
+        let depends = from.ancestors().any(|p| made.contains(p))
+            || into.is_some_and(|dir| dir.starts_with(from));
+        if to.parent() != into || depends || exists(to) || !made.insert(to) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// True if an atomic step has nothing left to do. Used after a crash, when
+/// the last steps may have run without being journaled. Copies are never
+/// judged by looks.
+fn is_complete(op: &Op) -> bool {
+    match op {
+        Op::Move { from: path, .. } | Op::Trash { path } | Op::RemoveDir { path } => !exists(path),
+        Op::Restore { path } => exists(path),
+        Op::CreateDir { path } => path.is_dir(),
+        _ => false,
+    }
 }
 
 fn ensure_free(path: &Path) -> io::Result<()> {
@@ -281,28 +596,14 @@ fn only_case_differs(from: &Path, to: &Path) -> bool {
         }
 }
 
-fn run(op: &Op, trash: &dyn TrashBackend) -> io::Result<()> {
+/// Runs one op on its own.
+fn run(op: &Op, runner: &Runner) -> io::Result<()> {
+    let trash = runner.trash;
     match op {
-        Op::Copy { from, to } => {
-            ensure_free(to)?;
-            copy_recursive(from, to)
-        }
-        Op::Move { from, to } => {
-            // On case-insensitive systems `to` "exists" when only the case
-            // changes (a.txt -> A.txt): that is the file itself.
-            if !only_case_differs(from, to) {
-                ensure_free(to)?;
-            }
-            match fs::rename(from, to) {
-                Ok(()) => Ok(()),
-                // Different volume: copy, then send the original to the trash.
-                Err(_) if from.exists() && to.parent().is_some_and(Path::exists) => {
-                    copy_recursive(from, to)?;
-                    trash.trash(from)
-                }
-                Err(e) => Err(e),
-            }
-        }
+        Op::Copy { .. } | Op::Move { .. } => runner
+            .next_step(std::slice::from_ref(op), 0, &mut None)
+            .map(|_| ())
+            .map_err(|failure| failure.error),
         Op::Trash { path } => trash.trash(path),
         Op::Restore { path } => trash.restore(path),
         Op::CreateDir { path } => {
@@ -379,20 +680,6 @@ pub fn link_name(target: &Path) -> String {
         format!("{name} - Shortcut.lnk")
     } else {
         format!("{name} (link)")
-    }
-}
-
-fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(from)?;
-    if meta.is_dir() {
-        fs::create_dir(to)?;
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        fs::copy(from, to).map(|_| ())
     }
 }
 
@@ -955,6 +1242,180 @@ mod tests {
             "other"
         );
         assert!(f.p("projects/todo.txt").exists());
+    }
+
+    /// A rename that fails as it does between two volumes.
+    fn other_volume(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::CrossesDevices.into())
+    }
+
+    fn move_both(f: &Fixture) -> [Op; 2] {
+        ["todo.txt", "voice-lab"].map(|n| Op::Move {
+            from: f.p("projects").join(n),
+            to: f.p("archive").join(n),
+        })
+    }
+
+    #[test]
+    fn moves_to_another_volume_copy_then_trash() {
+        let f = Fixture::new();
+        let control = Control::default();
+        let mut runner = Runner::new(&f.trash, &control);
+        runner.rename = other_volume;
+        let ops = move_both(&f);
+        runner.run(&ops).unwrap();
+        assert!(f.p("archive/voice-lab/notes.md").exists());
+        assert!(!f.p("projects/voice-lab").exists() && !f.p("projects/todo.txt").exists());
+        assert_eq!(control.progress().steps, 2);
+        assert_eq!(control.progress().files, 2);
+    }
+
+    /// Refuses to trash `voice-lab` where it came from (a file in use).
+    struct Stubborn<'a>(&'a FolderTrash);
+
+    impl TrashBackend for Stubborn<'_> {
+        fn trash(&self, path: &Path) -> io::Result<()> {
+            if path.ends_with("projects/voice-lab") {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.0.trash(path)
+        }
+        fn restore(&self, path: &Path) -> io::Result<()> {
+            self.0.restore(path)
+        }
+    }
+
+    #[test]
+    fn a_move_whose_original_cannot_go_is_taken_back() {
+        let f = Fixture::new();
+        let control = Control::default();
+        let trash = Stubborn(&f.trash);
+        let mut runner = Runner::new(&trash, &control);
+        runner.rename = other_volume;
+        let ops = move_both(&f);
+        let err = runner.run(&ops).unwrap_err();
+        assert_eq!(err.op, ops[1]);
+        assert!(err.rollback_error.is_none(), "{err}");
+        assert!(f.p("projects/todo.txt").exists());
+        assert!(f.p("projects/voice-lab/notes.md").exists());
+        assert_eq!(fs::read_dir(f.p("archive")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancelling_rolls_the_batch_back() {
+        let f = Fixture::new();
+        let slot: std::sync::Arc<std::sync::Mutex<Option<Control>>> = Default::default();
+        let seen = std::sync::Arc::clone(&slot);
+        let control = Control::with_waker(std::sync::Arc::new(move || {
+            if let Some(c) = seen.lock().unwrap().take() {
+                c.cancel();
+            }
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        *slot.lock().unwrap() = Some(control.clone());
+        // The first progress report cancels.
+        let err = Runner::new(&f.trash, &control)
+            .run(&move_both(&f))
+            .unwrap_err();
+        assert_eq!(err.error.kind(), io::ErrorKind::Interrupted);
+        assert!(f.p("projects/todo.txt").exists() && f.p("projects/voice-lab").exists());
+        assert_eq!(fs::read_dir(f.p("archive")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_independent_copies_run_together() {
+        let copy = |from: &str, to: &str| Op::Copy {
+            from: from.into(),
+            to: to.into(),
+        };
+        let end = |ops: &[Op]| group_end(ops, 0);
+        assert_eq!(end(&[copy("s/a", "d/a"), copy("t/b", "d/b")]), 2);
+        assert_eq!(end(&[copy("s/a", "d/a"), copy("s/a", "e/a")]), 1);
+        // The second needs the first.
+        assert_eq!(end(&[copy("s/a", "d/a"), copy("d/a", "d/b")]), 1);
+        assert_eq!(end(&[copy("s/a", "d/a"), copy("d/a/x", "d/x")]), 1);
+        assert_eq!(end(&[copy("s/a", "d/a"), copy("d", "d/b")]), 1);
+        assert_eq!(end(&[copy("s/a", "d/a"), copy("s/b", "d/a")]), 1);
+    }
+
+    /// The state after a crash in the middle of copying two items over an
+    /// existing `todo.txt`; the first is cut off, the second not started.
+    fn crash(f: &Fixture) -> (Vec<Op>, Interrupted) {
+        fs::write(f.p("archive/todo.txt"), "old").unwrap();
+        let sources = [f.p("projects/todo.txt"), f.p("projects/voice-lab")];
+        let ops = plan_transfer_with(&sources, &f.p("archive"), true, |_| OnClash::Overwrite);
+        let dir = f.p("journal");
+        let mut journal = Journal::create(&dir, &ops).unwrap().unwrap();
+        f.run(&ops[..2]).unwrap();
+        journal.done(1);
+        journal.done(2);
+        journal.start(2, 4);
+        fs::write(f.p("archive/todo.txt"), "to").unwrap();
+        drop(journal);
+        let job = crate::journal::find_interrupted(&dir).pop().unwrap();
+        (ops, job)
+    }
+
+    #[test]
+    fn an_interrupted_copy_resumes_and_can_still_be_undone() {
+        let f = Fixture::new();
+        let (ops, job) = crash(&f);
+        let control = Control::default();
+        Runner::new(&f.trash, &control).resume(job).unwrap();
+        let text = |p: &str| fs::read_to_string(f.p(p)).unwrap();
+        assert_eq!(text("archive/todo.txt"), "todo");
+        assert_eq!(text("archive/voice-lab/notes.md"), "hi");
+        assert_eq!(fs::read_dir(f.p("journal")).unwrap().count(), 0);
+        // The cut-off file took the slot in the test trash.
+        fs::remove_dir_all(f.trash.slot(&f.p("archive/todo.txt")))
+            .or_else(|_| fs::remove_file(f.trash.slot(&f.p("archive/todo.txt"))))
+            .unwrap();
+        f.undo(&ops).unwrap();
+        assert_eq!(text("archive/todo.txt"), "old");
+        assert!(!f.p("archive/voice-lab").exists());
+    }
+
+    #[test]
+    fn an_interrupted_copy_rolls_back() {
+        let f = Fixture::new();
+        let (_, job) = crash(&f);
+        let control = Control::default();
+        Runner::new(&f.trash, &control).roll_back(job).unwrap();
+        assert_eq!(fs::read_to_string(f.p("archive/todo.txt")).unwrap(), "old");
+        assert!(!f.p("archive/voice-lab").exists());
+        assert!(f.p("projects/todo.txt").exists());
+        assert_eq!(fs::read_dir(f.p("journal")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_move_interrupted_while_trashing_rolls_back_or_finishes() {
+        for resume in [true, false] {
+            let f = Fixture::new();
+            let ops = move_both(&f);
+            let dir = f.p("journal");
+            let mut journal = Journal::create(&dir, &ops).unwrap().unwrap();
+            journal.start(0, 2);
+            let copies: Vec<Op> = pairs(&ops)
+                .into_iter()
+                .map(|(from, to)| Op::Copy { from, to })
+                .collect();
+            f.run(&copies).unwrap();
+            journal.copied(0, 2);
+            f.trash.trash(&f.p("projects/todo.txt")).unwrap();
+            drop(journal);
+            let job = crate::journal::find_interrupted(&dir).pop().unwrap();
+            let control = Control::default();
+            let runner = Runner::new(&f.trash, &control);
+            if resume {
+                runner.resume(job).unwrap();
+            } else {
+                runner.roll_back(job).unwrap();
+            }
+            for name in ["todo.txt", "voice-lab"] {
+                assert_eq!(f.p("archive").join(name).exists(), resume);
+                assert_eq!(f.p("projects").join(name).exists(), !resume);
+            }
+        }
     }
 
     #[test]
