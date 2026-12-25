@@ -350,10 +350,14 @@ mod tests {
         let paths = [one, sub, two];
         let data = sys::data_object(&paths).unwrap();
         let mut seen = file_list(&data);
-        // The shell may put the item under the pointer first.
+        // The shell spells out short names (`RUNNER~1`) and picks the order.
         let mut want = paths.to_vec();
-        seen.sort();
-        want.sort();
+        for list in [&mut seen, &mut want] {
+            for path in list.iter_mut() {
+                *path = std::fs::canonicalize(&path).unwrap();
+            }
+            list.sort();
+        }
         assert_eq!(seen, want);
     }
 
