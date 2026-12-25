@@ -56,6 +56,7 @@ Rules:
 - Every slow job (listing, preview, git status, size calculation) is cancellable. When the selection changes, cancel the old job.
 - Lists render only the visible rows. A folder with 100,000 entries must open and scroll smoothly.
 - File operations (copy, move, rename, delete) go through one `Operation` type that records an inverse, so undo/redo works for all of them.
+- Batches run through `ferrite_core::ops::Runner`. Data is copied only by `ferrite_core::copy` (parallel except on seek-penalty disks; progress, pause and cancel through `copy::Control`). Batches that copy data write a journal (`ferrite_core::journal`, `journal/` in the data dir) before touching anything; one left behind by a crash is offered for resume or rollback at the next start. Benchmark: `cargo run -p ferrite-core --release --example copy_bench -- <empty dir>`.
 
 ## 4. Design spec (match this exactly)
 

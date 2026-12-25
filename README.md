@@ -82,7 +82,15 @@ Runs on **Windows, Linux and macOS**.
   delete. Each operation runs as one transaction and rolls back if it fails.
 - **Name clashes** on copy or move ask what to do: `O` overwrite (the old one
   goes to the trash, so undo brings it back), `S` skip, `K` keep both, `A` for
-  all of them. Long batches show their progress in the status bar.
+  all of them.
+- **Fast, crash-safe copies:** several files at once on SSDs, one at a time on
+  hard disks, keeping times, attributes and alternate data streams. The status
+  bar shows files, bytes, speed and time left. "Pause or resume" and "Cancel
+  the running copy or move" are in the palette (cancelling rolls back); bind
+  them in `keys.toml` as `pause_file_operation` and `cancel_file_operation`.
+  If Ferrite or the PC goes down in the middle, the next start offers to
+  resume, undo or leave it. `verify = true` under `[copy]` in `config.toml`
+  compares every copied file with its original.
 - **Bulk rename** (`Ctrl+R`): selected names open as editable text, one per
   line, with multi-cursor editing. `:w` or `Ctrl+S` applies, after checking
   for name collisions.
@@ -512,8 +520,7 @@ Open work is tracked in
 [rustyfiles](https://github.com/gelenmedya/rustyfiles), tracked in
 [#84](https://github.com/akanil18/Ferrite/issues/84). This covers live folder
 updates, panic handling and a crash log, a saved index that takes little
-memory, low-priority background work, fast Recycle Bin deletes, a fast copy
-engine, fuzzing, and published benchmarks.
+memory, low-priority background work, fast Recycle Bin deletes, fuzzing, and published benchmarks.
 
 **Replacing Windows File Explorer**
 ([`explorer-parity`](https://github.com/akanil18/Ferrite/issues?q=is%3Aissue+is%3Aopen+label%3Aexplorer-parity),
