@@ -25,6 +25,12 @@
 --       (no shell) and without a console window; it is killed when the
 --       timeout or the call's 2 s limit runs out.
 --
+-- Commands may also take `when = { extensions = { "png" } }` (show only for
+-- matching selections, also in the right-click menu) and `timeout = 30`
+-- (seconds), and call ferrite.copy / ferrite.move / ferrite.trash (undoable,
+-- run after the command returns), ferrite.progress(fraction, text) and
+-- ferrite.settings() ([plugins.example] in config.toml). See docs/plugins.md.
+--
 -- Trust: plugins run with your rights. ferrite.fs and ferrite.run can read
 -- any file you can and start any program, so only install plugins you have
 -- read. A call that runs too long is stopped; one stuck outside Lua (for

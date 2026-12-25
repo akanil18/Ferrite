@@ -57,7 +57,7 @@ use ferrite_core::tags::Tags;
 use ferrite_core::ui_state::UiState;
 use ferrite_core::workspace::{TabLayout, Workspace, Workspaces};
 use ferrite_index::service::{IndexHandle, Response};
-use ferrite_plugins::{CommandContext, HostEvent, PluginCommand, PluginHost, Reply};
+use ferrite_plugins::{CommandContext, FileRequest, HostEvent, PluginCommand, PluginHost, Reply};
 
 /// Waiting for the letter after `m` or `'`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +212,8 @@ pub struct FerriteApp {
     git_checked_at: f64,
     plugins: Option<PluginHost>,
     pub plugin_commands: Vec<PluginCommand>,
+    /// `[plugins.*]` from config.toml, handed to the plugin host.
+    plugin_settings: ferrite_plugins::PluginSettings,
     /// The plugin host has reported its commands at least once.
     plugins_loaded: bool,
     config: Option<ConfigWatcher>,
@@ -339,6 +341,7 @@ impl FerriteApp {
             git_checked_at: 0.0,
             plugins: None,
             plugin_commands: Vec::new(),
+            plugin_settings: Default::default(),
             plugins_loaded: false,
             config: None,
             dir_watch: DirWatcher::start(workers.waker()).ok(),
@@ -423,6 +426,10 @@ impl FerriteApp {
         let roots = settings.roots_or(&self.fallback_roots);
         self.cleanup_settings = settings.cleanup.clone();
         self.run_commands = settings.path_bar.run_commands;
+        self.plugin_settings = ferrite_plugins::settings_from_config(text);
+        if let Some(host) = &self.plugins {
+            host.set_settings(self.plugin_settings.clone());
+        }
         let Some(start) = &self.index_starter else {
             return Vec::new();
         };
@@ -633,6 +640,7 @@ impl FerriteApp {
         for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
             ex.workers_mut().set_plugins(previewer.clone());
         }
+        host.set_settings(self.plugin_settings.clone());
         self.plugins = Some(host);
     }
 
@@ -718,12 +726,23 @@ impl FerriteApp {
                 HostEvent::Hung { plugin, what } => self.toasts.error(format!(
                     "Plugin {plugin} stopped answering ({what}): it is off until you save it again"
                 )),
-                HostEvent::Ran { result, .. } => match result {
-                    Ok(Reply::Toast(text)) => self.toasts.info(text),
-                    Ok(Reply::Navigate(dir)) => self.explorer.navigate_to(dir, None),
-                    Ok(Reply::Nothing) => {}
-                    Err(err) => self.toasts.error(format!("Plugin command failed: {err}")),
-                },
+                HostEvent::Ran { id, result, files } => {
+                    self.toasts.end_progress(&format!("plugin.{id}"));
+                    self.plugin_files(files);
+                    match result {
+                        Ok(Reply::Toast(text)) => self.toasts.info(text),
+                        Ok(Reply::Navigate(dir)) => self.explorer.navigate_to(dir, None),
+                        Ok(Reply::Nothing) => {}
+                        Err(err) => self.toasts.error(format!("Plugin command failed: {err}")),
+                    }
+                }
+                HostEvent::Progress { id, fraction, text } => {
+                    let text = match fraction {
+                        Some(f) => format!("{text} ({:.0}%)", f * 100.0),
+                        None => text,
+                    };
+                    self.toasts.progress(&format!("plugin.{id}"), text);
+                }
             }
         }
     }
@@ -746,6 +765,63 @@ impl FerriteApp {
                 unknown.join(", ")
             ));
         }
+    }
+
+    /// Runs the file operations a plugin command queued, through the same
+    /// log as Ferrite's own (so they can be undone).
+    fn plugin_files(&mut self, files: Vec<FileRequest>) {
+        for request in files {
+            let request = match request {
+                FileRequest::Copy { sources, dest } => Request::Transfer {
+                    sources,
+                    dest,
+                    copy: true,
+                },
+                FileRequest::Move { sources, dest } => Request::Transfer {
+                    sources,
+                    dest,
+                    copy: false,
+                },
+                FileRequest::Trash { paths } => Request::Run {
+                    ops: paths.into_iter().map(|path| Op::Trash { path }).collect(),
+                    label: None,
+                    select: None,
+                },
+            };
+            self.file_ops.request(request);
+        }
+    }
+
+    /// The selection as (path, is folder), for plugin `when` filters.
+    fn plugin_selection(&self) -> Vec<(PathBuf, bool)> {
+        let current = &self.explorer.current;
+        let dirs: std::collections::HashSet<&str> = current
+            .entries
+            .iter()
+            .filter(|e| e.is_dir())
+            .map(|e| e.name.as_str())
+            .collect();
+        self.explorer
+            .targets()
+            .into_iter()
+            .map(|p| {
+                let is_dir = p
+                    .file_name()
+                    .is_some_and(|n| dirs.contains(n.to_string_lossy().as_ref()));
+                (p, is_dir)
+            })
+            .collect()
+    }
+
+    /// Plugin commands that fit the selection: (id, title).
+    fn plugin_commands_for_selection(&self, only_filtered: bool) -> Vec<(String, String)> {
+        let selection = self.plugin_selection();
+        self.plugin_commands
+            .iter()
+            .filter(|c| !only_filtered || c.when.is_some())
+            .filter(|c| c.applies(&selection))
+            .map(|c| (c.id.clone(), c.title.clone()))
+            .collect()
     }
 
     fn run_plugin(&mut self, id: &str) {
@@ -2746,19 +2822,22 @@ impl FerriteApp {
     }
 
     fn palette_ui(&mut self, ctx: &Context, screen: Rect) {
-        let Some(picker) = &mut self.palette else {
+        if self.palette.is_none() {
             return;
-        };
+        }
         let items: Vec<(PaletteEntry, String)> = Action::ALL
             .iter()
             .filter(|a| a.available())
             .map(|a| (PaletteEntry::Action(*a), a.title().to_owned()))
             .chain(
-                self.plugin_commands
-                    .iter()
-                    .map(|c| (PaletteEntry::Plugin(c.id.clone()), c.title.clone())),
+                self.plugin_commands_for_selection(false)
+                    .into_iter()
+                    .map(|(id, title)| (PaletteEntry::Plugin(id), title)),
             )
             .collect();
+        let Some(picker) = &mut self.palette else {
+            return;
+        };
         let keymap = &self.keymap;
         let detail = |entry: &PaletteEntry| match entry {
             PaletteEntry::Action(a) => palette::shortcut_label(keymap, a),
@@ -3641,6 +3720,10 @@ impl FerriteApp {
                     self.dispatch(action);
                 }
             }
+            context_menu::Outcome::Plugin(id) => {
+                self.context_menu = None;
+                self.run_plugin(&id);
+            }
             context_menu::Outcome::More => {
                 self.context_menu = None;
                 let targets = if on_items {
@@ -3660,7 +3743,13 @@ impl FerriteApp {
                 .current
                 .selected_entry()
                 .is_some_and(|e| ferrite_core::archive::format_of(&e.name).is_some());
-        self.context_menu = Some(ContextMenu::new(pos, on_items, archive));
+        // Plugin commands with a `when` filter that fits the selection.
+        let plugins = if on_items {
+            self.plugin_commands_for_selection(true)
+        } else {
+            Vec::new()
+        };
+        self.context_menu = Some(ContextMenu::new(pos, on_items, archive).with_plugins(plugins));
     }
 
     /// Shift+F10: the menu under the selected row.
@@ -6000,6 +6089,40 @@ mod tests {
                 .and_then(|p| p.content.as_deref())
                 .is_some_and(|c| matches!(c, ferrite_preview::Preview::Code { language, .. } if language == "Table"))
         });
+    }
+
+    #[test]
+    fn plugin_file_operations_are_undoable_and_menus_filter_by_when() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        let plugins = tempfile::tempdir().unwrap();
+        fs::write(
+            plugins.path().join("bin.lua"),
+            r#"ferrite.command { id = "bin_md", title = "Trash Markdown",
+                 when = { extensions = { "md" } },
+                 run = function(ctx) ferrite.trash(ctx.selected) end }"#,
+        )
+        .unwrap();
+        app.set_plugins(PluginHost::start(plugins.path().to_path_buf(), || {}));
+        pump_until(&mut app, |a| !a.plugin_commands.is_empty());
+        // alpha (a folder) is selected: the command doesn't fit.
+        assert!(app.plugin_commands_for_selection(true).is_empty());
+        app.explorer.perform(Action::Last); // readme.md
+        assert_eq!(app.plugin_commands_for_selection(true).len(), 1);
+        app.open_context_menu(egui::Pos2::ZERO, true);
+        let menu = app.context_menu.take().unwrap();
+        assert_eq!(
+            menu.plugins,
+            [("bin_md".to_owned(), "Trash Markdown".to_owned())]
+        );
+
+        app.run_plugin("bin_md");
+        pump_until(&mut app, |a| {
+            !a.current_names().contains(&"readme.md".to_owned())
+        });
+        assert!(!tmp.path().join("readme.md").exists());
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(tmp.path().join("readme.md").exists());
     }
 
     #[test]

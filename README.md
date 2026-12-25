@@ -371,6 +371,12 @@ libraries, but not `io` or `os`. Instead they use:
 | `ferrite.env(name)`, `ferrite.home` | An environment variable; your home folder |
 | `ferrite.run { cmd, args, cwd, timeout }` | Starts a program directly (no shell, no console window) and returns `{ code, stdout, stderr, timed_out }`; it is killed when its timeout or the 2 s limit runs out |
 
+Commands can also queue undoable file operations (`ferrite.copy`,
+`ferrite.move`, `ferrite.trash`), read their own `[plugins.<name>]` settings
+from `config.toml`, report progress, ask for a longer time limit, and show
+only for matching files (also in the right-click menu). See
+[`docs/plugins.md`](docs/plugins.md) for a tutorial and the full API.
+
 **Trust:** plugins run with your rights: they can read any file you can and
 start any program. Only install plugins you have read. If a call gets stuck
 outside Lua (say, reading from a network share that stopped answering),

@@ -13,6 +13,8 @@ const ROW: f32 = 30.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
     Action(Action),
+    /// A plugin command, by its index in [`ContextMenu::plugins`].
+    Plugin(usize),
     /// The Windows shell menu.
     More,
     Separator,
@@ -23,6 +25,8 @@ pub enum Outcome {
     Open,
     Close,
     Run(Action),
+    /// Run this plugin command.
+    Plugin(String),
     /// Show the shell menu.
     More,
 }
@@ -32,6 +36,8 @@ pub struct ContextMenu {
     /// On the selected items (else the folder's empty space).
     pub on_items: bool,
     pub entries: Vec<Entry>,
+    /// Plugin commands shown: (id, title).
+    pub plugins: Vec<(String, String)>,
     selected: Option<usize>,
     opened_at: Option<f64>,
     /// The frame it opened in: that click must not close it.
@@ -83,14 +89,33 @@ impl ContextMenu {
             pos,
             on_items,
             entries,
+            plugins: Vec::new(),
             selected: None,
             opened_at: None,
             first_frame: true,
         }
     }
 
-    fn title(&self, entry: Entry) -> &'static str {
+    /// Adds plugin commands (id, title) after Ferrite's own entries.
+    pub fn with_plugins(mut self, plugins: Vec<(String, String)>) -> Self {
+        if plugins.is_empty() {
+            return self;
+        }
+        let at = self
+            .entries
+            .iter()
+            .position(|e| *e == Entry::More)
+            .map_or(self.entries.len(), |i| i - 1);
+        let mut add = vec![Entry::Separator];
+        add.extend((0..plugins.len()).map(Entry::Plugin));
+        self.entries.splice(at..at, add);
+        self.plugins = plugins;
+        self
+    }
+
+    fn title(&self, entry: Entry) -> &str {
         match entry {
+            Entry::Plugin(i) => self.plugins.get(i).map_or("", |(_, t)| t.as_str()),
             Entry::Action(Action::ToggleTerminal) => "Open terminal here",
             Entry::Action(Action::Properties) if !self.on_items => "Folder properties",
             Entry::Action(action) => action.title(),
@@ -117,9 +142,13 @@ impl ContextMenu {
         }
     }
 
-    fn outcome(entry: Entry) -> Outcome {
+    fn outcome(&self, entry: Entry) -> Outcome {
         match entry {
             Entry::Action(action) => Outcome::Run(action),
+            Entry::Plugin(i) => self
+                .plugins
+                .get(i)
+                .map_or(Outcome::Open, |(id, _)| Outcome::Plugin(id.clone())),
             Entry::More => Outcome::More,
             Entry::Separator => Outcome::Open,
         }
@@ -149,7 +178,7 @@ impl ContextMenu {
             self.step(-1);
         }
         if enter && let Some(i) = self.selected {
-            return Self::outcome(self.entries[i]);
+            return self.outcome(self.entries[i]);
         }
 
         let height: f32 = self
@@ -201,13 +230,14 @@ impl ContextMenu {
                         ui.painter().text(
                             pos2(rect.left() + 10.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            self.title(entry),
+                            self.title(entry).to_owned(),
                             theme::ui_font(theme::ROW_FONT_SIZE - 1.5),
                             theme::text(),
                         );
                         let hint = match entry {
                             Entry::Action(action) => palette::shortcut_label(keymap, &action),
                             Entry::More => Some("▸".to_owned()),
+                            Entry::Plugin(_) => Some("plugin".to_owned()),
                             Entry::Separator => None,
                         };
                         if let Some(hint) = hint {
@@ -226,7 +256,7 @@ impl ContextMenu {
                 });
             });
         if let Some(entry) = picked {
-            return Self::outcome(entry);
+            return self.outcome(entry);
         }
         // A click anywhere else closes it.
         let outside = ctx.input(|i| {

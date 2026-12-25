@@ -25,6 +25,8 @@ struct Toast {
     created: Option<f64>,
     /// Clicking the toast opens this folder.
     link: Option<PathBuf>,
+    /// Progress toasts are updated in place under this key.
+    key: Option<String>,
 }
 
 impl Toast {
@@ -70,9 +72,38 @@ impl Toasts {
             kind,
             created: None,
             link: None,
+            key: None,
         });
         if self.items.len() > 4 {
             self.items.remove(0);
+        }
+    }
+
+    /// Shows `text` as the progress of `key`, replacing its last update
+    /// (and keeping it up).
+    pub fn progress(&mut self, key: &str, text: impl Into<String>) {
+        let text = text.into();
+        if let Some(t) = self
+            .items
+            .iter_mut()
+            .find(|t| t.key.as_deref() == Some(key))
+        {
+            t.text = text;
+            t.created = None;
+            return;
+        }
+        self.push(text, ToastKind::Info);
+        if let Some(last) = self.items.last_mut() {
+            last.key = Some(key.to_owned());
+        }
+    }
+
+    /// Lets the progress toast of `key` go (it fades as usual).
+    pub fn end_progress(&mut self, key: &str) {
+        for t in &mut self.items {
+            if t.key.as_deref() == Some(key) {
+                t.key = None;
+            }
         }
     }
 
