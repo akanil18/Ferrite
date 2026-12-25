@@ -52,6 +52,16 @@ pub fn period(modified: i64, today_start: i64) -> Option<Period> {
 }
 
 /// `14:32` for today, `Mon 09:10` within the week, else `2026-12-01`.
+/// `2026-12-25 14:32`, local time.
+pub fn full_time(secs: i64) -> String {
+    match Local.timestamp_opt(secs, 0) {
+        LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => {
+            t.format("%Y-%m-%d %H:%M").to_string()
+        }
+        LocalResult::None => String::new(),
+    }
+}
+
 pub fn short_time(secs: i64, today_start: i64) -> String {
     let (LocalResult::Single(t) | LocalResult::Ambiguous(t, _)) = Local.timestamp_opt(secs, 0)
     else {

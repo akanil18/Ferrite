@@ -215,7 +215,7 @@ command palette:
 | `Shift+B` | Recycle Bin (`Enter` restores, `Del` deletes for good after asking; palette: "Empty Recycle Bin…") |
 | `Shift+C` | Clean up suggestions: build output, caches, temp files, old downloads (`Shift+X` trashes a whole group, with undo; add rules under `[cleanup]` in `config.toml`) |
 | `Ctrl+Alt+N` | New text file (palette: "New…" for other types and shortcuts) |
-| `Alt+Enter` | Properties (Windows) |
+| `Alt+Enter` | Properties: type, sizes (also on disk), contents, dates, opens with; R / H toggle read-only / hidden (undoable); W opens the Windows dialog |
 | `F12` | Show frame times |
 
 ---

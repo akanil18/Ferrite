@@ -27,6 +27,7 @@ pub mod ops;
 pub mod paths;
 pub mod places;
 pub mod priority;
+pub mod properties;
 pub mod recycle_bin;
 pub mod rename;
 pub mod settings;

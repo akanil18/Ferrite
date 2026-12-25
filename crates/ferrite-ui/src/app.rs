@@ -31,6 +31,7 @@ use crate::palette::{self, Outcome as PickerOutcome, Picker};
 use crate::path_edit::{self, PathEdit};
 use crate::perf::FrameStats;
 use crate::prompt::{self, Prompt};
+use crate::properties_view::{self, PropertiesView};
 use crate::rename_view::{self, RenameSession};
 use crate::search_view::{self, IndexStatus, SearchView};
 use crate::sys_clip::{ClipEvent, PasteTarget, SysClip};
@@ -148,6 +149,7 @@ pub struct FerriteApp {
     new_menu: Option<NewMenu>,
     preset_picker: Option<Picker<Preset>>,
     drives: Option<DrivesView>,
+    properties: Option<PropertiesView>,
     /// A yes/no question about Recycle Bin items to delete for good.
     confirm: Option<(Confirm, Vec<ferrite_core::bin::Item>)>,
     /// Ask to empty the Recycle Bin once its listing arrives.
@@ -281,6 +283,7 @@ impl FerriteApp {
             new_menu: None,
             conflict_view: ConflictView::default(),
             drives: None,
+            properties: None,
             extract_to: None,
             cleanup_settings: Default::default(),
             space_history: Default::default(),
@@ -847,6 +850,7 @@ impl FerriteApp {
         self.preset_ui(&ctx, ui.max_rect());
         self.conflict_ui(&ctx, ui.max_rect());
         self.drives_ui(&ctx, ui.max_rect());
+        self.properties_ui(&ctx, ui.max_rect());
         self.confirm_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
@@ -1139,6 +1143,7 @@ impl FerriteApp {
             || self.preset_picker.is_some()
             || self.file_ops.conflict().is_some()
             || self.drives.is_some()
+            || self.properties.is_some()
             || self.confirm.is_some()
         {
             return; // they read their own keys while drawing
@@ -1568,9 +1573,14 @@ impl FerriteApp {
                 self.launch(Launch::RunAsAdmin, files);
             }
             Action::Properties => {
-                let target = self.explorer.targets().into_iter().next();
-                let target = target.or_else(|| self.explorer.current.dir.clone());
-                self.launch(Launch::Properties, target.into_iter().collect());
+                let mut targets = self.explorer.targets();
+                if targets.is_empty() {
+                    targets.extend(self.explorer.current.dir.clone());
+                }
+                if !targets.is_empty() {
+                    let waker = self.workers.waker();
+                    self.properties = Some(PropertiesView::new(targets, waker));
+                }
             }
             Action::KeyPreset => {
                 self.preset_picker = Some(Picker::new("Choose your keys…"));
@@ -3281,6 +3291,25 @@ impl FerriteApp {
         }
         if ready && std::mem::take(&mut self.empty_bin_when_loaded) {
             self.confirm_purge(all);
+        }
+    }
+
+    fn properties_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some(view) = &mut self.properties else {
+            return;
+        };
+        match view.ui(ctx, screen) {
+            properties_view::Outcome::Open => {}
+            properties_view::Outcome::Close => self.properties = None,
+            properties_view::Outcome::Run(ops) => self.file_ops.request(Request::Run {
+                ops,
+                label: None,
+                select: None,
+            }),
+            properties_view::Outcome::SystemDialog(path) => {
+                self.properties = None;
+                self.launch(Launch::Properties, vec![path]);
+            }
         }
     }
 

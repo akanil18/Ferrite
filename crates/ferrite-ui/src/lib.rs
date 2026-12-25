@@ -24,6 +24,7 @@ pub mod path_edit;
 pub mod perf;
 pub mod popup;
 pub mod prompt;
+pub mod properties_view;
 pub mod rename_view;
 pub mod search_view;
 pub mod sys_clip;

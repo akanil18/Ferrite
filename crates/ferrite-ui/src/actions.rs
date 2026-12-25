@@ -439,11 +439,7 @@ impl Action {
         if bin {
             return ferrite_core::bin::SUPPORTED;
         }
-        cfg!(windows)
-            || !matches!(
-                self,
-                Action::OpenWith | Action::RunAsAdmin | Action::Properties
-            )
+        cfg!(windows) || !matches!(self, Action::OpenWith | Action::RunAsAdmin)
     }
 
     pub fn from_id(id: &str) -> Option<Action> {

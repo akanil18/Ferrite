@@ -42,6 +42,12 @@ pub enum Op {
         inner: String,
         dest: PathBuf,
     },
+    /// Set read-only and hidden (`to`); `from` is what they were, for undo.
+    SetAttributes {
+        path: PathBuf,
+        to: (bool, bool),
+        from: (bool, bool),
+    },
 }
 
 impl Op {
@@ -59,6 +65,11 @@ impl Op {
             Op::RemoveDir { path } => Op::CreateDir { path: path.clone() },
             Op::Zip { dest, .. } | Op::Extract { dest, .. } => Op::Trash { path: dest.clone() },
             Op::CreateFile { path, .. } | Op::Link { path, .. } => Op::Trash { path: path.clone() },
+            Op::SetAttributes { path, to, from } => Op::SetAttributes {
+                path: path.clone(),
+                to: *from,
+                from: *to,
+            },
         }
     }
 
@@ -73,9 +84,9 @@ impl Op {
             | Op::CreateDir { path }
             | Op::RemoveDir { path } => parent(path).into_iter().collect(),
             Op::Zip { dest, .. } | Op::Extract { dest, .. } => parent(dest).into_iter().collect(),
-            Op::CreateFile { path, .. } | Op::Link { path, .. } => {
-                parent(path).into_iter().collect()
-            }
+            Op::CreateFile { path, .. }
+            | Op::Link { path, .. }
+            | Op::SetAttributes { path, .. } => parent(path).into_iter().collect(),
         }
     }
 }
@@ -308,6 +319,7 @@ fn run(op: &Op, trash: &dyn TrashBackend) -> io::Result<()> {
             inner,
             dest,
         } => crate::archive::extract(archive, inner, dest, &|p| trash.trash(p)),
+        Op::SetAttributes { path, to, .. } => crate::properties::set_attrs(path, to.0, to.1),
     }
 }
 
@@ -429,6 +441,7 @@ pub fn describe(op: &Op) -> String {
         Op::Extract { archive, dest, .. } => {
             format!("Extracted {} to {}", file_name(archive), dir_name(dest))
         }
+        Op::SetAttributes { path, .. } => format!("Changed the attributes of {}", file_name(path)),
     }
 }
 
@@ -492,6 +505,9 @@ pub fn describe_undo(ops: &[Op]) -> String {
         | [Op::CreateDir { path: gone }]
         | [Op::Restore { path: gone }] => format!("Undone: removed {}", file_name(gone)),
         [Op::RemoveDir { path }] => format!("Undone: {} is back", file_name(path)),
+        [Op::SetAttributes { path, .. }] => {
+            format!("Undone: {} has its old attributes", file_name(path))
+        }
         _ => format!("Undone: {} changes", ops.len()),
     }
 }

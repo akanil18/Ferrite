@@ -35,6 +35,14 @@ pub fn load_bytes(bytes: &[u8], cancel: &CancelToken) -> Option<Preview> {
     }
 }
 
+/// Width, height and format of an image file, read from its header only.
+pub fn dimensions(path: &Path) -> Option<(u32, u32, String)> {
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let format = format!("{:?}", reader.format()?).to_uppercase();
+    let (w, h) = reader.into_dimensions().ok()?;
+    Some((w, h, format))
+}
+
 fn decode(path: &Path, cancel: &CancelToken) -> Result<Option<Preview>, String> {
     let open = || -> Result<ImageReader<_>, String> {
         ImageReader::open(path)

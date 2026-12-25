@@ -337,7 +337,8 @@ fn landing_name(ops: &[Op]) -> Option<String> {
             Op::Zip { dest, .. }
             | Op::Extract { dest, .. }
             | Op::CreateFile { path: dest, .. }
-            | Op::Link { path: dest, .. } => Some(dest),
+            | Op::Link { path: dest, .. }
+            | Op::SetAttributes { path: dest, .. } => Some(dest),
             Op::Trash { .. } | Op::RemoveDir { .. } => None,
         })?;
     // Temp names from two-phase renames are not worth selecting.
