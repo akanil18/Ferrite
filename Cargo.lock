@@ -1845,6 +1845,7 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+ "toml_edit",
  "trash",
  "windows-sys 0.61.2",
  "zip",
@@ -6384,6 +6385,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

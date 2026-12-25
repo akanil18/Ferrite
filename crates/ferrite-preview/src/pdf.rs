@@ -50,11 +50,15 @@ pub fn library_dirs(
 
 /// [`library_dirs`] for this process.
 fn search_dirs() -> Vec<PathBuf> {
-    library_dirs(
+    let mut dirs = library_dirs(
         std::env::current_exe().ok().as_deref(),
         std::env::var_os("FERRITE_PDFIUM").map(PathBuf::from),
         ferrite_core::config::config_dir(),
-    )
+    );
+    if let Some(set) = crate::limits::pdf_library() {
+        dirs.insert(0, set);
+    }
+    dirs
 }
 
 /// The missing-library message with the folders searched.

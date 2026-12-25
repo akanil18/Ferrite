@@ -26,6 +26,16 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The defaults with the size set in `config.toml`.
+    pub fn configured() -> Self {
+        Self {
+            max_bytes: crate::limits::text_bytes(),
+            ..Self::default()
+        }
+    }
+}
+
 const READ_CHUNK: usize = 16 * 1024;
 const BINARY_SNIFF: usize = 8 * 1024;
 const TAB: &str = "    ";

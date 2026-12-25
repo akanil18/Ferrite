@@ -9,6 +9,7 @@ pub mod cleanup;
 pub mod cloud;
 pub mod compare;
 pub mod config;
+pub mod config_edit;
 pub mod config_watch;
 pub mod copy;
 pub mod csv;

@@ -11,9 +11,6 @@ use crate::{ImagePreview, Preview};
 
 /// Longest side of the pixels sent to the UI.
 pub const MAX_SIDE: u32 = 1600;
-/// Images with more pixels than this are not decoded (memory).
-const MAX_PIXELS: u64 = 120_000_000;
-
 /// Loads an image preview. `None` if cancelled.
 pub fn load(path: &Path, cancel: &CancelToken) -> Option<Preview> {
     match decode(path, cancel) {
@@ -62,7 +59,8 @@ fn decode_with<R: std::io::BufRead + std::io::Seek>(
         .map(|f| format!("{f:?}").to_uppercase())
         .unwrap_or_else(|| "Image".to_owned());
     let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+    let max_pixels = crate::limits::image_pixels();
+    if u64::from(width) * u64::from(height) > max_pixels {
         return Ok(Some(Preview::Unavailable(format!(
             "{format} · {width} × {height}: too large to preview"
         ))));
@@ -75,7 +73,7 @@ fn decode_with<R: std::io::BufRead + std::io::Seek>(
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(64_000);
     limits.max_image_height = Some(64_000);
-    limits.max_alloc = Some(MAX_PIXELS * 4 + (64 << 20));
+    limits.max_alloc = Some(max_pixels * 4 + (64 << 20));
     reader.limits(limits);
     let image = reader.decode().map_err(|e| e.to_string())?;
     if cancel.is_cancelled() {

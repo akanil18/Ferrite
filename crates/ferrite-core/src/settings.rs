@@ -7,6 +7,12 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Settings {
     #[serde(default)]
+    pub general: GeneralSettings,
+    #[serde(default)]
+    pub preview: PreviewSettings,
+    #[serde(default)]
+    pub log: LogSettings,
+    #[serde(default)]
     pub index: IndexSettings,
     #[serde(default)]
     pub cleanup: crate::cleanup::CleanupSettings,
@@ -18,6 +24,62 @@ pub struct Settings {
     pub ui: UiSettings,
     #[serde(default)]
     pub remote: RemoteSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct GeneralSettings {
+    /// Folder opened when Ferrite starts without one; empty means the
+    /// folder it was started in.
+    pub start_folder: PathBuf,
+    /// A second launch opens a tab in the running Ferrite.
+    pub single_instance: bool,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            start_folder: PathBuf::new(),
+            single_instance: true,
+        }
+    }
+}
+
+/// How much previews read, and where the PDF library is.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PreviewSettings {
+    /// Text read from the start of a file, in KB.
+    pub text_kb: u32,
+    /// Images with more pixels than this are not decoded.
+    pub image_megapixels: u32,
+    /// Folder of the pdfium library; empty means the usual places.
+    pub pdf_library: PathBuf,
+}
+
+impl Default for PreviewSettings {
+    fn default() -> Self {
+        Self {
+            text_kb: 256,
+            image_megapixels: 120,
+            pdf_library: PathBuf::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LogSettings {
+    /// error, warn, info, debug or trace.
+    pub level: String,
+}
+
+impl Default for LogSettings {
+    fn default() -> Self {
+        Self {
+            level: "info".to_owned(),
+        }
+    }
 }
 
 /// Remote locations. Never holds secrets.
@@ -78,6 +140,9 @@ pub struct IndexSettings {
     /// Folders to index; empty means the home folder.
     #[serde(default)]
     pub roots: Vec<PathBuf>,
+    /// Folder names never entered; `None` means the built-in list.
+    #[serde(default)]
+    pub skip: Option<Vec<String>>,
 }
 
 impl Settings {
@@ -87,10 +152,19 @@ impl Settings {
 
     pub fn default_toml() -> &'static str {
         "# Ferrite settings. Saved changes apply at once.\n\n\
+         [general]\n\
+         # Folder opened when Ferrite starts without one. Empty means the folder\n\
+         # it was started in.\n\
+         start_folder = \"\"\n\
+         # Starting Ferrite again opens a tab in the running one.\n\
+         single_instance = true\n\n\
          [index]\n\
          # Folders indexed for search, the timeline and folder sizes.\n\
          # Empty means your home folder. Example: roots = [\"D:/work\", \"E:/photos\"]\n\
-         roots = []\n\n\
+         roots = []\n\
+         # Folder names left out of the index. Without this line: .git,\n\
+         # node_modules, target, AppData and a few more.\n\
+         # skip = [\"node_modules\", \".git\"]\n\n\
          [cleanup]\n\
          # More folder names that hold build output, and more cache folders,\n\
          # for \"Clean up suggestions\". Example: folders = [\"out\"]\n\
@@ -104,6 +178,16 @@ impl Settings {
          # Read every copied file back and compare it with the original.\n\
          # Safer for bad disks and cables, but takes about twice as long.\n\
          verify = false\n\n\
+         [preview]\n\
+         # How much of a text file is read, and the biggest image decoded.\n\
+         text_kb = 256\n\
+         image_megapixels = 120\n\
+         # Folder of the pdfium library for PDF previews; empty means the\n\
+         # usual places.\n\
+         pdf_library = \"\"\n\n\
+         [log]\n\
+         # How much ferrite.log records: error, warn, info, debug or trace.\n\
+         level = \"info\"\n\n\
          [ui]\n\
          # Interface language: \"auto\" follows the system, or a code such as\n\
          # \"en\", \"de\" or \"es\".\n\
@@ -134,6 +218,15 @@ mod tests {
     fn parses_roots_with_fallback() {
         let def = Settings::from_toml(Settings::default_toml()).unwrap();
         assert!(def.index.roots.is_empty());
+        assert_eq!(def.index.skip, None);
+        assert_eq!(def.general, GeneralSettings::default());
+        assert_eq!(def.preview, PreviewSettings::default());
+        assert_eq!(def.log, LogSettings::default());
+        let one = Settings::from_toml("[preview]\ntext_kb = 64").unwrap();
+        assert_eq!(
+            (one.preview.text_kb, one.preview.image_megapixels),
+            (64, 120)
+        );
         let home = [PathBuf::from("/home/me")];
         assert_eq!(def.roots_or(&home), home);
         let s = Settings::from_toml("[index]\nroots = [\"D:/work\"]\n").unwrap();

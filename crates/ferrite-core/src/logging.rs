@@ -25,14 +25,13 @@ pub const CRASH_FILE: &str = "crash.log";
 
 struct FileLogger {
     tx: Sender<String>,
-    level: LevelFilter,
 }
 
 static LOGGER: OnceLock<FileLogger> = OnceLock::new();
 
 impl Log for FileLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.level() <= self.level
+        metadata.level() <= log::max_level()
     }
 
     fn log(&self, record: &Record) {
@@ -62,6 +61,18 @@ pub fn level_from_env() -> LevelFilter {
         .unwrap_or(LevelFilter::Info)
 }
 
+/// Changes how much is logged to `level`'s name. `FERRITE_LOG` wins over
+/// it; false if there is no such level.
+pub fn set_level(level: &str) -> bool {
+    let Ok(level) = level.trim().parse::<LevelFilter>() else {
+        return false;
+    };
+    if std::env::var_os("FERRITE_LOG").is_none() {
+        log::set_max_level(level);
+    }
+    true
+}
+
 /// Starts logging to `dir/ferrite.log`. Safe to call more than once (only
 /// the first call counts). Returns false if the logger could not start.
 pub fn init(dir: &Path, level: LevelFilter) -> bool {
@@ -78,7 +89,7 @@ pub fn init(dir: &Path, level: LevelFilter) -> bool {
     if spawned.is_err() {
         return false;
     }
-    if LOGGER.set(FileLogger { tx, level }).is_err() {
+    if LOGGER.set(FileLogger { tx }).is_err() {
         return false;
     }
     let logger = LOGGER.get().expect("just set");

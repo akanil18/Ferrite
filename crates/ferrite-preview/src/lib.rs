@@ -13,6 +13,7 @@ use ferrite_core::remote;
 pub mod archive;
 pub mod code;
 pub mod image;
+pub mod limits;
 pub mod markdown;
 pub mod math;
 pub mod pdf;
@@ -116,7 +117,7 @@ const MAX_REMOTE: u64 = 32 << 20;
 fn load_remote(path: &Path, cancel: &CancelToken) -> Option<Preview> {
     let max = match kind_for(path) {
         // One more byte tells the previewer that there is more.
-        Kind::Text | Kind::Markdown => text::Limits::default().max_bytes as u64 + 1,
+        Kind::Text | Kind::Markdown => text::Limits::configured().max_bytes as u64 + 1,
         _ => match remote::stat(path) {
             Ok(Some(stat)) if stat.len > MAX_REMOTE => {
                 return Some(Preview::Unavailable(
@@ -155,14 +156,14 @@ pub fn load(path: &Path, cancel: &CancelToken) -> Option<Preview> {
         Kind::Image => image::load(path, cancel),
         Kind::Archive(format) => archive::load(path, format, cancel),
         Kind::Pdf => pdf::load(path, cancel),
-        Kind::Markdown => match text::load_text(path, cancel, text::Limits::default())? {
+        Kind::Markdown => match text::load_text(path, cancel, text::Limits::configured())? {
             Preview::Text { lines, truncated } => Some(Preview::Markdown {
                 blocks: markdown::parse(&lines.join("\n")),
                 truncated,
             }),
             other => Some(other),
         },
-        Kind::Text => match text::load_text(path, cancel, text::Limits::default())? {
+        Kind::Text => match text::load_text(path, cancel, text::Limits::configured())? {
             Preview::Text { lines, truncated } => code::highlight(path, lines, truncated, cancel),
             other => Some(other),
         },
@@ -176,7 +177,7 @@ fn load_archived(
     inner: &str,
     cancel: &CancelToken,
 ) -> Option<Preview> {
-    let limits = text::Limits::default();
+    let limits = text::Limits::configured();
     let max = match kind_for(path) {
         Kind::Image => MAX_ARCHIVED_IMAGE,
         Kind::Archive(_) => {

@@ -41,6 +41,12 @@ impl CrawlOptions {
         }
     }
 
+    /// Leaves out folders with these names instead of [`DEFAULT_SKIP`].
+    pub fn skipping(mut self, names: Vec<String>) -> Self {
+        self.skip = names;
+        self
+    }
+
     /// Saves the index in `file` and starts from it next time.
     pub fn cached_in(mut self, file: Option<PathBuf>) -> Self {
         self.cache = file;

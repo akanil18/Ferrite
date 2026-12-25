@@ -130,6 +130,16 @@ pub fn settings_from_config(text: &str) -> PluginSettings {
     }
 }
 
+/// Whether `settings` turn off the plugin called `name` (its file name
+/// without `.lua`): `enabled = false` under `[plugins.<name>]`.
+pub fn is_off(settings: &PluginSettings, name: &str) -> bool {
+    settings
+        .get(name)
+        .and_then(|t| t.get("enabled"))
+        .and_then(toml::Value::as_bool)
+        == Some(false)
+}
+
 /// What a command asks the app to do when it finishes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -158,6 +168,8 @@ pub struct PluginPreview {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Catalog {
     pub plugins: Vec<String>,
+    /// Plugin files turned off in `config.toml`; they are not run.
+    pub off: Vec<String>,
     pub commands: Vec<PluginCommand>,
     pub extensions: Vec<String>,
     pub errors: Vec<String>,
@@ -311,10 +323,25 @@ impl PluginHost {
     /// Starts the plugin thread and loads `dir/*.lua`. `waker` runs when an
     /// event is ready.
     pub fn start(dir: PathBuf, waker: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::start_with(dir, waker, HANG_LIMIT)
+        Self::start_configured(dir, PluginSettings::new(), waker)
     }
 
-    fn start_with(dir: PathBuf, waker: impl Fn() + Send + Sync + 'static, hang: Duration) -> Self {
+    /// [`Self::start`] with the settings known from the first load on, so a
+    /// plugin that is turned off never runs.
+    pub fn start_configured(
+        dir: PathBuf,
+        settings: PluginSettings,
+        waker: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_with(dir, settings, waker, HANG_LIMIT)
+    }
+
+    fn start_with(
+        dir: PathBuf,
+        settings: PluginSettings,
+        waker: impl Fn() + Send + Sync + 'static,
+        hang: Duration,
+    ) -> Self {
         let (events, rx) = crossbeam_channel::unbounded();
         let (placeholder, _) = crossbeam_channel::unbounded();
         let shared = Arc::new(Shared {
@@ -323,7 +350,7 @@ impl PluginHost {
             extensions: Arc::default(),
             waker: Arc::new(waker),
             disabled: Arc::default(),
-            settings: Arc::default(),
+            settings: Arc::new(RwLock::new(settings)),
             worker: Mutex::new(Worker {
                 tx: placeholder,
                 busy: BusySlot::default(),
@@ -366,10 +393,19 @@ impl PluginHost {
     }
 
     /// Each plugin's `[plugins.<name>]` settings from `config.toml`; plugins
-    /// read them with `ferrite.settings()` on their next call.
+    /// read them with `ferrite.settings()` on their next call. Loads the
+    /// plugins again when some were turned on or off.
     pub fn set_settings(&self, settings: PluginSettings) {
+        let off = |s: &PluginSettings| -> Vec<String> {
+            s.keys().filter(|n| is_off(s, n)).cloned().collect()
+        };
+        let mut switched = false;
         if let Ok(mut slot) = self.shared.settings.write() {
+            switched = off(&slot) != off(&settings);
             *slot = settings;
+        }
+        if switched {
+            self.reload();
         }
     }
 
@@ -561,7 +597,12 @@ fn run_thread(thread: &Thread, requests: &Receiver<Request>) {
                     .lock()
                     .map(|d| d.clone())
                     .unwrap_or_default();
-                let (loaded, catalog) = load(&thread.dir, &disabled, &thread.busy);
+                let settings = thread
+                    .settings
+                    .read()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                let (loaded, catalog) = load(&thread.dir, &disabled, &settings, &thread.busy);
                 if let Ok(mut set) = thread.extensions.write() {
                     *set = catalog.extensions.iter().cloned().collect();
                 }
@@ -622,7 +663,12 @@ fn plugin_libs() -> StdLib {
 
 /// A fresh interpreter with the `ferrite` API, then every plugin in `dir`
 /// but the `disabled` ones.
-fn load(dir: &Path, disabled: &HashSet<String>, busy: &BusySlot) -> (Loaded, Catalog) {
+fn load(
+    dir: &Path,
+    disabled: &HashSet<String>,
+    settings: &PluginSettings,
+    busy: &BusySlot,
+) -> (Loaded, Catalog) {
     let lua = Lua::new_with(plugin_libs(), LuaOptions::default()).unwrap_or_else(|err| {
         log::warn!("could not create a restricted Lua state: {err}");
         Lua::new_with(StdLib::NONE, LuaOptions::default()).expect("a bare Lua state")
@@ -649,6 +695,10 @@ fn load(dir: &Path, disabled: &HashSet<String>, busy: &BusySlot) -> (Loaded, Cat
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if is_off(settings, name.trim_end_matches(".lua")) {
+            catalog.off.push(name);
+            continue;
+        }
         if disabled.contains(&name) {
             catalog.errors.push(format!(
                 "{name} was turned off because it hung; save it to try again"
@@ -1099,6 +1149,33 @@ mod tests {
         (tmp, host, catalog)
     }
 
+    #[test]
+    fn plugins_can_be_turned_off_and_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            let source = format!(
+                "ferrite.command {{ id = \"{name}\", title = \"{name}\", run = function() end }}"
+            );
+            std::fs::write(tmp.path().join(format!("{name}.lua")), source).unwrap();
+        }
+        let off = settings_from_config("[plugins.a]\nenabled = false\n");
+        let host = PluginHost::start_configured(tmp.path().to_path_buf(), off, || {});
+        let loaded = || match host.recv_timeout(Duration::from_secs(10)) {
+            Some(HostEvent::Loaded(catalog)) => catalog,
+            other => panic!("expected a catalog, got {other:?}"),
+        };
+        let first = loaded();
+        assert_eq!(
+            (first.plugins, first.off),
+            (vec!["b.lua".into()], vec!["a.lua".into()])
+        );
+        assert_eq!(first.commands.len(), 1);
+        host.set_settings(settings_from_config("[plugins.a]\nenabled = true\n"));
+        let second = loaded();
+        assert_eq!(second.plugins, ["a.lua", "b.lua"]);
+        assert!(second.off.is_empty());
+    }
+
     const FILES: &str = r#"
         ferrite.command { id = "tidy", title = "Tidy",
           when = { extensions = { "PNG" } }, timeout = 30,
@@ -1318,8 +1395,12 @@ mod tests {
         .unwrap();
         // A hang limit below the 2 s Lua limit stands in for a call stuck
         // outside Lua.
-        let host =
-            PluginHost::start_with(tmp.path().to_path_buf(), || {}, Duration::from_millis(300));
+        let host = PluginHost::start_with(
+            tmp.path().to_path_buf(),
+            PluginSettings::new(),
+            || {},
+            Duration::from_millis(300),
+        );
         let Some(HostEvent::Loaded(_)) = host.recv_timeout(Duration::from_secs(10)) else {
             panic!("plugins did not load");
         };
