@@ -63,6 +63,7 @@ impl ContextMenu {
                 a(Action::FreeUpSpace),
                 a(Action::PinFolder),
                 a(Action::ShowInSystem),
+                a(Action::PreviousVersions),
                 a(Action::Properties),
             ]);
             e

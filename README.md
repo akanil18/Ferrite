@@ -305,6 +305,7 @@ command palette:
 | `Shift+C` | Clean up suggestions: build output, caches, temp files, old downloads (`Shift+X` trashes a whole group, with undo; add rules under `[cleanup]` in `config.toml`) |
 | `Ctrl+Alt+N` | New text file (palette: "New…" for other types and shortcuts) |
 | `Alt+Enter` | Properties: type, sizes (also on disk), contents, dates, opens with; R / H toggle read-only / hidden (undoable); W opens the Windows dialog |
+| Right-click or palette: "Previous versions…" (Windows) | Older versions of the selected file or folder, from shadow copies (System Protection) and File History, with the changes since then for text files. `Enter` restores one (the current one goes to the Recycle Bin), `C` puts a copy next to it. Both can be undone, and neither needs admin rights |
 | Right-click, `Shift+F10` | Context menu with Ferrite actions; on Windows, "Show more options" opens the full shell menu (Open with, Send to, Share, extension entries) |
 | `F12` | Show frame times |
 | `Ctrl+Shift+1` / `Ctrl+Shift+2` | Miller columns / details list (column headers sort on click). Each folder remembers its view; subfolders inherit it |

@@ -48,6 +48,7 @@ use crate::theme;
 use crate::timeline_view::{Keep, TimelineView};
 use crate::toast::Toasts;
 use crate::toolbar;
+use crate::versions_view::{self, VersionsView};
 use crate::workers::{Command, Workers};
 use ferrite_core::checksum::Algo;
 use ferrite_core::config_watch::{ConfigEvent, ConfigWatcher};
@@ -183,6 +184,7 @@ pub struct FerriteApp {
     preset_picker: Option<Picker<Preset>>,
     drives: Option<DrivesView>,
     properties: Option<PropertiesView>,
+    versions: Option<VersionsView>,
     context_menu: Option<ContextMenu>,
     /// The Windows shell menu, open on its own thread.
     shell_menu:
@@ -336,6 +338,7 @@ impl FerriteApp {
             recovery_view: RecoveryView::default(),
             drives: None,
             properties: None,
+            versions: None,
             context_menu: None,
             shell_menu: None,
             extract_to: None,
@@ -1056,6 +1059,7 @@ impl FerriteApp {
         self.drives_ui(&ctx, ui.max_rect());
         self.send_to_ui(&ctx, ui.max_rect());
         self.properties_ui(&ctx, ui.max_rect());
+        self.versions_ui(&ctx, ui.max_rect());
         self.context_menu_ui(&ctx, ui.max_rect());
         self.confirm_ui(&ctx, ui.max_rect());
         self.remote_ui(&ctx, ui.max_rect());
@@ -1716,6 +1720,7 @@ impl FerriteApp {
             || self.drives.is_some()
             || self.send_to.is_some()
             || self.properties.is_some()
+            || self.versions.is_some()
             || self.context_menu.is_some()
             || self.confirm.is_some()
             || self.elevate.is_open()
@@ -2117,6 +2122,13 @@ impl FerriteApp {
                     self.checksum = Some(ChecksumView::new(files, Algo::Sha256));
                 }
             }
+            Action::PreviousVersions => match &self.explorer.targets()[..] {
+                [one] => {
+                    let waker = self.workers.waker();
+                    self.versions = Some(VersionsView::new(one.clone(), waker));
+                }
+                _ => self.toasts.error("Select one file or folder first"),
+            },
             Action::CommandPalette => self.palette = Some(Picker::new("Type a command…")),
             Action::EditPath => {
                 let start = self.explorer.current.dir.clone().unwrap_or_default();
@@ -4254,6 +4266,24 @@ impl FerriteApp {
             properties_view::Outcome::SystemDialog(path) => {
                 self.properties = None;
                 self.launch(Launch::Properties, vec![path]);
+            }
+        }
+    }
+
+    fn versions_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some(view) = &mut self.versions else {
+            return;
+        };
+        match view.ui(ctx, screen) {
+            versions_view::Outcome::Open => {}
+            versions_view::Outcome::Close => self.versions = None,
+            versions_view::Outcome::Run { ops, label, select } => {
+                self.versions = None;
+                self.file_ops.request(Request::Run {
+                    ops,
+                    label: Some(label),
+                    select: Some(select),
+                });
             }
         }
     }
@@ -7087,6 +7117,75 @@ mod tests {
         frame(&mut app, vec![key(Key::Escape)]);
         assert!(app.checksum.is_none());
         assert_eq!(selected(&app), "readme.md", "Esc only closed the popup");
+    }
+
+    #[test]
+    fn previous_versions_restore_copy_and_undo() {
+        use ferrite_core::previous_versions::Stores;
+        let (tmp, _trash, mut app) = app_with_trash();
+        let shadow = tempfile::tempdir().unwrap();
+        fs::write(shadow.path().join("readme.md"), "hello before").unwrap();
+        let readme = tmp.path().join("readme.md");
+        let text = || fs::read_to_string(&readme).unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut FerriteApp, pressed: Option<Key>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+                events: pressed
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        let open = |app: &mut FerriteApp| {
+            let stores = Stores {
+                volume: tmp.path().to_path_buf(),
+                shadows: vec![(7, shadow.path().to_path_buf())],
+                history: Vec::new(),
+            };
+            app.versions = Some(VersionsView::with_stores(
+                readme.clone(),
+                Arc::new(|| {}),
+                move |_| stores,
+            ));
+            let start = Instant::now();
+            while !app.versions.as_ref().unwrap().is_ready() {
+                assert!(start.elapsed().as_secs() < 10);
+                frame(app, None);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        app.dispatch(Action::Last); // readme.md
+        open(&mut app);
+        frame(&mut app, Some(Key::Enter));
+        assert!(app.versions.is_none());
+        app.settle();
+        assert_eq!(text(), "hello before");
+        assert!(app.toasts.last().unwrap().starts_with("Restored readme.md"));
+        assert_eq!(selected(&app), "readme.md");
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert_eq!(text(), "hi");
+
+        open(&mut app);
+        frame(&mut app, Some(Key::C));
+        app.settle();
+        assert_eq!(text(), "hi");
+        assert!(selected(&app).starts_with("readme ("), "{}", selected(&app));
+
+        open(&mut app);
+        frame(&mut app, Some(Key::Escape));
+        assert!(app.versions.is_none());
     }
 
     #[test]

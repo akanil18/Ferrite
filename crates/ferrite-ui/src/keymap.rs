@@ -282,6 +282,7 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ComparePanes, &[]),
     (Action::KeyPreset, &[]),
     (Action::Properties, &["alt+enter"]),
+    (Action::PreviousVersions, &[]),
     (Action::ExportCsv, &[]),
     (Action::LargestFiles, &["shift+l"]),
     (Action::NewShortcut, &[]),

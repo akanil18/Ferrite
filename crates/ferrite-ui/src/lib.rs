@@ -45,4 +45,5 @@ pub mod thumbs;
 pub mod timeline_view;
 pub mod toast;
 pub mod toolbar;
+pub mod versions_view;
 pub mod workers;

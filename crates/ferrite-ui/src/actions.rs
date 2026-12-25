@@ -101,6 +101,7 @@ pub enum Action {
     ComparePanes,
     KeyPreset,
     Properties,
+    PreviousVersions,
     ExportCsv,
     LargestFiles,
     NewShortcut,
@@ -204,6 +205,7 @@ impl Action {
         Action::ComparePanes,
         Action::KeyPreset,
         Action::Properties,
+        Action::PreviousVersions,
         Action::ExportCsv,
         Action::LargestFiles,
         Action::NewShortcut,
@@ -372,6 +374,7 @@ impl Action {
             Action::ComparePanes => "compare_panes",
             Action::KeyPreset => "key_preset",
             Action::Properties => "properties",
+            Action::PreviousVersions => "previous_versions",
             Action::ExportCsv => "export_csv",
             Action::LargestFiles => "largest_files",
             Action::NewShortcut => "new_shortcut",
@@ -520,6 +523,7 @@ impl Action {
             Action::ComparePanes => "Compare with the other pane",
             Action::KeyPreset => "Choose keys: Vim-style or Windows-style…",
             Action::Properties => "Properties",
+            Action::PreviousVersions => "Previous versions…",
             Action::ExportCsv => "Export sizes to CSV…",
             Action::LargestFiles => "Largest files",
             Action::NewShortcut => "New shortcut to selection",
@@ -582,6 +586,7 @@ impl Action {
                     | Action::KeepOnDevice
                     | Action::FreeUpSpace
                     | Action::MakeDefaultFileManager
+                    | Action::PreviousVersions
                     | Action::RestoreFileExplorer
                     | Action::ToggleSystemIcons
             )
@@ -607,6 +612,7 @@ impl Action {
                 | Action::MountImage
                 | Action::NewShortcut
                 | Action::OpenWith
+                | Action::PreviousVersions
                 | Action::Properties
                 | Action::RunAsAdmin
                 | Action::SendTo
