@@ -671,6 +671,9 @@ impl FerriteApp {
                         ));
                     }
                 }
+                HostEvent::Hung { plugin, what } => self.toasts.error(format!(
+                    "Plugin {plugin} stopped answering ({what}): it is off until you save it again"
+                )),
                 HostEvent::Ran { result, .. } => match result {
                     Ok(Reply::Toast(text)) => self.toasts.info(text),
                     Ok(Reply::Navigate(dir)) => self.explorer.navigate_to(dir, None),

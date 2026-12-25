@@ -9,6 +9,27 @@
 --       Shows up in the command palette (Ctrl+K). `ctx.dir` is the current
 --       folder, `ctx.selected` the selected paths. Return a string to show it
 --       as a toast, or { navigate = "path" } to open a folder.
+--
+-- Plugins get Lua's string, table, math, utf8 and coroutine libraries, but
+-- not io or os. Instead:
+--
+--   ferrite.fs.read(path [, max_bytes])  -> text, or nil and an error
+--                                           (1 MB by default, 16 MB at most)
+--   ferrite.fs.list(path)                -> { {name, dir, size}, ... }, or nil
+--                                           and an error
+--   ferrite.fs.exists(path)              -> true or false
+--   ferrite.env(name)                    -> an environment variable, or nil
+--   ferrite.home                         -> your home folder
+--   ferrite.run { cmd = "git", args = { "status" }, cwd = dir, timeout = 1 }
+--       -> { code, stdout, stderr, timed_out }. Starts the program directly
+--       (no shell) and without a console window; it is killed when the
+--       timeout or the call's 2 s limit runs out.
+--
+-- Trust: plugins run with your rights. ferrite.fs and ferrite.run can read
+-- any file you can and start any program, so only install plugins you have
+-- read. A call that runs too long is stopped; one stuck outside Lua (for
+-- instance reading from a network share that stopped answering) turns its
+-- plugin off until you save its file again.
 
 -- CSV / TSV files as an aligned table.
 ferrite.previewer {
@@ -50,12 +71,12 @@ ferrite.command {
   run = function(ctx)
     local total, files = 0, 0
     for _, path in ipairs(ctx.selected) do
-      local ok = pcall(function()
-        local f = assert(io.open(path, "rb"))
-        for _ in f:lines() do total = total + 1 end
-        f:close()
-      end)
-      if ok then files = files + 1 end
+      local text = ferrite.fs.read(path, 16 * 1024 * 1024)
+      if text then
+        files = files + 1
+        for _ in text:gmatch("[^\n]*\n") do total = total + 1 end
+        if #text > 0 and text:sub(-1) ~= "\n" then total = total + 1 end
+      end
     end
     return string.format("%d line%s in %d file%s",
       total, total == 1 and "" or "s", files, files == 1 and "" or "s")
@@ -67,7 +88,7 @@ ferrite.command {
   id = "go_home",
   title = "Go to my home folder",
   run = function(ctx)
-    local home = os.getenv("USERPROFILE") or os.getenv("HOME")
+    local home = ferrite.home
     if home then return { navigate = home } end
     return "No home folder is set"
   end,

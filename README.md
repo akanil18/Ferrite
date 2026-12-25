@@ -307,6 +307,23 @@ Plugins run on their own thread, so they never freeze the UI. A call that
 runs longer than 2 seconds is stopped. Errors show as toasts, and a broken
 plugin doesn't affect the others.
 
+Plugins get Lua's `string`, `table`, `math`, `utf8` and `coroutine`
+libraries, but not `io` or `os`. Instead they use:
+
+| Function | Does |
+|---|---|
+| `ferrite.fs.read(path [, max])` | Reads a file as text (1 MB by default, 16 MB at most) |
+| `ferrite.fs.list(path)` | Lists a folder: `{ name, dir, size }` per entry |
+| `ferrite.fs.exists(path)` | Whether the path exists |
+| `ferrite.env(name)`, `ferrite.home` | An environment variable; your home folder |
+| `ferrite.run { cmd, args, cwd, timeout }` | Starts a program directly (no shell, no console window) and returns `{ code, stdout, stderr, timed_out }`; it is killed when its timeout or the 2 s limit runs out |
+
+**Trust:** plugins run with your rights: they can read any file you can and
+start any program. Only install plugins you have read. If a call gets stuck
+outside Lua (say, reading from a network share that stopped answering),
+Ferrite gives up on it after 5 seconds, turns that plugin off until you save
+its file again, and reloads the others.
+
 ---
 
 ## Architecture

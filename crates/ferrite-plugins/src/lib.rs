@@ -12,19 +12,32 @@
 //! the preview workers send it requests over channels and never wait on it
 //! from the UI thread. A script that runs longer than [`TIME_LIMIT`] is
 //! stopped.
+//!
+//! Plugins get Lua's `string`, `table`, `math` and `utf8` libraries, not
+//! `io` or `os`: files go through `ferrite.fs` (bounded reads) and programs
+//! through `ferrite.run` (no console window, killed at the time limit). If
+//! a call still hangs (a read from a dead network share), a watchdog gives
+//! up on that interpreter, starts a fresh one without the plugin that hung
+//! and reports [`HostEvent::Hung`].
+
+mod sandbox;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use mlua::{Function, HookTriggers, Lua, RegistryKey, Table, Value, VmState};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, Table, Value, VmState};
 
 /// Longest a plugin call may run.
 pub const TIME_LIMIT: Duration = Duration::from_secs(2);
+/// A call still running this long is stuck outside Lua: the host is
+/// replaced.
+pub const HANG_LIMIT: Duration = Duration::from_secs(5);
 /// How much of a file a previewer gets as `text`.
 pub const PREVIEW_BYTES: usize = 256 * 1024;
 
@@ -76,6 +89,12 @@ pub enum HostEvent {
         id: String,
         result: Result<Reply, String>,
     },
+    /// A plugin call hung: the plugin is turned off until its file changes,
+    /// and the others were loaded again in a fresh interpreter.
+    Hung {
+        plugin: String,
+        what: String,
+    },
 }
 
 enum Request {
@@ -91,39 +110,163 @@ enum Request {
     },
 }
 
+/// What the plugin thread is running, and since when.
+#[derive(Clone, Debug)]
+struct Busy {
+    since: Instant,
+    plugin: String,
+    what: String,
+}
+
+type BusySlot = Arc<Mutex<Option<Busy>>>;
+
+/// One plugin thread: where to send it requests, and what it is doing.
+struct Worker {
+    tx: Sender<Request>,
+    busy: BusySlot,
+}
+
+/// State the host, its previewers and the watchdog share.
+struct Shared {
+    dir: PathBuf,
+    events: Sender<HostEvent>,
+    extensions: Arc<RwLock<HashSet<String>>>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+    /// Plugins that hung, left out until their files change.
+    disabled: Arc<Mutex<HashSet<String>>>,
+    worker: Mutex<Worker>,
+    stopped: AtomicBool,
+}
+
+impl Shared {
+    fn send(&self, request: Request) {
+        if let Ok(worker) = self.worker.lock() {
+            let _ = worker.tx.send(request);
+        }
+    }
+
+    /// Replaces a stuck plugin thread with a fresh one, if it is stuck.
+    fn check_hung(&self, limit: Duration) {
+        let Ok(mut worker) = self.worker.lock() else {
+            return;
+        };
+        let busy = worker.busy.lock().ok().and_then(|b| b.clone());
+        let Some(busy) = busy.filter(|b| b.since.elapsed() >= limit) else {
+            return;
+        };
+        log::warn!("plugin {} hung in {}", busy.plugin, busy.what);
+        if let Ok(mut disabled) = self.disabled.lock() {
+            disabled.insert(busy.plugin.clone());
+        }
+        // The stuck thread is left behind; it ends when its call returns.
+        *worker = spawn_worker(self);
+        let _ = worker.tx.send(Request::Load);
+        drop(worker);
+        if self
+            .events
+            .send(HostEvent::Hung {
+                plugin: busy.plugin,
+                what: busy.what,
+            })
+            .is_ok()
+        {
+            (self.waker)();
+        }
+    }
+}
+
+fn spawn_worker(shared: &Shared) -> Worker {
+    let (tx, requests) = crossbeam_channel::unbounded();
+    let busy = BusySlot::default();
+    let thread = Thread {
+        dir: shared.dir.clone(),
+        events: shared.events.clone(),
+        extensions: Arc::clone(&shared.extensions),
+        waker: Arc::clone(&shared.waker),
+        disabled: Arc::clone(&shared.disabled),
+        busy: Arc::clone(&busy),
+    };
+    let spawned = std::thread::Builder::new()
+        .name("ferrite-plugins".into())
+        .spawn(move || thread.run(&requests));
+    if let Err(err) = spawned {
+        log::warn!("could not start plugins: {err}");
+    }
+    Worker { tx, busy }
+}
+
 /// The UI's handle on the plugin thread.
 pub struct PluginHost {
-    tx: Sender<Request>,
+    shared: Arc<Shared>,
     rx: Receiver<HostEvent>,
-    extensions: Arc<RwLock<HashSet<String>>>,
+}
+
+impl Drop for PluginHost {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Relaxed);
+    }
 }
 
 impl PluginHost {
     /// Starts the plugin thread and loads `dir/*.lua`. `waker` runs when an
     /// event is ready.
     pub fn start(dir: PathBuf, waker: impl Fn() + Send + Sync + 'static) -> Self {
-        let (tx, requests) = crossbeam_channel::unbounded();
-        let (events, rx) = crossbeam_channel::unbounded();
-        let extensions = Arc::new(RwLock::new(HashSet::new()));
-        let shared = Arc::clone(&extensions);
-        let spawned = std::thread::Builder::new()
-            .name("ferrite-plugins".into())
-            .spawn(move || run_thread(&dir, &requests, &events, &shared, &waker));
-        if let Err(err) = spawned {
-            log::warn!("could not start plugins: {err}");
-        }
-        let _ = tx.send(Request::Load);
-        Self { tx, rx, extensions }
+        Self::start_with(dir, waker, HANG_LIMIT)
     }
 
-    /// Loads every plugin again (after a plugin file changed).
+    fn start_with(dir: PathBuf, waker: impl Fn() + Send + Sync + 'static, hang: Duration) -> Self {
+        let (events, rx) = crossbeam_channel::unbounded();
+        let (placeholder, _) = crossbeam_channel::unbounded();
+        let shared = Arc::new(Shared {
+            dir,
+            events,
+            extensions: Arc::default(),
+            waker: Arc::new(waker),
+            disabled: Arc::default(),
+            worker: Mutex::new(Worker {
+                tx: placeholder,
+                busy: BusySlot::default(),
+            }),
+            stopped: AtomicBool::new(false),
+        });
+        let worker = spawn_worker(&shared);
+        let _ = worker.tx.send(Request::Load);
+        if let Ok(mut slot) = shared.worker.lock() {
+            *slot = worker;
+        }
+        let watched = Arc::downgrade(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-plugins-watch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let Some(shared) = watched.upgrade() else {
+                        return;
+                    };
+                    if shared.stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    shared.check_hung(hang);
+                }
+            });
+        if let Err(err) = spawned {
+            log::warn!("could not start the plugin watchdog: {err}");
+        }
+        Self { shared, rx }
+    }
+
+    /// Loads every plugin again (after a plugin file changed), including
+    /// any that hung before.
     pub fn reload(&self) {
-        let _ = self.tx.send(Request::Load);
+        if let Ok(mut disabled) = self.shared.disabled.lock() {
+            disabled.clear();
+        }
+        self.shared.send(Request::Load);
     }
 
     /// Runs a plugin command; the result arrives as [`HostEvent::Ran`].
     pub fn run(&self, id: &str, ctx: CommandContext) {
-        let _ = self.tx.send(Request::Run {
+        self.shared.send(Request::Run {
             id: id.to_owned(),
             ctx,
         });
@@ -141,8 +284,7 @@ impl PluginHost {
     /// A handle preview workers use to ask plugins for previews.
     pub fn previewer(&self) -> Previewer {
         Previewer {
-            tx: self.tx.clone(),
-            extensions: Arc::clone(&self.extensions),
+            shared: Arc::clone(&self.shared),
         }
     }
 }
@@ -150,8 +292,7 @@ impl PluginHost {
 /// Preview access for worker threads (blocking, with a time limit).
 #[derive(Clone)]
 pub struct Previewer {
-    tx: Sender<Request>,
-    extensions: Arc<RwLock<HashSet<String>>>,
+    shared: Arc<Shared>,
 }
 
 impl Previewer {
@@ -160,7 +301,8 @@ impl Previewer {
         let Some(ext) = extension(path) else {
             return false;
         };
-        self.extensions
+        self.shared
+            .extensions
             .read()
             .map(|set| set.contains(&ext))
             .unwrap_or(false)
@@ -171,13 +313,11 @@ impl Previewer {
     pub fn preview(&self, path: &Path) -> Option<Result<PluginPreview, String>> {
         let text = read_start(path, PREVIEW_BYTES).ok()?;
         let (reply, answer) = crossbeam_channel::bounded(1);
-        self.tx
-            .send(Request::Preview {
-                path: path.to_path_buf(),
-                text,
-                reply,
-            })
-            .ok()?;
+        self.shared.send(Request::Preview {
+            path: path.to_path_buf(),
+            text,
+            reply,
+        });
         match answer.recv_timeout(TIME_LIMIT + Duration::from_secs(1)) {
             Ok(Ok(Some(preview))) => Some(Ok(preview)),
             Ok(Ok(None)) => None,
@@ -208,8 +348,10 @@ fn read_start(path: &Path, max: usize) -> std::io::Result<String> {
 struct Registry {
     /// The file being loaded (for error messages and default names).
     current: String,
-    commands: Vec<(PluginCommand, RegistryKey)>,
-    previewers: Vec<(String, Vec<String>, RegistryKey)>,
+    /// Commands with the file that defined them.
+    commands: Vec<(PluginCommand, String, RegistryKey)>,
+    /// Previewers: name, extensions, file, function.
+    previewers: Vec<(String, Vec<String>, String, RegistryKey)>,
     errors: Vec<String>,
 }
 
@@ -219,32 +361,72 @@ struct Loaded {
     deadline: Rc<Cell<Instant>>,
 }
 
-fn run_thread(
-    dir: &Path,
-    requests: &Receiver<Request>,
-    events: &Sender<HostEvent>,
-    extensions: &RwLock<HashSet<String>>,
-    waker: &(dyn Fn() + Send + Sync),
-) {
-    let mut state: Option<Loaded> = None;
-    let send = |event: HostEvent| {
-        if events.send(event).is_ok() {
-            waker();
+/// What one plugin thread needs.
+struct Thread {
+    dir: PathBuf,
+    events: Sender<HostEvent>,
+    extensions: Arc<RwLock<HashSet<String>>>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+    disabled: Arc<Mutex<HashSet<String>>>,
+    busy: BusySlot,
+}
+
+impl Thread {
+    fn run(self, requests: &Receiver<Request>) {
+        run_thread(&self, requests);
+    }
+
+    fn send(&self, event: HostEvent) {
+        if self.events.send(event).is_ok() {
+            (self.waker)();
         }
-    };
+    }
+}
+
+/// Marks the plugin thread busy with `what` in `plugin` until dropped.
+struct BusyGuard<'a>(&'a BusySlot);
+
+impl<'a> BusyGuard<'a> {
+    fn new(slot: &'a BusySlot, plugin: &str, what: String) -> Self {
+        if let Ok(mut busy) = slot.lock() {
+            *busy = Some(Busy {
+                since: Instant::now(),
+                plugin: plugin.to_owned(),
+                what,
+            });
+        }
+        Self(slot)
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.0.lock() {
+            *busy = None;
+        }
+    }
+}
+
+fn run_thread(thread: &Thread, requests: &Receiver<Request>) {
+    let mut state: Option<Loaded> = None;
     for request in requests {
         match request {
             Request::Load => {
-                let (loaded, catalog) = load(dir);
-                if let Ok(mut set) = extensions.write() {
+                let disabled = thread
+                    .disabled
+                    .lock()
+                    .map(|d| d.clone())
+                    .unwrap_or_default();
+                let (loaded, catalog) = load(&thread.dir, &disabled, &thread.busy);
+                if let Ok(mut set) = thread.extensions.write() {
                     *set = catalog.extensions.iter().cloned().collect();
                 }
                 state = Some(loaded);
-                send(HostEvent::Loaded(catalog));
+                thread.send(HostEvent::Loaded(catalog));
             }
             Request::Run { id, ctx } => {
                 let result = match &state {
-                    Some(s) => guarded(|| run_command(s, &id, &ctx)),
+                    Some(s) => guarded(|| run_command(s, &id, &ctx, &thread.busy)),
                     None => Err("plugins are not loaded".to_owned()),
                 };
                 if result.as_ref().is_err_and(|e| e.starts_with(CRASHED)) {
@@ -252,11 +434,11 @@ fn run_thread(
                     // start a fresh one on the next reload.
                     state = None;
                 }
-                send(HostEvent::Ran { id, result });
+                thread.send(HostEvent::Ran { id, result });
             }
             Request::Preview { path, text, reply } => {
                 let result = match &state {
-                    Some(s) => guarded(|| preview(s, &path, &text)),
+                    Some(s) => guarded(|| preview(s, &path, &text, &thread.busy)),
                     None => Ok(None),
                 };
                 if result.as_ref().is_err_and(|e| e.starts_with(CRASHED)) {
@@ -283,9 +465,18 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     })
 }
 
-/// A fresh interpreter with the `ferrite` API, then every plugin in `dir`.
-fn load(dir: &Path) -> (Loaded, Catalog) {
-    let lua = Lua::new();
+/// Lua's libraries plugins get (`base` is always there).
+fn plugin_libs() -> StdLib {
+    StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE
+}
+
+/// A fresh interpreter with the `ferrite` API, then every plugin in `dir`
+/// but the `disabled` ones.
+fn load(dir: &Path, disabled: &HashSet<String>, busy: &BusySlot) -> (Loaded, Catalog) {
+    let lua = Lua::new_with(plugin_libs(), LuaOptions::default()).unwrap_or_else(|err| {
+        log::warn!("could not create a restricted Lua state: {err}");
+        Lua::new_with(StdLib::NONE, LuaOptions::default()).expect("a bare Lua state")
+    });
     let registry = Rc::new(RefCell::new(Registry::default()));
     let deadline = Rc::new(Cell::new(Instant::now() + TIME_LIMIT));
     let mut catalog = Catalog::default();
@@ -307,7 +498,14 @@ fn load(dir: &Path) -> (Loaded, Catalog) {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if disabled.contains(&name) {
+            catalog.errors.push(format!(
+                "{name} was turned off because it hung; save it to try again"
+            ));
+            continue;
+        }
         registry.borrow_mut().current = name.clone();
+        let _busy = BusyGuard::new(busy, &name, "loading".to_owned());
         let result = std::fs::read_to_string(&file)
             .map_err(|e| e.to_string())
             .and_then(|source| {
@@ -325,11 +523,11 @@ fn load(dir: &Path) -> (Loaded, Catalog) {
 
     let reg = registry.borrow();
     catalog.errors.extend(reg.errors.iter().cloned());
-    catalog.commands = reg.commands.iter().map(|(c, _)| c.clone()).collect();
+    catalog.commands = reg.commands.iter().map(|(c, _, _)| c.clone()).collect();
     let mut exts: Vec<String> = reg
         .previewers
         .iter()
-        .flat_map(|(_, exts, _)| exts.iter().cloned())
+        .flat_map(|(_, exts, _, _)| exts.iter().cloned())
         .collect();
     exts.sort();
     exts.dedup();
@@ -361,13 +559,14 @@ fn install_api(
             let title: String = spec.get("title")?;
             let run: Function = spec.get("run")?;
             let mut reg = reg.borrow_mut();
-            if reg.commands.iter().any(|(c, _)| c.id == id) {
+            if reg.commands.iter().any(|(c, _, _)| c.id == id) {
                 let msg = format!("{}: command `{id}` is already defined", reg.current);
                 reg.errors.push(msg);
                 return Ok(());
             }
             let key = lua.create_registry_value(run)?;
-            reg.commands.push((PluginCommand { id, title }, key));
+            let file = reg.current.clone();
+            reg.commands.push((PluginCommand { id, title }, file, key));
             Ok(())
         })?,
     )?;
@@ -387,11 +586,16 @@ fn install_api(
                 .map(|e| e.trim_start_matches('.').to_lowercase())
                 .collect();
             let key = lua.create_registry_value(preview)?;
-            reg.previewers.push((name, exts, key));
+            let file = reg.current.clone();
+            reg.previewers.push((name, exts, file, key));
             Ok(())
         })?,
     )?;
+    install_sandbox(lua, &api, deadline)?;
     lua.globals().set("ferrite", api)?;
+    // They read files with no size limit; `ferrite.fs.read` replaces them.
+    lua.globals().set("dofile", Value::Nil)?;
+    lua.globals().set("loadfile", Value::Nil)?;
 
     // Stop scripts that run too long (an endless loop must not hang
     // previews or commands forever).
@@ -411,13 +615,89 @@ fn install_api(
     )
 }
 
-fn run_command(state: &Loaded, id: &str, ctx: &CommandContext) -> Result<Reply, String> {
+/// `ferrite.fs`, `ferrite.run`, `ferrite.env` and `ferrite.home`.
+fn install_sandbox(lua: &Lua, api: &Table, deadline: &Rc<Cell<Instant>>) -> mlua::Result<()> {
+    let fs = lua.create_table()?;
+    fs.set(
+        "read",
+        lua.create_function(|_, (path, max): (String, Option<usize>)| {
+            Ok(match sandbox::read(Path::new(&path), max) {
+                Ok(text) => (Some(text), None),
+                Err(err) => (None, Some(err.to_string())),
+            })
+        })?,
+    )?;
+    fs.set(
+        "list",
+        lua.create_function(|lua, path: String| {
+            let entries = match sandbox::list(Path::new(&path)) {
+                Ok(entries) => entries,
+                Err(err) => return Ok((None, Some(err.to_string()))),
+            };
+            let out = lua.create_table()?;
+            for (i, e) in entries.into_iter().enumerate() {
+                let t = lua.create_table()?;
+                t.set("name", e.name)?;
+                t.set("dir", e.dir)?;
+                t.set("size", e.size)?;
+                out.set(i + 1, t)?;
+            }
+            Ok((Some(out), None))
+        })?,
+    )?;
+    fs.set(
+        "exists",
+        lua.create_function(|_, path: String| Ok(Path::new(&path).exists()))?,
+    )?;
+    api.set("fs", fs)?;
+
+    api.set(
+        "env",
+        lua.create_function(|_, name: String| Ok(std::env::var(name).ok()))?,
+    )?;
+    if let Some(home) = std::env::home_dir() {
+        api.set("home", home.to_string_lossy().into_owned())?;
+    }
+
+    let deadline = Rc::clone(deadline);
+    api.set(
+        "run",
+        lua.create_function(move |lua, spec: Table| {
+            let cmd: String = spec
+                .get::<Option<String>>("cmd")?
+                .map_or_else(|| spec.get(1), Ok)?;
+            let args: Vec<String> = spec.get::<Option<Vec<String>>>("args")?.unwrap_or_default();
+            let cwd: Option<String> = spec.get("cwd")?;
+            // Never past the call's own time limit.
+            let left = deadline.get().saturating_duration_since(Instant::now());
+            let limit = spec
+                .get::<Option<f64>>("timeout")?
+                .map_or(left, |s| Duration::from_secs_f64(s.max(0.0)).min(left));
+            let out = sandbox::run(&cmd, &args, cwd.as_deref().map(Path::new), limit)
+                .map_err(|e| mlua::Error::runtime(format!("could not run {cmd}: {e}")))?;
+            let t = lua.create_table()?;
+            t.set("code", out.code)?;
+            t.set("stdout", out.stdout)?;
+            t.set("stderr", out.stderr)?;
+            t.set("timed_out", out.timed_out)?;
+            Ok(t)
+        })?,
+    )
+}
+
+fn run_command(
+    state: &Loaded,
+    id: &str,
+    ctx: &CommandContext,
+    busy: &BusySlot,
+) -> Result<Reply, String> {
     let reg = state.registry.borrow();
-    let (_, key) = reg
+    let (_, file, key) = reg
         .commands
         .iter()
-        .find(|(c, _)| c.id == id)
+        .find(|(c, _, _)| c.id == id)
         .ok_or_else(|| format!("no plugin command `{id}`"))?;
+    let _busy = BusyGuard::new(busy, file, format!("command `{id}`"));
     let lua = &state.lua;
     let call = || -> mlua::Result<Value> {
         let func: Function = lua.registry_value(key)?;
@@ -447,18 +727,24 @@ fn run_command(state: &Loaded, id: &str, ctx: &CommandContext) -> Result<Reply, 
     })
 }
 
-fn preview(state: &Loaded, path: &Path, text: &str) -> Result<Option<PluginPreview>, String> {
+fn preview(
+    state: &Loaded,
+    path: &Path,
+    text: &str,
+    busy: &BusySlot,
+) -> Result<Option<PluginPreview>, String> {
     let Some(ext) = extension(path) else {
         return Ok(None);
     };
     let reg = state.registry.borrow();
-    let Some((name, _, key)) = reg
+    let Some((name, _, file, key)) = reg
         .previewers
         .iter()
-        .find(|(_, exts, _)| exts.contains(&ext))
+        .find(|(_, exts, _, _)| exts.contains(&ext))
     else {
         return Ok(None);
     };
+    let _busy = BusyGuard::new(busy, file, format!("previewer {name}"));
     let lua = &state.lua;
     let call = || -> mlua::Result<Value> {
         let func: Function = lua.registry_value(key)?;
@@ -578,6 +864,114 @@ mod tests {
         };
         assert!(result.unwrap_err().contains("stopped"));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    fn ran(host: &PluginHost, id: &str) -> Result<Reply, String> {
+        host.run(id, CommandContext::default());
+        loop {
+            match host.recv_timeout(Duration::from_secs(10)) {
+                Some(HostEvent::Ran { result, .. }) => return result,
+                Some(_) => {}
+                None => panic!("no answer from {id}"),
+            }
+        }
+    }
+
+    #[test]
+    fn plugins_get_no_io_or_os_but_the_ferrite_api() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("data.txt");
+        std::fs::write(&file, "hello world").unwrap();
+        let path = file.to_string_lossy().replace('\\', "\\\\");
+        let dir = tmp.path().to_string_lossy().replace('\\', "\\\\");
+        let source = format!(
+            r#"
+            ferrite.command {{ id = "libs", title = "Libs", run = function()
+              return tostring(io) .. " " .. tostring(os) .. " " .. tostring(dofile)
+            end }}
+            ferrite.command {{ id = "read", title = "Read", run = function()
+              local whole = ferrite.fs.read("{path}")
+              local part = ferrite.fs.read("{path}", 5)
+              local missing, err = ferrite.fs.read("{path}.nope")
+              local list = ferrite.fs.list("{dir}")
+              return whole .. "|" .. part .. "|" .. tostring(missing) .. "|"
+                .. tostring(err ~= nil) .. "|" .. list[1].name .. "|"
+                .. tostring(ferrite.fs.exists("{path}"))
+            end }}
+            ferrite.command {{ id = "run", title = "Run", run = function()
+              local out
+              if ferrite.env("OS") == "Windows_NT" then
+                out = ferrite.run {{ cmd = "cmd", args = {{ "/C", "echo hi" }} }}
+              else
+                out = ferrite.run {{ cmd = "sh", args = {{ "-c", "echo hi" }} }}
+              end
+              return out.stdout:gsub("%s+$", "") .. " " .. tostring(out.code)
+            end }}
+            "#
+        );
+        let (_plugins, host, catalog) = host_with(&[("api.lua", &source)]);
+        assert!(catalog.errors.is_empty(), "{:?}", catalog.errors);
+        assert_eq!(ran(&host, "libs"), Ok(Reply::Toast("nil nil nil".into())));
+        assert_eq!(
+            ran(&host, "read"),
+            Ok(Reply::Toast(
+                "hello world|hello|nil|true|data.txt|true".into()
+            ))
+        );
+        assert_eq!(ran(&host, "run"), Ok(Reply::Toast("hi 0".into())));
+    }
+
+    #[test]
+    fn a_hung_plugin_is_turned_off_and_the_others_keep_working() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("stuck.lua"),
+            "ferrite.command { id = 'stuck', title = 'Stuck', run = function() while true do end end }",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("fine.lua"),
+            "ferrite.command { id = 'fine', title = 'Fine', run = function() return 'ok' end }",
+        )
+        .unwrap();
+        // A hang limit below the 2 s Lua limit stands in for a call stuck
+        // outside Lua.
+        let host =
+            PluginHost::start_with(tmp.path().to_path_buf(), || {}, Duration::from_millis(300));
+        let Some(HostEvent::Loaded(_)) = host.recv_timeout(Duration::from_secs(10)) else {
+            panic!("plugins did not load");
+        };
+        host.run("stuck", CommandContext::default());
+        let Some(HostEvent::Hung { plugin, .. }) = host.recv_timeout(Duration::from_secs(10))
+        else {
+            panic!("no hang reported");
+        };
+        assert_eq!(plugin, "stuck.lua");
+        let catalog = loop {
+            match host.recv_timeout(Duration::from_secs(10)) {
+                Some(HostEvent::Loaded(catalog)) => break catalog,
+                Some(_) => {}
+                None => panic!("no reload"),
+            }
+        };
+        assert_eq!(catalog.plugins, ["fine.lua"]);
+        assert!(
+            catalog.errors[0].contains("stuck.lua"),
+            "{:?}",
+            catalog.errors
+        );
+        assert_eq!(ran(&host, "fine"), Ok(Reply::Toast("ok".into())));
+
+        // Saving the plugin again (a reload) turns it back on.
+        host.reload();
+        let catalog = loop {
+            match host.recv_timeout(Duration::from_secs(10)) {
+                Some(HostEvent::Loaded(catalog)) => break catalog,
+                Some(_) => {}
+                None => panic!("no reload"),
+            }
+        };
+        assert_eq!(catalog.plugins, ["fine.lua", "stuck.lua"]);
     }
 
     #[test]
