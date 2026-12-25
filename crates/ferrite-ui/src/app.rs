@@ -1669,6 +1669,13 @@ impl FerriteApp {
                     if status.is_none() {
                         self.sizes_for = None;
                     }
+                    let problem = |s: &Option<ScanStatus>| s.as_ref()?.problem.clone();
+                    if let Some(why) = problem(&status)
+                        && problem(&self.disk_types.scan).is_none()
+                    {
+                        self.toasts
+                            .info(format!("Scanning folder by folder: {why}"));
+                    }
                     self.disk_types.scan = status;
                 }
                 Response::Tree {
@@ -4327,11 +4334,11 @@ impl FerriteApp {
     }
 
     /// Scans the whole drive at `root` and shows its disk map.
-    fn analyze_drive(&mut self, root: PathBuf) {
+    fn analyze_drive(&mut self, root: PathBuf, admin: bool) {
         self.drives = None;
         self.close_timeline();
         if let Some(index) = &mut self.index {
-            index.scan(&root, false);
+            index.scan(&root, admin);
             // Ask again: the scan answers from here on.
             self.sizes_for = None;
             self.nested_map = NestedMap::default();
@@ -4353,7 +4360,7 @@ impl FerriteApp {
                 self.disk_map_active = false;
                 self.explorer.navigate_to(root, None);
             }
-            drives_view::Outcome::Analyze(root) => self.analyze_drive(root),
+            drives_view::Outcome::Analyze { root, admin } => self.analyze_drive(root, admin),
             drives_view::Outcome::Eject(root) => self.eject(root),
             drives_view::Outcome::Properties(root) => {
                 self.launch(Launch::Properties, vec![root]);
@@ -5705,7 +5712,7 @@ mod tests {
         fs::write(drive.path().join("target/disc.iso"), [0u8; 5000]).unwrap();
         app.dispatch(Action::AnalyzeDrive);
         assert!(app.drives.as_ref().unwrap().analyze);
-        app.analyze_drive(drive.path().to_path_buf());
+        app.analyze_drive(drive.path().to_path_buf(), false);
         assert!(app.drives.is_none() && app.disk_map_active);
         pump_until(&mut app, |a| {
             a.disk_types.scan.as_ref().is_some_and(|s| s.done)

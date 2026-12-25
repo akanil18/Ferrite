@@ -813,11 +813,8 @@ impl Service {
         let id = self.next_job;
         // The scan answers for these from now on.
         self.release(&root);
-        let options = CrawlOptions {
-            skip: Vec::new(),
-            ..CrawlOptions::new(vec![root.clone()])
-        }
-        .cached_in(scan::file_for(&root, self.options.cache.as_deref()));
+        let options =
+            scan::options(&root).cached_in(scan::file_for(&root, self.options.cache.as_deref()));
         self.scan = Some(Scan::start(id, options, admin, tx, move |m| {
             Internal::Scan(id, m)
         }));
@@ -905,6 +902,16 @@ impl Service {
         scanned.or_else(|| (!self.options.is_skipped(&dir.join("x"))).then_some(&self.index))
     }
 
+    /// Search covers the whole drive once it was scanned, if everything
+    /// that is indexed is on it.
+    fn search_index(&self) -> &Index {
+        let covers = |s: &&Scan| s.status.done && self.options.roots.iter().all(|r| s.covers(r));
+        self.scan
+            .as_ref()
+            .filter(covers)
+            .map_or(&self.index, |s| &s.index)
+    }
+
     fn answer(&mut self, request: Request) {
         match request {
             #[cfg(test)]
@@ -923,8 +930,9 @@ impl Service {
                 let mut query = Query::parse(&query);
                 query.only = only;
                 let latest = &self.latest_search;
+                let index = self.search_index();
                 let superseded = || latest.load(Ordering::Relaxed) != id;
-                let Some(result) = self.index.search(&query, now_secs(), limit, &superseded) else {
+                let Some(result) = index.search(&query, now_secs(), limit, &superseded) else {
                     return;
                 };
                 let hits = result
@@ -934,9 +942,9 @@ impl Service {
                         let matched = if query.text.is_empty() {
                             Vec::new()
                         } else {
-                            self.index.match_indices(&query, h.id)
+                            index.match_indices(&query, h.id)
                         };
-                        self.index.get(h.id).map(|r| found(&r, matched))
+                        index.get(h.id).map(|r| found(&r, matched))
                     })
                     .collect();
                 let elapsed = start.elapsed();
@@ -944,7 +952,7 @@ impl Service {
                     "search {:?}: {} of {} records in {elapsed:?}",
                     query.text,
                     result.total,
-                    self.index.len()
+                    index.len()
                 );
                 self.send(Response::Search {
                     id,
@@ -1666,6 +1674,58 @@ mod tests {
         handle.cancel_scan(); // finished, so it stays
         handle.release(drive.path());
         wait_for(&handle, |r| matches!(r, Response::Scan(None)));
+    }
+
+    #[test]
+    fn search_covers_a_scanned_drive() {
+        let drive = tempfile::tempdir().unwrap();
+        fs::create_dir_all(drive.path().join("home")).unwrap();
+        fs::write(drive.path().join("home/needle-1"), "").unwrap();
+        fs::create_dir_all(drive.path().join("windows/target")).unwrap();
+        fs::write(drive.path().join("windows/target/needle-2"), "").unwrap();
+        let options = CrawlOptions::new(vec![drive.path().join("home")]);
+        let mut handle = IndexHandle::start(options, || {});
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        let count = |handle: &mut IndexHandle| {
+            let id = handle.search("needle", 10);
+            match wait_for(
+                handle,
+                |r| matches!(r, Response::Search { id: i, .. } if *i == id),
+            ) {
+                Response::Search { total, .. } => total,
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(count(&mut handle), 1);
+        handle.scan(drive.path(), false);
+        wait_for(&handle, |r| matches!(r, Response::Scan(Some(s)) if s.done));
+        assert_eq!(count(&mut handle), 2);
+        // A scan of some other place says nothing about home.
+        let other = tempfile::tempdir().unwrap();
+        handle.scan(other.path(), false);
+        wait_for(
+            &handle,
+            |r| matches!(r, Response::Scan(Some(s)) if s.done && s.root == other.path()),
+        );
+        assert_eq!(count(&mut handle), 1);
+    }
+
+    /// Asking as administrator falls back to walking when that fails (as it
+    /// always does in tests).
+    #[test]
+    fn a_refused_administrator_scan_walks_the_folders() {
+        let drive = tempfile::tempdir().unwrap();
+        fs::write(drive.path().join("a"), [0u8; 12]).unwrap();
+        let mut handle = IndexHandle::start(CrawlOptions::new(Vec::new()), || {});
+        handle.scan(drive.path(), true);
+        let done = wait_for(&handle, |r| matches!(r, Response::Scan(Some(s)) if s.done));
+        let Response::Scan(Some(status)) = done else {
+            unreachable!()
+        };
+        assert_eq!((status.files, status.bytes), (1, 12));
+        assert!(status.problem.is_some());
     }
 
     #[test]

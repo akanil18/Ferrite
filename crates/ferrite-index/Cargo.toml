@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Windows: whole-drive scans from the NTFS file table, as administrator.
+mft = []
+
 [dependencies]
 log.workspace = true
 ferrite-core.workspace = true
@@ -14,6 +18,9 @@ nucleo.workspace = true
 rayon.workspace = true
 gix.workspace = true
 blake3.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

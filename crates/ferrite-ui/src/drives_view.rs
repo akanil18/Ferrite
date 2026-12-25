@@ -21,8 +21,12 @@ pub enum Outcome {
     Close,
     /// Browse this drive.
     Browse(PathBuf),
-    /// Open this drive's disk map.
-    Analyze(PathBuf),
+    /// Open this drive's disk map; `admin` reads its file table as
+    /// administrator.
+    Analyze {
+        root: PathBuf,
+        admin: bool,
+    },
     /// Eject this drive.
     Eject(PathBuf),
     /// The Windows Properties dialog of this drive (file system,
@@ -89,10 +93,10 @@ impl DrivesView {
         self.drives.get(self.selected)
     }
 
-    /// What Enter does with a drive.
-    fn open(&self, drive: &Drive) -> Outcome {
+    /// What Enter does with a drive (`admin`: with Shift).
+    fn open(&self, drive: &Drive, admin: bool) -> Outcome {
         if self.analyze {
-            Outcome::Analyze(drive.root.clone())
+            analyze(drive, admin)
         } else {
             Outcome::Browse(drive.root.clone())
         }
@@ -108,7 +112,7 @@ impl DrivesView {
         ctx.request_repaint_after(Duration::from_millis(500));
         let n = self.drives.len();
         let windows = ferrite_core::eject::SUPPORTED;
-        let (esc, enter, analyze, eject, props, format, delta) = ctx.input_mut(|i| {
+        let (esc, admin, enter, analyze_key, eject, props, format, delta) = ctx.input_mut(|i| {
             let mut delta = 0isize;
             for (key, d) in [
                 (Key::ArrowDown, 1),
@@ -122,6 +126,8 @@ impl DrivesView {
             }
             (
                 i.consume_key(Modifiers::NONE, Key::Escape),
+                // Shift would also match the plain keys below.
+                i.modifiers.shift,
                 i.consume_key(Modifiers::NONE, Key::Enter) | i.consume_key(Modifiers::NONE, Key::L),
                 i.consume_key(Modifiers::NONE, Key::A),
                 windows && i.consume_key(Modifiers::NONE, Key::E),
@@ -180,19 +186,23 @@ impl DrivesView {
                         self.selected = i;
                     }
                     if response.double_clicked() {
-                        chosen = Some(self.open(drive));
+                        chosen = Some(self.open(drive, admin));
                     }
                 }
                 finder::divider(ui);
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(if self.analyze {
-                        "Enter scans the whole drive · Esc closes"
-                    } else if ferrite_core::eject::SUPPORTED {
-                        "Enter opens · A disk map · E eject · P properties · F format · Esc"
-                    } else {
-                        "Enter opens · A disk map · Esc closes"
-                    })
+                    egui::RichText::new(
+                        if self.analyze && self.selected().is_some_and(has_file_table) {
+                            "Enter scans the whole drive · Shift+Enter fast, as administrator · Esc"
+                        } else if self.analyze {
+                            "Enter scans the whole drive · Esc closes"
+                        } else if ferrite_core::eject::SUPPORTED {
+                            "Enter opens · A disk map · E eject · P properties · F format · Esc"
+                        } else {
+                            "Enter opens · A disk map · Esc closes"
+                        },
+                    )
                     .font(theme::mono_font(theme::STATUS_FONT_SIZE))
                     .color(theme::text_dim()),
                 );
@@ -202,14 +212,26 @@ impl DrivesView {
         if let Some(outcome) = chosen {
             return outcome;
         }
-        match (self.selected(), enter, analyze, eject) {
-            (Some(d), true, _, _) => self.open(d),
-            (Some(d), _, true, _) => Outcome::Analyze(d.root.clone()),
+        match (self.selected(), enter, analyze_key, eject) {
+            (Some(d), true, _, _) => self.open(d, admin),
+            (Some(d), _, true, _) => analyze(d, admin),
             (Some(d), _, _, true) => Outcome::Eject(d.root.clone()),
             (Some(d), ..) if props => Outcome::Properties(d.root.clone()),
             (Some(d), ..) if format => Outcome::Format(d.root.clone()),
             _ => Outcome::Open,
         }
+    }
+}
+
+/// Whether the drive can be scanned from its file table.
+fn has_file_table(drive: &Drive) -> bool {
+    ferrite_index::admin_scan::SUPPORTED && drive.fs == "NTFS" && drive.kind != Kind::Network
+}
+
+fn analyze(drive: &Drive, admin: bool) -> Outcome {
+    Outcome::Analyze {
+        root: drive.root.clone(),
+        admin: admin && has_file_table(drive),
     }
 }
 

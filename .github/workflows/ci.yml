@@ -39,3 +39,11 @@ jobs:
       - name: Previous versions from a real shadow copy
         if: runner.os == 'Windows'
         run: cargo test -p ferrite-core --lib -- --ignored --nocapture reads_a_real_shadow_copy
+      # Runs as administrator there, as reading a drive's file table needs.
+      - name: File table scan on a real NTFS drive
+        if: runner.os == 'Windows'
+        env:
+          FERRITE_NTFS_DRIVE: V
+        run: |
+          ./.github/ntfs-test-drive.ps1
+          cargo test -p ferrite-index --features mft --lib -- --ignored --nocapture matches_a_walk

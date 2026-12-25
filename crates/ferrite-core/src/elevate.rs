@@ -242,6 +242,9 @@ pub fn run_elevated(ops: &[Op]) -> Result<(), String> {
     imp::run_elevated(ops)
 }
 
+#[cfg(windows)]
+pub use imp::{Elevated, start};
+
 /// Names of the programs that have any of `paths` open (Windows).
 pub fn who_holds(paths: &[PathBuf]) -> Vec<String> {
     imp::who_holds(paths)
@@ -264,37 +267,42 @@ mod imp {
 mod imp {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use windows_sys::Win32::Foundation::{ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0};
     use windows_sys::Win32::System::RestartManager::{
         CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
         RmStartSession,
     };
-    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{GetProcessId, INFINITE, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
-        s.encode_wide().chain([0]).collect()
+    /// An elevated copy of Ferrite that was started.
+    pub struct Elevated(OwnedHandle);
+
+    impl Elevated {
+        /// Its process id; 0 if unknown.
+        pub fn id(&self) -> u32 {
+            // SAFETY: the handle is open.
+            unsafe { GetProcessId(self.0.as_raw_handle()) }
+        }
+
+        pub fn has_exited(&self) -> bool {
+            self.wait_for(0)
+        }
+
+        fn wait_for(&self, millis: u32) -> bool {
+            // SAFETY: the handle is open.
+            unsafe { WaitForSingleObject(self.0.as_raw_handle(), millis) == WAIT_OBJECT_0 }
+        }
     }
 
-    pub fn run_elevated(ops: &[Op]) -> Result<(), String> {
-        if cfg!(test) {
-            return Err("tests never show the administrator prompt".into());
-        }
-        let arg = encode(ops)?;
+    /// Starts Ferrite with `params` through the UAC prompt.
+    pub fn start(params: &str) -> Result<Elevated, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let result = std::env::temp_dir().join(format!(
-            "ferrite-elevated-{}-{}.txt",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let _ = std::fs::remove_file(&result);
-        let params = format!("{HELPER_FLAG} {arg} \"{}\"", result.display());
         let verb = wide("runas".as_ref());
         let file = wide(exe.as_os_str());
         let params = wide(params.as_ref());
@@ -317,13 +325,34 @@ mod imp {
                 format!("couldn't start as administrator (error {code})")
             });
         }
-        if !info.hProcess.is_null() {
-            // SAFETY: the process handle we asked for; closed once.
-            unsafe {
-                WaitForSingleObject(info.hProcess, INFINITE);
-                CloseHandle(info.hProcess);
-            }
+        if info.hProcess.is_null() {
+            return Err("couldn't follow the administrator helper".into());
         }
+        // SAFETY: the process handle we asked for, owned by us.
+        Ok(Elevated(unsafe {
+            OwnedHandle::from_raw_handle(info.hProcess)
+        }))
+    }
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain([0]).collect()
+    }
+
+    pub fn run_elevated(ops: &[Op]) -> Result<(), String> {
+        if cfg!(test) {
+            return Err("tests never show the administrator prompt".into());
+        }
+        let arg = encode(ops)?;
+        let result = std::env::temp_dir().join(format!(
+            "ferrite-elevated-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_file(&result);
+        let params = format!("{HELPER_FLAG} {arg} \"{}\"", result.display());
+        start(&params)?.wait_for(INFINITE);
         let text = std::fs::read_to_string(&result)
             .unwrap_or_else(|_| "the administrator helper didn't report back".into());
         let _ = std::fs::remove_file(&result);

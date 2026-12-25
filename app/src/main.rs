@@ -30,6 +30,9 @@ fn main() -> eframe::Result {
     if let Some(code) = ferrite_core::elevate::helper_main(&args) {
         std::process::exit(code);
     }
+    if let Some(code) = ferrite_index::admin_scan::helper_main(&args) {
+        std::process::exit(code);
+    }
     let logs = logs_dir();
     if let Some(dir) = &logs {
         ferrite_core::logging::init(dir, ferrite_core::logging::level_from_env());

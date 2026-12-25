@@ -16,6 +16,7 @@ use ferrite_core::jobs::CancelToken;
 use ferrite_core::size_tree::Node;
 use notify::{RecursiveMode, Watcher};
 
+use crate::admin_scan;
 use crate::catch_up;
 use crate::crawl::{self, CrawlOptions};
 use crate::index::{Index, Record};
@@ -222,6 +223,14 @@ impl Scan {
     }
 }
 
+/// Everything in `root`, nothing skipped.
+pub(crate) fn options(root: &Path) -> CrawlOptions {
+    CrawlOptions {
+        skip: Vec::new(),
+        ..CrawlOptions::new(vec![root.to_path_buf()])
+    }
+}
+
 /// Where the scan of `root` is saved, next to the main index.
 pub(crate) fn file_for(root: &Path, main: Option<&Path>) -> Option<PathBuf> {
     let hash = blake3::hash(root.to_string_lossy().to_lowercase().as_bytes()).to_hex();
@@ -252,6 +261,26 @@ fn read(
         return;
     }
     let marks = catch_up::marks_for(options);
+    if admin {
+        let read = admin_scan::read(options, stop, &mut |files, bytes| {
+            send(Message::Progress(files, bytes));
+        });
+        match read {
+            Ok(saved) => {
+                send(Message::Ready {
+                    saved: Box::new(Saved { marks, ..saved }),
+                    used: used(),
+                    save: true,
+                });
+                return;
+            }
+            Err(_) if stop.is_cancelled() => return,
+            Err(err) => {
+                log::warn!("no scan as administrator: {err}");
+                send(Message::Problem(err));
+            }
+        }
+    }
     crawl::crawl_counting(root, options, stop, denied, |batch| {
         send(Message::Found(batch));
     });
