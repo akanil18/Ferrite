@@ -36,3 +36,6 @@ jobs:
         run: cargo clippy -p ferrite --features remote -- -D warnings
       - name: Tests
         run: cargo test
+      - name: Previous versions from a real shadow copy
+        if: runner.os == 'Windows'
+        run: cargo test -p ferrite-core --lib -- --ignored --nocapture reads_a_real_shadow_copy
