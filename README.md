@@ -208,6 +208,7 @@ command palette:
 | `Shift+L` | Largest files under this folder |
 | `Shift+U` | Duplicate files under this folder (`Shift+K` keeps the selected copy and trashes the others) |
 | `Shift+V` | Drives with free and used space (`Enter` opens, `A` disk map) |
+| `Shift+B` | Recycle Bin (`Enter` restores, `Del` deletes for good after asking; palette: "Empty Recycle Bin…") |
 | `Ctrl+Alt+N` | New text file (palette: "New…" for other types and shortcuts) |
 | `Alt+Enter` | Properties (Windows) |
 | `F12` | Show frame times |

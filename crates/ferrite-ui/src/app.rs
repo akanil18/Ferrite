@@ -13,6 +13,7 @@ use ferrite_core::format::{format_count, format_size, group_thousands};
 use crate::actions::Action;
 use crate::checksum_view::{self, ChecksumView};
 use crate::chrome::{self, Mode, Shell};
+use crate::confirm::{self, Confirm};
 use crate::conflict_view::{self, ConflictView};
 use crate::disk_map;
 use crate::drives_view::{self, DrivesView};
@@ -147,6 +148,10 @@ pub struct FerriteApp {
     new_menu: Option<NewMenu>,
     preset_picker: Option<Picker<Preset>>,
     drives: Option<DrivesView>,
+    /// A yes/no question about Recycle Bin items to delete for good.
+    confirm: Option<(Confirm, Vec<ferrite_core::bin::Item>)>,
+    /// Ask to empty the Recycle Bin once its listing arrives.
+    empty_bin_when_loaded: bool,
     /// The copy/move clash dialog, while `file_ops` has a conflict.
     conflict_view: ConflictView,
     /// Compare panes is on; recomputed when `compared_at` is old.
@@ -267,6 +272,8 @@ impl FerriteApp {
             new_menu: None,
             conflict_view: ConflictView::default(),
             drives: None,
+            confirm: None,
+            empty_bin_when_loaded: false,
             preset_picker: None,
             compare_panes: false,
             compared_at: f64::NEG_INFINITY,
@@ -798,6 +805,7 @@ impl FerriteApp {
         self.preset_ui(&ctx, ui.max_rect());
         self.conflict_ui(&ctx, ui.max_rect());
         self.drives_ui(&ctx, ui.max_rect());
+        self.confirm_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
         self.update_compare(ctx.input(|i| i.time));
@@ -853,6 +861,7 @@ impl FerriteApp {
         self.pump_dir_watch();
         self.pump_launches();
         self.pump_clipboard();
+        self.pump_bin();
     }
 
     /// Opens files the explorers asked to open, and reports launches.
@@ -1075,6 +1084,7 @@ impl FerriteApp {
             || self.preset_picker.is_some()
             || self.file_ops.conflict().is_some()
             || self.drives.is_some()
+            || self.confirm.is_some()
         {
             return; // they read their own keys while drawing
         }
@@ -1164,11 +1174,24 @@ impl FerriteApp {
             Action::PageUp => timeline.move_by(-page),
             Action::First => timeline.move_by(isize::MIN / 2),
             Action::Last => timeline.move_by(isize::MAX / 2),
+            Action::Open if timeline.is_bin() => {
+                if let Some(item) = timeline.selected_bin_item() {
+                    timeline.run_bin(vec![item], true);
+                }
+            }
             Action::Open => {
                 if let Some(path) = timeline.selected_path() {
                     self.timeline_active = false;
                     self.explorer.reveal(&path);
                 }
+            }
+            Action::Trash if timeline.is_bin() => {
+                let item = timeline.selected_bin_item();
+                self.confirm_purge(item.into_iter().collect());
+            }
+            Action::EmptyRecycleBin if timeline.is_bin() => {
+                let all = timeline.bin_items().to_vec();
+                self.confirm_purge(all);
             }
             Action::Trash if timeline.query().is_some() || !timeline.needs_index() => {
                 if let Some(path) = timeline.selected_path() {
@@ -1212,10 +1235,14 @@ impl FerriteApp {
                     "Name text and chips: ext:mp4 size:>100mb modified:<30d tag:review".to_owned(),
                 ));
             }
-            Action::Timeline | Action::LargestFiles | Action::FindDuplicates => {
+            Action::Timeline
+            | Action::LargestFiles
+            | Action::FindDuplicates
+            | Action::RecycleBin => {
                 let view = match action {
                     Action::Timeline => "Timeline",
                     Action::LargestFiles => "Largest files",
+                    Action::RecycleBin => "Recycle Bin",
                     _ => "Duplicates",
                 };
                 if view != timeline.title() {
@@ -1537,6 +1564,11 @@ impl FerriteApp {
             Action::LargestFiles => self.open_largest(),
             Action::FindDuplicates => self.open_duplicates(),
             Action::Drives => self.drives = Some(DrivesView::default()),
+            Action::RecycleBin => self.open_list(TimelineView::recycle_bin()),
+            Action::EmptyRecycleBin => {
+                self.empty_bin_when_loaded = true;
+                self.open_list(TimelineView::recycle_bin());
+            }
             Action::KeepThisCopy | Action::KeepOldestCopies | Action::KeepNewestCopies => {
                 self.toasts
                     .info("Find duplicate files first (Shift+U), then pick what to keep");
@@ -2965,6 +2997,60 @@ impl FerriteApp {
             .collect()
     }
 
+    fn confirm_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some((view, _)) = &mut self.confirm else {
+            return;
+        };
+        match view.ui(ctx, screen) {
+            confirm::Outcome::Open => {}
+            confirm::Outcome::No => self.confirm = None,
+            confirm::Outcome::Yes => {
+                if let (Some((_, items)), Some(t)) = (self.confirm.take(), &mut self.timeline) {
+                    t.run_bin(items, false);
+                }
+            }
+        }
+    }
+
+    /// Asks before deleting Recycle Bin `items` for good.
+    fn confirm_purge(&mut self, items: Vec<ferrite_core::bin::Item>) {
+        if items.is_empty() {
+            self.toasts.info("The Recycle Bin is empty");
+            return;
+        }
+        let size: u64 = items.iter().filter_map(|i| i.size).sum();
+        let title = match items.as_slice() {
+            [one] => format!("Delete “{}” for good?", one.name),
+            _ => format!(
+                "Delete {} for good?",
+                format_count(items.len(), "item", "items")
+            ),
+        };
+        let detail = format!(
+            "  {} will be gone from the Recycle Bin. This can't be undone.",
+            format_size(size)
+        );
+        self.confirm = Some((Confirm::new(title, detail), items));
+    }
+
+    /// Takes Recycle Bin listings and job results.
+    fn pump_bin(&mut self) {
+        let Some(t) = &mut self.timeline else {
+            return;
+        };
+        let done = t.pump_bin();
+        let ready = t.is_bin() && t.loaded && !t.bin_busy();
+        let all = t.bin_items().to_vec();
+        match done {
+            Some(Ok(text)) => self.toasts.info(text),
+            Some(Err(text)) => self.toasts.error(text),
+            None => {}
+        }
+        if ready && std::mem::take(&mut self.empty_bin_when_loaded) {
+            self.confirm_purge(all);
+        }
+    }
+
     fn drives_ui(&mut self, ctx: &Context, screen: Rect) {
         let Some(view) = &mut self.drives else {
             return;
@@ -4014,11 +4100,49 @@ mod tests {
             frames(&mut app, 1);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let root = app.drives.as_ref().unwrap().selected().unwrap().root.clone();
+        let root = app
+            .drives
+            .as_ref()
+            .unwrap()
+            .selected()
+            .unwrap()
+            .root
+            .clone();
         key_frame(&mut app, egui::Key::A);
         assert!(app.drives.is_none());
         assert!(app.disk_map_active);
         assert_eq!(app.explorer.current.dir.as_deref(), Some(root.as_path()));
+    }
+
+    #[test]
+    fn recycle_bin_lists_items_and_asks_before_deleting_for_good() {
+        use ferrite_core::bin::Item;
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        let mut view = TimelineView::recycle_bin();
+        view.receive_bin(Ok(vec![
+            Item::fake(&tmp.path().join("old.txt"), 100, Some(2048)),
+            Item::fake(&tmp.path().join("photos"), 50, None),
+        ]));
+        app.timeline = Some(view);
+        app.timeline_active = true;
+        app.sync_shell();
+        assert!(
+            app.shell.status.starts_with("2 items · 2.0 KB"),
+            "{}",
+            app.shell.status
+        );
+        app.dispatch(Action::Trash);
+        assert!(app.confirm.is_some(), "deleting for good asks first");
+        key_frame(&mut app, egui::Key::N);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.timeline.as_ref().unwrap().bin_items().len(), 2);
+        app.dispatch(Action::EmptyRecycleBin);
+        assert_eq!(app.confirm.as_ref().unwrap().1.len(), 2);
+        key_frame(&mut app, egui::Key::Escape);
+        assert!(app.confirm.is_none());
+        app.dispatch(Action::RecycleBin);
+        assert!(!app.timeline_active, "the same key closes it");
     }
 
     #[test]

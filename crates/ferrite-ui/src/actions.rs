@@ -52,6 +52,8 @@ pub enum Action {
     ToggleSizeBars,
     DiskMap,
     FrameStats,
+    EmptyRecycleBin,
+    RecycleBin,
     Drives,
     KeepNewestCopies,
     KeepOldestCopies,
@@ -118,6 +120,8 @@ impl Action {
         Action::DiskMap,
         Action::ToggleSizeBars,
         Action::FrameStats,
+        Action::EmptyRecycleBin,
+        Action::RecycleBin,
         Action::Drives,
         Action::KeepNewestCopies,
         Action::KeepOldestCopies,
@@ -243,6 +247,8 @@ impl Action {
             Action::ToggleSizeBars => "toggle_size_bars",
             Action::DiskMap => "disk_map",
             Action::FrameStats => "frame_stats",
+            Action::EmptyRecycleBin => "empty_recycle_bin",
+            Action::RecycleBin => "recycle_bin",
             Action::Drives => "drives",
             Action::KeepNewestCopies => "keep_newest_copies",
             Action::KeepOldestCopies => "keep_oldest_copies",
@@ -346,6 +352,8 @@ impl Action {
             Action::ToggleSizeBars => "Toggle size bars",
             Action::DiskMap => "Disk map (treemap of this folder)",
             Action::FrameStats => "Show frame times",
+            Action::EmptyRecycleBin => "Empty Recycle Bin…",
+            Action::RecycleBin => "Recycle Bin",
             Action::Drives => "Drives (free and used space)",
             Action::KeepNewestCopies => "Duplicates: keep the newest copy of each",
             Action::KeepOldestCopies => "Duplicates: keep the oldest copy of each",
@@ -403,6 +411,10 @@ impl Action {
     /// False for actions this system can't do (Windows-only shell
     /// features elsewhere): they are left out of the palette and ignored.
     pub fn available(self) -> bool {
+        let bin = matches!(self, Action::RecycleBin | Action::EmptyRecycleBin);
+        if bin {
+            return ferrite_core::bin::SUPPORTED;
+        }
         cfg!(windows)
             || !matches!(
                 self,

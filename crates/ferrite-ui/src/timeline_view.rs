@@ -1,13 +1,14 @@
 //! Timeline tab: recently modified files from every indexed folder, grouped
 //! into Today / Yesterday / This week. The same list shows the largest
 //! files under a folder (`Shift+L`), and groups of duplicate files
-//! (`Shift+U`).
+//! (`Shift+U`), and what is in the Recycle Bin.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crossbeam_channel::Receiver;
+use ferrite_core::bin;
 use ferrite_index::dupes::{self, Group, Progress};
 
 use egui::{Align2, Rect, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
@@ -39,7 +40,12 @@ pub enum Mode {
     },
     /// Files under `dir` with identical contents, grouped.
     Duplicates { dir: PathBuf },
+    /// The system trash.
+    RecycleBin,
 }
+
+/// A Recycle Bin job's outcome: toast text, `Err` for errors.
+type BinDone = Result<String, String>;
 
 /// One line of the list: a group header or a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +114,11 @@ pub struct TimelineView {
     /// each entry of `files` (files of a group are next to each other).
     groups: Vec<u64>,
     group_of: Vec<usize>,
+    /// Recycle Bin mode: the item behind each entry of `files`.
+    bin_items: Vec<bin::Item>,
+    bin_list: Option<Receiver<Result<Vec<bin::Item>, String>>>,
+    bin_error: Option<String>,
+    bin_job: Option<Receiver<BinDone>>,
 }
 
 impl TimelineView {
@@ -131,18 +142,137 @@ impl TimelineView {
         }
     }
 
+    /// What is in the Recycle Bin.
+    pub fn recycle_bin() -> Self {
+        Self {
+            mode: Mode::RecycleBin,
+            ..Self::default()
+        }
+    }
+
     /// The tab's title.
     pub fn title(&self) -> &'static str {
         match self.mode {
             Mode::Recent => "Timeline",
             Mode::Largest { .. } => "Largest files",
             Mode::Duplicates { .. } => "Duplicates",
+            Mode::RecycleBin => "Recycle Bin",
         }
     }
 
     /// True for views that work without the file index.
     pub fn needs_index(&self) -> bool {
-        !matches!(self.mode, Mode::Duplicates { .. })
+        matches!(self.mode, Mode::Recent | Mode::Largest { .. })
+    }
+
+    pub fn is_bin(&self) -> bool {
+        self.mode == Mode::RecycleBin
+    }
+
+    /// Lists the Recycle Bin again, on a thread.
+    pub fn refresh_bin(&mut self) {
+        if !self.is_bin() || self.bin_list.is_some() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-bin".into())
+            .spawn(move || {
+                let _ = tx.send(bin::list());
+            });
+        if spawned.is_ok() {
+            self.bin_list = Some(rx);
+        }
+    }
+
+    /// Shows a listing of the Recycle Bin.
+    pub fn receive_bin(&mut self, found: Result<Vec<bin::Item>, String>) {
+        self.loaded = true;
+        let keep = self.selected_path();
+        let items = match found {
+            Ok(items) => {
+                self.bin_error = None;
+                items
+            }
+            Err(e) => {
+                self.bin_error = Some(e);
+                Vec::new()
+            }
+        };
+        self.files = items
+            .iter()
+            .map(|i| {
+                let mut f = found_file(i.original_path(), i.size.unwrap_or(0), i.deleted);
+                f.is_dir = i.is_dir();
+                f
+            })
+            .collect();
+        self.bin_items = items;
+        self.lines = self.make_lines();
+        self.selected = keep
+            .and_then(|p| self.files.iter().position(|f| f.path == p))
+            .unwrap_or(0);
+    }
+
+    /// The selected Recycle Bin item.
+    pub fn selected_bin_item(&self) -> Option<bin::Item> {
+        match self.lines.get(self.selected) {
+            Some(Line::File(i)) => self.bin_items.get(*i).cloned(),
+            _ => None,
+        }
+    }
+
+    pub fn bin_items(&self) -> &[bin::Item] {
+        &self.bin_items
+    }
+
+    /// Restores (or with `restore` false, deletes for good) `items` on a
+    /// thread; the list drops them now and is read again when done.
+    pub fn run_bin(&mut self, items: Vec<bin::Item>, restore: bool) {
+        if items.is_empty() || self.bin_job.is_some() {
+            return;
+        }
+        let gone: Vec<PathBuf> = items.iter().map(bin::Item::original_path).collect();
+        let keep: Vec<bool> = self.files.iter().map(|f| !gone.contains(&f.path)).collect();
+        let mut k = keep.iter();
+        self.files.retain(|_| *k.next().unwrap_or(&true));
+        let mut k = keep.iter();
+        self.bin_items.retain(|_| *k.next().unwrap_or(&true));
+        self.lines = self.make_lines();
+        self.selected = self.selected.min(self.lines.len().saturating_sub(1));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-bin-job".into())
+            .spawn(move || {
+                let n = format_count(items.len(), "item", "items");
+                let result = if restore {
+                    bin::restore(items).map(|()| format!("Restored {n}"))
+                } else {
+                    bin::purge(items).map(|()| format!("Deleted {n} for good"))
+                };
+                let _ = tx.send(result);
+            });
+        if spawned.is_ok() {
+            self.bin_job = Some(rx);
+        }
+    }
+
+    /// Takes finished Recycle Bin work: the new listing, and a restore or
+    /// delete's outcome to show.
+    pub fn pump_bin(&mut self) -> Option<BinDone> {
+        if let Some(found) = self.bin_list.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.bin_list = None;
+            self.receive_bin(found);
+        }
+        let done = self.bin_job.as_ref().and_then(|rx| rx.try_recv().ok())?;
+        self.bin_job = None;
+        self.refresh_bin();
+        Some(done)
+    }
+
+    /// True while the bin is being read or changed.
+    pub fn bin_busy(&self) -> bool {
+        self.bin_list.is_some() || self.bin_job.is_some()
     }
 
     /// Starts (once) the duplicate search on a thread.
@@ -238,6 +368,9 @@ impl TimelineView {
     /// Asks the index for this week's files, or the largest ones.
     pub fn request(&mut self, index: Option<&mut IndexHandle>, today_start: i64) {
         self.today_start = today_start;
+        if self.is_bin() {
+            return self.refresh_bin();
+        }
         let Some(index) = index else {
             self.start_dupes();
             return;
@@ -246,6 +379,7 @@ impl TimelineView {
             Mode::Recent => index.recent(today_start - 6 * 24 * 3600, LIMIT),
             Mode::Largest { dir, query, .. } => index.largest(dir, query, LARGEST, None),
             Mode::Duplicates { .. } => return self.start_dupes(),
+            Mode::RecycleBin => return,
         });
     }
 
@@ -260,7 +394,7 @@ impl TimelineView {
     pub fn query(&self) -> Option<&str> {
         match &self.mode {
             Mode::Largest { query, .. } => Some(query),
-            Mode::Recent | Mode::Duplicates { .. } => None,
+            Mode::Recent | Mode::Duplicates { .. } | Mode::RecycleBin => None,
         }
     }
 
@@ -295,7 +429,9 @@ impl TimelineView {
     fn make_lines(&self) -> Vec<Line> {
         match self.mode {
             Mode::Recent => lines(&self.files, self.today_start),
-            Mode::Largest { .. } => (0..self.files.len()).map(Line::File).collect(),
+            Mode::Largest { .. } | Mode::RecycleBin => {
+                (0..self.files.len()).map(Line::File).collect()
+            }
             Mode::Duplicates { .. } => {
                 let mut out = Vec::new();
                 for (i, &g) in self.group_of.iter().enumerate() {
@@ -362,6 +498,9 @@ impl TimelineView {
         if let Mode::Duplicates { dir } = &self.mode {
             return self.dupes_status(dir);
         }
+        if self.is_bin() {
+            return self.bin_status();
+        }
         if let Mode::Largest { dir, query, walked } = &self.mode {
             if !self.loaded {
                 return format!("Finding the largest files in {}…", dir.display());
@@ -421,6 +560,26 @@ impl TimelineView {
         )
     }
 
+    fn bin_status(&self) -> String {
+        if !self.loaded {
+            return "Reading the Recycle Bin…".to_owned();
+        }
+        if let Some(e) = &self.bin_error {
+            return e.clone();
+        }
+        let total: u64 = self.bin_items.iter().filter_map(|i| i.size).sum();
+        let working = if self.bin_job.is_some() {
+            "Working…   ·   "
+        } else {
+            ""
+        };
+        format!(
+            "{working}{} · {}   ·   Enter restores · Del deletes for good · Esc closes",
+            format_count(self.files.len(), "item", "items"),
+            format_size(total)
+        )
+    }
+
     fn group_count(&self) -> usize {
         self.lines
             .iter()
@@ -431,6 +590,10 @@ impl TimelineView {
     /// Draws the list in `rect`; returns a path to reveal (double click).
     pub fn ui(&mut self, ui: &mut Ui, rect: Rect, home: Option<&Path>) -> Option<PathBuf> {
         ui.painter().rect_filled(rect, 0, theme::panel());
+        if self.bin_busy() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(150));
+        }
         if self.pump_dupes() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(150));
@@ -443,6 +606,10 @@ impl TimelineView {
                 (Mode::Recent, true) => "Nothing changed in the indexed folders this week",
                 (Mode::Largest { .. }, true) => "No files here",
                 (Mode::Duplicates { .. }, true) => "No duplicate files here (1 KB or more)",
+                (Mode::RecycleBin, true) => self
+                    .bin_error
+                    .as_deref()
+                    .unwrap_or("The Recycle Bin is empty"),
             };
             child.painter().text(
                 inner.center(),
@@ -590,7 +757,7 @@ fn paint_file(
     } else if hovered {
         painter.rect_filled(pill, theme::ROW_RADIUS, theme::hover_fill());
     }
-    finder::icon(painter, row.left() + 14.0, row.center().y, false);
+    finder::icon(painter, row.left() + 14.0, row.center().y, f.is_dir);
     let text_left = row.left() + 14.0 + theme::ROW_ICON_SIZE + 14.0;
     let time_w = 190.0;
     let name_w = ((row.width() - time_w) * 0.45).max(120.0);
