@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, select};
 use ferrite_core::jobs::CancelToken;
+use ferrite_core::size_tree::Node;
 use notify::{RecursiveMode, Watcher};
 
 use crate::crawl::{self, CrawlOptions};
@@ -34,6 +35,9 @@ pub enum Request {
     Sizes { id: u64, dir: PathBuf },
     /// Bytes and files per extension under `dir`.
     Types { id: u64, dir: PathBuf },
+    /// Everything under `dir` as a size tree; a newer request cancels an
+    /// older one.
+    Tree { id: u64, dir: PathBuf },
     /// The biggest files under `dir` passing `query` (text and filters).
     Largest {
         id: u64,
@@ -90,6 +94,14 @@ pub enum Response {
         types: Vec<sizes::TypeTotal>,
         /// `dir` is inside the indexed roots (otherwise `types` is empty).
         covered: bool,
+    },
+    Tree {
+        id: u64,
+        dir: PathBuf,
+        tree: Arc<Node>,
+        elapsed: Duration,
+        /// Some of it had to be read from the disk.
+        walked: bool,
     },
     Largest {
         id: u64,
@@ -155,6 +167,7 @@ pub struct IndexHandle {
     latest_search: Arc<AtomicU64>,
     latest_sizes: Arc<AtomicU64>,
     latest_largest: Arc<AtomicU64>,
+    latest_tree: Arc<AtomicU64>,
     next_id: u64,
     stop: CancelToken,
 }
@@ -168,13 +181,15 @@ impl IndexHandle {
         let latest_search = Arc::new(AtomicU64::new(0));
         let latest_sizes = Arc::new(AtomicU64::new(0));
         let latest_largest = Arc::new(AtomicU64::new(0));
+        let latest_tree = Arc::new(AtomicU64::new(0));
         let stop = CancelToken::new();
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(waker);
         let make = {
-            let (latest_search, latest_sizes, latest_largest, stop) = (
+            let (latest_search, latest_sizes, latest_largest, latest_tree, stop) = (
                 Arc::clone(&latest_search),
                 Arc::clone(&latest_sizes),
                 Arc::clone(&latest_largest),
+                Arc::clone(&latest_tree),
                 stop.clone(),
             );
             move || Service {
@@ -185,6 +200,7 @@ impl IndexHandle {
                 latest_search: Arc::clone(&latest_search),
                 latest_sizes: Arc::clone(&latest_sizes),
                 latest_largest: Arc::clone(&latest_largest),
+                latest_tree: Arc::clone(&latest_tree),
                 stop: stop.clone(),
                 crawled: false,
                 internal: None,
@@ -208,6 +224,7 @@ impl IndexHandle {
             latest_search,
             latest_sizes,
             latest_largest,
+            latest_tree,
             next_id: 0,
             stop,
         }
@@ -223,6 +240,24 @@ impl IndexHandle {
             dir: dir.to_path_buf(),
         });
         id
+    }
+
+    /// Asks for everything under `dir` as a size tree (answered as
+    /// [`Response::Tree`]). Older requests are abandoned.
+    pub fn tree(&mut self, dir: &Path) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.latest_tree.store(id, Ordering::Relaxed);
+        let _ = self.tx.send(Request::Tree {
+            id,
+            dir: dir.to_path_buf(),
+        });
+        id
+    }
+
+    /// Abandons a tree still being read (the disk map was closed).
+    pub fn cancel_tree(&mut self) {
+        self.latest_tree.store(0, Ordering::Relaxed);
     }
 
     /// Asks for the `limit` biggest files under `dir` (answered as
@@ -296,6 +331,7 @@ impl IndexHandle {
     pub fn release(&mut self, root: &Path) {
         self.next_id += 1;
         self.latest_sizes.store(self.next_id, Ordering::Relaxed);
+        self.cancel_tree();
         let _ = self.tx.send(Request::Release {
             root: root.to_path_buf(),
         });
@@ -362,6 +398,7 @@ struct Service {
     latest_search: Arc<AtomicU64>,
     latest_sizes: Arc<AtomicU64>,
     latest_largest: Arc<AtomicU64>,
+    latest_tree: Arc<AtomicU64>,
     stop: CancelToken,
     crawled: bool,
     /// Where size jobs report (set when the service runs).
@@ -602,6 +639,7 @@ impl Service {
                     covered,
                 });
             }
+            Request::Tree { id, dir } => self.tree(id, dir),
             Request::Largest {
                 id,
                 dir,
@@ -613,6 +651,70 @@ impl Service {
                 query.only = only;
                 self.largest(id, dir, query, limit);
             }
+        }
+    }
+
+    /// Copies the file list out of the index, then builds the tree on a
+    /// helper thread, which also walks what the index does not cover: the
+    /// skipped child folders, or all of `dir` (as [`Self::sizes`] does).
+    fn tree(&mut self, id: u64, dir: PathBuf) {
+        if self.latest_tree.load(Ordering::Relaxed) != id {
+            return;
+        }
+        let start = Instant::now();
+        let covered = !self.options.is_skipped(&dir.join("x"));
+        let files = if covered {
+            sizes::files_under(&dir, self.index.records())
+        } else {
+            Vec::new()
+        };
+        let options = self.options.clone();
+        let latest = Arc::clone(&self.latest_tree);
+        let stop = self.stop.clone();
+        let (responses, waker) = (self.responses.clone(), Arc::clone(&self.waker));
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-tree".into())
+            .spawn(move || {
+                ferrite_core::priority::lower_current_thread();
+                let cancelled = || latest.load(Ordering::Relaxed) != id || stop.is_cancelled();
+                let mut walked = !covered;
+                let tree = if covered {
+                    let files = files.iter().map(|(path, size)| (&**path, *size)).collect();
+                    let known = Node::from_files("", files);
+                    let mut children = known.children;
+                    for name in sizes::list_children(&dir).1 {
+                        let path = dir.join(&name);
+                        if !options.is_skipped(&path.join("x")) {
+                            continue;
+                        }
+                        walked = true;
+                        let Some(node) = sizes::walk_tree(&path, &name, &cancelled) else {
+                            return;
+                        };
+                        children.retain(|c| *c.name != *name);
+                        children.push(node);
+                    }
+                    Some(Node::folder("", children))
+                } else {
+                    sizes::walk_tree(&dir, "", &cancelled)
+                };
+                let Some(mut tree) = tree.filter(|_| !cancelled()) else {
+                    return;
+                };
+                tree.prune();
+                let response = Response::Tree {
+                    id,
+                    dir,
+                    tree: Arc::new(tree),
+                    elapsed: start.elapsed(),
+                    walked,
+                };
+                if responses.send(response).is_ok() {
+                    waker();
+                }
+            });
+        if let Err(err) = spawned {
+            log::warn!("could not start a size tree job: {err}");
         }
     }
 
@@ -1088,6 +1190,42 @@ mod tests {
                 panic!("a released folder was measured again");
             }
         }
+    }
+
+    #[test]
+    fn trees_join_the_index_with_walked_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("src/deep")).unwrap();
+        fs::write(tmp.path().join("src/deep/a.rs"), [0u8; 30]).unwrap();
+        fs::create_dir_all(tmp.path().join("node_modules/pkg")).unwrap();
+        fs::write(tmp.path().join("node_modules/pkg/i.js"), [0u8; 70]).unwrap();
+        let options = CrawlOptions::new(vec![tmp.path().to_path_buf()]);
+        let mut handle = IndexHandle::start(options, || {});
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        let mut ask = |dir: &Path| {
+            let id = handle.tree(dir);
+            match wait_for(
+                &handle,
+                |r| matches!(r, Response::Tree { id: i, .. } if *i == id),
+            ) {
+                Response::Tree { tree, walked, .. } => (tree, walked),
+                _ => unreachable!(),
+            }
+        };
+        let (tree, walked) = ask(tmp.path());
+        assert!(walked);
+        assert_eq!(tree.size, 100);
+        assert_eq!(&*tree.children[0].name, "node_modules");
+        assert_eq!(&*tree.children[0].children[0].children[0].name, "i.js");
+        assert_eq!(tree.children[1].children[0].size, 30);
+        // All in the index, and all outside it.
+        let (tree, walked) = ask(&tmp.path().join("src"));
+        assert!(!walked);
+        assert_eq!(&*tree.children[0].children[0].name, "a.rs");
+        let (tree, walked) = ask(&tmp.path().join("node_modules"));
+        assert_eq!((tree.size, walked), (70, true));
     }
 
     #[test]

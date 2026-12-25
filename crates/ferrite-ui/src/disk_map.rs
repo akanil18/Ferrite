@@ -1,6 +1,8 @@
-//! Disk map: a squarified treemap of the current folder. Each block is a
-//! child, sized by how much it holds; click a folder to zoom in. It follows
-//! the explorer, so it updates when sizes are recomputed after changes.
+//! Disk map: a squarified treemap of the current folder. It follows the
+//! explorer, so it updates when sizes are recomputed after changes. The
+//! whole tree is drawn nested ([`crate::nested_map`]); until that is ready,
+//! and in Changes mode, each block is a direct child. Click a folder to zoom
+//! in.
 //! A side panel totals the folder by file type; clicking a type highlights
 //! its files in the map.
 
@@ -15,6 +17,7 @@ use ferrite_index::sizes::{self, TypeTotal};
 
 use crate::explorer::Explorer;
 use crate::explorer::view::{paint_file, paint_folder, single_line};
+use crate::nested_map::NestedMap;
 use crate::theme;
 
 /// More blocks than this are merged into one "N more" block.
@@ -177,6 +180,7 @@ pub fn show(
     ex: &Explorer,
     index_on: bool,
     types: &mut Types,
+    nested: &mut NestedMap,
     baseline: &Baseline,
 ) -> Outcome {
     let sizes = ex.current_sizes();
@@ -187,34 +191,19 @@ pub fn show(
     let blocks = blocks(ex);
     let total: u64 = blocks.iter().flatten().map(|b| b.size).sum();
 
-    let name = ex
-        .current
-        .dir
-        .as_deref()
-        .and_then(|d| d.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let title = match (&blocks, pending) {
-        (Some(_), 0) if !measuring => format!("Disk map · {name} · {}", format_size(total)),
-        (Some(_), 0) => format!(
-            "Disk map · {name} · {} so far · measuring…",
-            format_size(total)
-        ),
+    let state = match (&blocks, pending) {
+        (Some(_), 0) if !measuring => format!(" · {}", format_size(total)),
+        (Some(_), 0) => format!(" · {} so far · measuring…", format_size(total)),
         (Some(_), n) => format!(
-            "Disk map · {name} · {} so far · measuring {}…",
+            " · {} so far · measuring {}…",
             format_size(total),
             format_count(n, "folder", "folders")
         ),
-        (None, _) => format!("Disk map · {name}"),
+        (None, _) => String::new(),
     };
-    let font = theme::mono_font(theme::STATUS_FONT_SIZE);
-    painter.text(
-        pos2(rect.left() + PAD + 4.0, rect.top() + HEADER / 2.0),
-        egui::Align2::LEFT_CENTER,
-        title,
-        font.clone(),
-        theme::ember(),
-    );
+    if let Some(dir) = title_bar(ui, rect, ex.current.dir.as_deref(), &state) {
+        return Outcome::Open(dir);
+    }
 
     let mut area = Rect::from_min_max(
         pos2(rect.left() + PAD, rect.top() + HEADER),
@@ -244,6 +233,10 @@ pub fn show(
         );
         return Outcome::None;
     };
+
+    if !types.changes && nested.prepare(ex, area) {
+        return nested.show(ui, area, types);
+    }
 
     let sizes: Vec<u64> = blocks.iter().map(|b| b.size).collect();
     let rects = squarify(
@@ -297,6 +290,68 @@ pub fn show(
         }
     }
     outcome
+}
+
+/// The folders shown in the title, outermost first: `dir` and up to three
+/// above it.
+fn crumbs(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = dir
+        .ancestors()
+        .take(4)
+        .map(|p| {
+            let name = p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            (name, p.to_path_buf())
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+/// "Disk map · projects / ferrite · 1.2 GB". Returns the folder clicked.
+fn title_bar(ui: &Ui, rect: Rect, dir: Option<&Path>, state: &str) -> Option<PathBuf> {
+    let painter = ui.painter();
+    let y = rect.top() + HEADER / 2.0;
+    let mut x = rect.left() + PAD + 4.0;
+    let font = theme::mono_font(theme::STATUS_FONT_SIZE);
+    let mut put = |text: &str, color| {
+        let r = painter.text(
+            pos2(x, y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            font.clone(),
+            color,
+        );
+        x = r.right();
+        r
+    };
+    put("Disk map · ", theme::text_dim());
+    let crumbs = dir.map(crumbs).unwrap_or_default();
+    let mut clicked = None;
+    for (i, (name, path)) in crumbs.iter().enumerate() {
+        if i + 1 == crumbs.len() {
+            put(name, theme::ember());
+            break;
+        }
+        let place = put(name, theme::text_dim());
+        let id = ui.id().with(("disk_map_crumb", i));
+        let response = ui.interact(place.expand2(vec2(2.0, 6.0)), id, Sense::click());
+        if response.hovered() {
+            painter.hline(
+                place.x_range(),
+                place.bottom(),
+                Stroke::new(1.0, theme::text_dim()),
+            );
+        }
+        if response.clicked() {
+            clicked = Some(path.clone());
+        }
+        put(" / ", theme::text_dim());
+    }
+    put(state, theme::ember());
+    clicked
 }
 
 /// A block's color in Changes mode: peach when it grew (stronger for more
@@ -496,7 +551,11 @@ fn type_panel(
             pos2(panel.left() + 6.0, list_top + i as f32 * TYPE_ROW),
             vec2(panel.width() - 12.0, TYPE_ROW),
         );
-        let color = theme::type_color(i);
+        let color = theme::category_color(if types.by_category {
+            &t.key
+        } else {
+            sizes::category(&t.key)
+        });
         colors.push((t.key.clone(), color));
         let response = ui.interact(row, ui.id().with(("type_row", i)), Sense::click());
         let lit = types.highlight.as_ref() == Some(&t.key);
@@ -628,6 +687,15 @@ mod tests {
         assert_eq!(last.rest, 22);
         assert_eq!(last.size, 220);
         assert_eq!(blocks.iter().map(|b| b.size).sum::<u64>(), 6000);
+    }
+
+    #[test]
+    fn title_lists_the_folders_above() {
+        let names =
+            |p: &str| -> Vec<String> { crumbs(Path::new(p)).into_iter().map(|c| c.0).collect() };
+        assert_eq!(names("/a/b/c/d/e"), ["b", "c", "d", "e"]);
+        assert_eq!(names("/a"), ["/", "a"]);
+        assert_eq!(crumbs(Path::new("/a/b"))[1].1, Path::new("/a"));
     }
 
     #[test]

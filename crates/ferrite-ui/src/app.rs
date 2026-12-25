@@ -27,6 +27,7 @@ use crate::inline_rename::{Apply, InlineRename};
 use crate::jump_view::{self, JumpView};
 use crate::keymap::{Keymap, Preset};
 use crate::launcher::{Launcher, Outcome};
+use crate::nested_map::NestedMap;
 use crate::new_menu::{Choice, NewKinds, NewMenu};
 use crate::palette::{self, Outcome as PickerOutcome, Picker};
 use crate::path_edit::{self, PathEdit};
@@ -204,6 +205,7 @@ pub struct FerriteApp {
     run_commands: bool,
     disk_map_active: bool,
     disk_types: disk_map::Types,
+    nested_map: NestedMap,
     /// When git status was last refreshed (app time, seconds).
     git_checked_at: f64,
     plugins: Option<PluginHost>,
@@ -330,6 +332,7 @@ impl FerriteApp {
             run_commands: true,
             disk_map_active: false,
             disk_types: disk_map::Types::default(),
+            nested_map: NestedMap::default(),
             git_checked_at: 0.0,
             plugins: None,
             plugin_commands: Vec::new(),
@@ -854,7 +857,10 @@ impl FerriteApp {
                 now,
             };
             let ex = &self.explorer;
-            match disk_map::show(&mut body, panes_rect, ex, index_on, types, &baseline) {
+            let nested = &mut self.nested_map;
+            match disk_map::show(
+                &mut body, panes_rect, ex, index_on, types, nested, &baseline,
+            ) {
                 disk_map::Outcome::None => {}
                 disk_map::Outcome::Open(dir) => self.explorer.navigate_to(dir, None),
                 disk_map::Outcome::Reveal(path) => {
@@ -1159,6 +1165,11 @@ impl FerriteApp {
             && let Some(dir) = &self.explorer.current.dir
         {
             self.disk_types.refresh(index, dir);
+            self.nested_map.refresh(index, &self.explorer);
+        } else if self.nested_map.is_open() {
+            // Closed: stop reading and free the tree.
+            index.cancel_tree();
+            self.nested_map = NestedMap::default();
         }
         while let Some(response) = index.try_recv() {
             match response {
@@ -1175,6 +1186,7 @@ impl FerriteApp {
                         // Files changed (or the crawl finished): sizes are stale.
                         self.sizes_for = None;
                         self.disk_types.stale = true;
+                        self.nested_map.index_changed();
                     }
                 }
                 Response::Search {
@@ -1198,6 +1210,13 @@ impl FerriteApp {
                     types,
                     covered,
                 } => self.disk_types.receive(id, dir, types, covered),
+                Response::Tree {
+                    id,
+                    tree,
+                    elapsed,
+                    walked,
+                    ..
+                } => self.nested_map.receive(id, tree, elapsed, walked),
                 Response::Largest {
                     id, files, walked, ..
                 } => {
@@ -5725,6 +5744,23 @@ mod tests {
         assert_eq!(blocks[0].name, "beta");
         app.dispatch(Action::ToggleSizeBars);
         assert!(!app.explorer.size_bars);
+
+        // The nested map reaches files inside folders.
+        for _ in 0..200 {
+            app.pump();
+            frames(&mut app, 1);
+            if !app.nested_map.cells().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let cells = app.nested_map.cells();
+        let blob = cells.iter().position(|c| &*c.name == "blob.bin").unwrap();
+        assert_eq!(
+            ferrite_core::treemap::names(cells, blob),
+            ["beta", "blob.bin"]
+        );
+        frames(&mut app, 1);
 
         // The type panel totals the folder per extension.
         pump_until(&mut app, |a| !a.disk_types.totals.is_empty());

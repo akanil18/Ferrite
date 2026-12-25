@@ -412,7 +412,7 @@ pub struct Explorer {
     picks_version: u64,
     /// Last [`Self::chosen_summary`] for picks: (key, count, bytes).
     summary_cache: std::cell::Cell<Option<(SummaryKey, usize, u64)>>,
-    workers: Workers,
+    pub(crate) workers: Workers,
     /// Git status of the repository the current folder is in.
     pub git: Option<Arc<RepoStatus>>,
     /// Tags to draw as dots on rows (shared with the app).

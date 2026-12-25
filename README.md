@@ -91,8 +91,10 @@ Runs on **Windows, Linux and macOS**.
   - ignored files are dimmed;
   - the branch and ahead/behind counts show in the path bar.
 - **Size bars:** each row's share of the folder's size is drawn behind it.
-- **Disk map** (`Shift+M`): a treemap of the current folder that updates as
-  files change. Click a folder to zoom in.
+- **Disk map** (`Shift+M`): a treemap of everything in the current folder,
+  folders inside folders, that updates as files change. Files are colored by
+  type, so one huge file deep down stands out. Point at a block for its path
+  and size; click a folder to zoom in.
 
 ### Built in
 - **Embedded terminal** (`Ctrl+T`): follows the explorer's folder, and `cd`
@@ -418,7 +420,7 @@ Useful extras:
 
 ```sh
 # Frame-time benchmarks (must stay under 16 ms per frame)
-cargo test --release -p ferrite-ui -- navigation_frame_budget frame_time_with_100k_rows
+cargo test --release -p ferrite-ui -- navigation_frame_budget frame_time_with_100k_rows nested_map_frame_time
 
 # Search benchmark on 1M synthetic records
 cargo test --release -p ferrite-index -- --ignored --nocapture

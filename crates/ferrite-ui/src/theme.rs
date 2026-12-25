@@ -93,6 +93,22 @@ palette! {
     git_modified = 0xD9A441,
     /// Ignored files (also drawn at `GIT_IGNORED_OPACITY`).
     git_ignored = 0x7A6E64,
+    /// Disk map: pictures.
+    map_images = 0x8FB573,
+    /// Disk map: videos.
+    map_video = 0xE8743B,
+    /// Disk map: music and sound.
+    map_audio = 0xC78BB0,
+    /// Disk map: documents.
+    map_documents = 0x6F9BC8,
+    /// Disk map: archives and disk images.
+    map_archives = 0xD9A441,
+    /// Disk map: programs and libraries.
+    map_programs = 0xC4553F,
+    /// Disk map: source code.
+    map_code = 0x4FA3A0,
+    /// Disk map: every other file type.
+    map_other = 0x8C7F73,
 }
 
 thread_local! {
@@ -301,20 +317,39 @@ pub fn drive_track() -> Color32 {
     with_opacity(text(), 0.08)
 }
 
-/// Color of the `i`th file type in the disk map's type list (dim after
-/// the palette runs out).
-pub fn type_color(i: usize) -> Color32 {
-    let colors = [
-        ember(),
-        teal(),
-        folder(),
-        file(),
-        peach(),
-        success(),
-        git_modified(),
-        selection(),
-    ];
-    colors.get(i).copied().unwrap_or_else(text_dim)
+/// Color of a file category (`ferrite_index::sizes::category`) in the disk
+/// map and its type list.
+pub fn category_color(category: &str) -> Color32 {
+    match category {
+        "Images" => map_images(),
+        "Video" => map_video(),
+        "Audio" => map_audio(),
+        "Documents" => map_documents(),
+        "Archives" => map_archives(),
+        "Programs" => map_programs(),
+        "Code" => map_code(),
+        _ => map_other(),
+    }
+}
+
+/// Opposite corners of a disk map block: light at the top left, darker at
+/// the bottom right, so neighbors stand apart (cushion shading).
+pub fn cushion(color: Color32) -> (Color32, Color32) {
+    let base = bg_app();
+    (
+        base.lerp_to_gamma(color, 0.78),
+        base.lerp_to_gamma(color, 0.42),
+    )
+}
+
+/// Many tiny items drawn as one block.
+pub fn map_merged() -> Color32 {
+    panel().lerp_to_gamma(text(), 0.12)
+}
+
+/// Folder frames in the disk map, lighter the deeper they are.
+pub fn map_folder(depth: u16) -> Color32 {
+    panel().lerp_to_gamma(folder(), 0.10 + 0.04 * f32::from(depth.min(5)))
 }
 /// Divider lines: white at 6–8%.
 pub const DIVIDER_OPACITY: f32 = 0.07;

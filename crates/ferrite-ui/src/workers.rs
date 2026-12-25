@@ -72,6 +72,12 @@ pub enum Command {
         copy: bool,
         choices: Option<Vec<(String, OnClash)>>,
     },
+    /// Lay out the nested disk map of a size tree for a space this big.
+    LayOutMap {
+        tree: Arc<ferrite_core::size_tree::Node>,
+        width: f32,
+        height: f32,
+    },
     /// Panics inside the job, as a preview would (tests of panic handling).
     #[cfg(test)]
     CrashPreview,
@@ -94,7 +100,7 @@ impl Failure {
             Command::GitStatus(_) => Self::Git,
             Command::RunOps(ops) => Self::Ops(ops.clone()),
             Command::Transfer { .. } => Self::Ops(Vec::new()),
-            Command::WriteFile { .. } => Self::Nothing,
+            Command::WriteFile { .. } | Command::LayOutMap { .. } => Self::Nothing,
             #[cfg(test)]
             Command::CrashPreview => Self::Preview,
         }
@@ -150,6 +156,11 @@ pub enum Event {
     Clashes {
         job: JobId,
         names: Vec<String>,
+    },
+    /// The blocks of a `LayOutMap`, relative to its top left corner.
+    MapLaidOut {
+        job: JobId,
+        cells: Vec<ferrite_core::treemap::Cell>,
     },
     /// `done` of `total` ops of a running batch have finished.
     OpsProgress {
@@ -346,6 +357,17 @@ impl JobContext {
             Command::ListDir { dir, options, keep } => {
                 listing::list_dir_opts(&dir, options, keep.as_deref(), &self.token, |msg| {
                     self.send(Event::Listing { job: self.job, msg });
+                });
+            }
+            Command::LayOutMap {
+                tree,
+                width,
+                height,
+            } => {
+                let cells = ferrite_core::treemap::nested(&tree, [0.0, 0.0, width, height]);
+                self.send(Event::MapLaidOut {
+                    job: self.job,
+                    cells,
                 });
             }
             Command::RunOps(batch) => self.run_ops(batch),
