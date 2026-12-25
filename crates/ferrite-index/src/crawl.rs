@@ -275,7 +275,14 @@ pub(crate) mod tests {
         let mut here = crawl_here(tmp.path(), &options, &CancelToken::new());
         here.sort_by(|a, b| a.path.cmp(&b.path));
         records.sort_by(|a, b| a.path.cmp(&b.path));
-        assert_eq!(records, here);
+        // Folder times in a listing can be updated late (NTFS), so a second
+        // walk may see a newer one: compare what was found, not when.
+        let found = |r: &[Record]| -> Vec<_> {
+            r.iter()
+                .map(|r| (r.path.to_string(), r.size, r.is_dir))
+                .collect()
+        };
+        assert_eq!(found(&records), found(&here));
         assert_eq!(records.len(), 1 + 4 + 30 + 30 + 30);
     }
 
