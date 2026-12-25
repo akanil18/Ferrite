@@ -1,0 +1,27 @@
+[package]
+name = "ferrite-remote"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrite-core.workspace = true
+log.workspace = true
+chrono.workspace = true
+# Password store: Windows Credential Manager, macOS Keychain, Secret Service.
+keyring = "4.2"
+russh = { version = "0.67", default-features = false, features = ["ring", "rsa"] }
+# raw-string: tells names that are not UTF-8 from ones that are.
+russh-sftp = { version = "4", features = ["raw-string"] }
+rusty-s3 = "0.12"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
+# With ring rather than the default aws-lc-rs, which needs CMake to build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
