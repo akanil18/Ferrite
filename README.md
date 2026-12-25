@@ -263,6 +263,8 @@ command palette:
 | `Alt+Enter` | Properties: type, sizes (also on disk), contents, dates, opens with; R / H toggle read-only / hidden (undoable); W opens the Windows dialog |
 | Right-click, `Shift+F10` | Context menu with Ferrite actions; on Windows, "Show more options" opens the full shell menu (Open with, Send to, Share, extension entries) |
 | `F12` | Show frame times |
+| `Ctrl+Shift+1` / `Ctrl+Shift+2` | Miller columns / details list (column headers sort on click). Each folder remembers its view; subfolders inherit it |
+| `Ctrl+Shift+G` | Group the list by type, date modified, size or kind (palette: "Group by: …") |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the whole interface in, out, back to 100% (remembered) |
 
 ---

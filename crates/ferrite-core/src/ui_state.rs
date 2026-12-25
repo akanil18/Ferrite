@@ -37,6 +37,17 @@ pub struct UiState {
     pub pinned: Vec<PathBuf>,
     /// Marks (`m<letter>`), by letter.
     pub marks: BTreeMap<String, PathBuf>,
+    /// View chosen per folder (subfolders inherit it), by path.
+    pub views: BTreeMap<String, FolderView>,
+}
+
+/// How one folder is shown: `view` is `columns`, `list` or `grid`, `group`
+/// is `none`, `type`, `modified`, `size` or `kind`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderView {
+    pub view: String,
+    pub group: String,
 }
 
 impl Default for UiState {
@@ -53,6 +64,7 @@ impl Default for UiState {
             zoom: 1.0,
             pinned: Vec::new(),
             marks: BTreeMap::new(),
+            views: BTreeMap::new(),
         }
     }
 }
@@ -88,6 +100,26 @@ impl UiState {
             self.zoom.clamp(ZOOM_MIN, ZOOM_MAX)
         } else {
             1.0
+        }
+    }
+
+    /// The view for `dir`: its own, else the nearest parent's.
+    pub fn view_for(&self, dir: &std::path::Path) -> Option<&FolderView> {
+        dir.ancestors()
+            .find_map(|d| self.views.get(d.to_string_lossy().as_ref()))
+    }
+
+    /// Remembers the view for `dir`; the plain columns view is the default
+    /// and is stored only where a parent has another view.
+    pub fn set_view(&mut self, dir: &std::path::Path, view: FolderView) {
+        let key = dir.to_string_lossy().into_owned();
+        self.views.remove(&key);
+        let inherited = self.view_for(dir).cloned().unwrap_or(FolderView {
+            view: "columns".into(),
+            group: "none".into(),
+        });
+        if inherited != view {
+            self.views.insert(key, view);
         }
     }
 
@@ -149,6 +181,14 @@ mod tests {
             zoom: 1.25,
             pinned: vec![PathBuf::from("/home/me/work")],
             marks: [("a".to_owned(), PathBuf::from("/home/me/notes.md"))].into(),
+            views: [(
+                "/home/me/Pictures".to_owned(),
+                FolderView {
+                    view: "grid".into(),
+                    group: "none".into(),
+                },
+            )]
+            .into(),
         };
         assert_eq!(UiState::from_toml(&state.to_toml()).unwrap(), state);
         assert_eq!(UiState::from_toml("").unwrap(), UiState::default());
@@ -169,6 +209,35 @@ mod tests {
         assert!((state.zoom - ZOOM_MIN).abs() < 1e-6);
         state.zoom = f32::NAN;
         assert_eq!(state.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn folder_views_are_inherited_and_stored_only_when_different() {
+        let list = FolderView {
+            view: "list".into(),
+            group: "type".into(),
+        };
+        let columns = FolderView {
+            view: "columns".into(),
+            group: "none".into(),
+        };
+        let mut state = UiState::default();
+        let root = std::path::Path::new("/home/me/Pictures");
+        state.set_view(root, list.clone());
+        assert_eq!(state.view_for(&root.join("2026/june")), Some(&list));
+        // Same as the parent: nothing stored.
+        state.set_view(&root.join("2026"), list.clone());
+        assert_eq!(state.views.len(), 1);
+        // Back to columns under a list parent: stored as an exception.
+        state.set_view(&root.join("raw"), columns.clone());
+        assert_eq!(state.view_for(&root.join("raw/x")), Some(&columns));
+        state.set_view(root, columns);
+        assert!(
+            state
+                .views
+                .contains_key(&root.join("raw").to_string_lossy().into_owned())
+        );
+        assert!(!state.views.contains_key(root.to_str().unwrap()));
     }
 
     #[test]

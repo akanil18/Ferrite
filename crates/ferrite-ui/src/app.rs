@@ -18,6 +18,7 @@ use crate::conflict_view::{self, ConflictView};
 use crate::context_menu::{self, ContextMenu};
 use crate::disk_map;
 use crate::drives_view::{self, DrivesView};
+use crate::explorer::grouping::{GroupBy, ViewMode};
 use crate::explorer::view::{self, ColumnWidths, DropZone};
 use crate::explorer::{ColumnRole, ColumnStatus, Explorer, VisibleRow};
 use crate::file_ops::{FileOps, Finished, Request};
@@ -629,6 +630,45 @@ impl FerriteApp {
         self.toasts.info(if now { on } else { off });
     }
 
+    /// Shows the current folder as `view`, grouped by `group`, and
+    /// remembers it for the folder (subfolders inherit it).
+    fn set_view(&mut self, view: ViewMode, group: GroupBy) {
+        self.explorer.set_view(view, group);
+        if let Some(dir) = self.explorer.current.dir.clone() {
+            let saved = ferrite_core::ui_state::FolderView {
+                view: view.id().into(),
+                group: group.id().into(),
+            };
+            self.ui_state.set_view(&dir, saved);
+            self.ui_state_dirty = true;
+        }
+    }
+
+    /// The remembered view of the folder just opened.
+    fn apply_folder_view(&mut self) {
+        let Some(dir) = self.explorer.current.dir.as_deref() else {
+            return;
+        };
+        let (view, group) = match self.ui_state.view_for(dir) {
+            Some(v) => (
+                ViewMode::from_id(&v.view).unwrap_or_default(),
+                GroupBy::from_id(&v.group).unwrap_or_default(),
+            ),
+            None => (ViewMode::Columns, GroupBy::None),
+        };
+        self.explorer.set_view(view, group);
+    }
+
+    /// Groups the list (switching to it from the columns view).
+    fn group_by(&mut self, group: GroupBy) {
+        let view = match self.explorer.view {
+            ViewMode::Columns if group != GroupBy::None => ViewMode::List,
+            v => v,
+        };
+        self.set_view(view, group);
+        self.toasts.info(format!("Grouped by {}", group.title()));
+    }
+
     fn sort_by(&mut self, key: SortKey) {
         self.set_sort(self.ui_state.sort.choose(key));
     }
@@ -960,6 +1000,9 @@ impl FerriteApp {
             }
         } else {
             let active = self.draw_panes(&mut body, panes_rect);
+            if let Some(key) = self.explorer.header_sort.take() {
+                self.sort_by(key);
+            }
             self.rename_ui(&mut body, active);
             self.inline_rename_ui(&mut body);
         }
@@ -1884,6 +1927,14 @@ impl FerriteApp {
             }
             Action::KeepOnDevice => self.set_cloud_pinned(true),
             Action::FreeUpSpace => self.set_cloud_pinned(false),
+            Action::ViewColumns => self.set_view(ViewMode::Columns, GroupBy::None),
+            Action::ViewList => self.set_view(ViewMode::List, self.explorer.group),
+            Action::GroupNext => self.group_by(self.explorer.group.next()),
+            Action::GroupByNone => self.group_by(GroupBy::None),
+            Action::GroupByType => self.group_by(GroupBy::Type),
+            Action::GroupByModified => self.group_by(GroupBy::Modified),
+            Action::GroupBySize => self.group_by(GroupBy::Size),
+            Action::GroupByKind => self.group_by(GroupBy::Kind),
             Action::ToggleToolbar => {
                 self.ui_state.toolbar = !self.ui_state.toolbar;
                 self.ui_state_dirty = true;
@@ -4130,6 +4181,9 @@ impl FerriteApp {
 
     /// Mirrors state into the title, path and status bars.
     fn sync_shell(&mut self) {
+        if self.explorer.current.dir != self.shown_dir {
+            self.apply_folder_view();
+        }
         let current = &self.explorer.current;
         if current.dir != self.shown_dir {
             self.shown_dir = current.dir.clone();
@@ -4335,6 +4389,44 @@ mod tests {
         let mut app = FerriteApp::new(|| {}, path.to_path_buf(), None);
         app.settle();
         app
+    }
+
+    #[test]
+    fn list_view_groups_sorts_from_headers_and_is_remembered() {
+        let tmp = tree();
+        fs::write(tmp.path().join("alpha/a.txt"), "x").unwrap();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::GroupByType);
+        assert_eq!(app.explorer.view, ViewMode::List);
+        app.settle();
+        let groups = app.explorer.current_groups().expect("groups");
+        assert_eq!(groups.rows(), app.explorer.current.entries.len() + 2);
+        // Render the list (headers, group rows) once.
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        // A header click sorts through the app (saved in ui.toml).
+        app.explorer.header_sort = Some(SortKey::Modified);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+        assert_eq!(app.ui_state.sort.key, SortKey::Modified);
+        // Subfolders inherit the view; the columns view is back elsewhere.
+        app.explorer.navigate_to(tmp.path().join("alpha"), None);
+        app.settle();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+        assert_eq!(
+            (app.explorer.view, app.explorer.group),
+            (ViewMode::List, GroupBy::Type)
+        );
+        app.dispatch(Action::ViewColumns);
+        assert!(app.explorer.current_groups().is_none());
+        assert_eq!(app.explorer.view, ViewMode::Columns);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use egui::Pos2;
 
+use super::grouping::{GroupBy, Groups, Slot, ViewMode};
 use super::{
     Column, ColumnRole, ColumnStatus, Drag, DropRequest, Explorer, VisibleRow, scroll_into_view,
 };
@@ -177,8 +178,17 @@ fn column_dividers(ui: &mut Ui, ex: &mut Explorer, layout: &ColumnsLayout, body:
 /// are drop zones of the other panes (from the last frame), so files can be
 /// dragged between panes. Returns this pane's drop zones.
 pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone> {
-    let body = ui.max_rect();
-    let layout = columns_layout(body, ex.show_preview, &ex.widths);
+    let full = ui.max_rect();
+    let list = ex.view == ViewMode::List;
+    let layout = if list {
+        list_layout(full, ex.show_preview)
+    } else {
+        columns_layout(full, ex.show_preview, &ex.widths)
+    };
+    let body = full;
+    if list && let Some(&(_, rect)) = layout.columns.first() {
+        list_header(ui, ex, rect);
+    }
     let mut click = None;
     let mut gestures = Gestures::default();
     let mut columns = Vec::new();
@@ -187,10 +197,12 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
     let git = ex.git.clone();
     let tags = Arc::clone(&ex.tags);
     let mods = ui.input(|i| i.modifiers);
+    let details = ex.details || list;
     let sizes = ex.sizes.clone().filter(|s| {
-        (ex.size_bars || ex.details) && ex.current.dir.as_deref() == Some(s.dir.as_path())
+        (ex.size_bars || details) && ex.current.dir.as_deref() == Some(s.dir.as_path())
     });
-    let today = ex.details.then(|| {
+    let groups = ex.current_groups().cloned().filter(|_| list);
+    let today = details.then(|| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -235,6 +247,7 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
             bars: ex.size_bars,
             details: today.filter(|_| role == ColumnRole::Current),
             hide_extensions: ex.hide_extensions,
+            groups: groups.as_ref().filter(|_| role == ColumnRole::Current),
         };
         if let Some((index, double)) = column_view(
             ui,
@@ -308,6 +321,134 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
         }
     }
     zones
+}
+
+/// The list view: the current folder in one wide column under a header
+/// strip, with the preview at the right when there is room.
+fn list_layout(body: Rect, show_preview: bool) -> ColumnsLayout {
+    let list_min = 2.0 * theme::MIN_COLUMN_WIDTH;
+    let preview_width = (body.width() * 0.34).max(theme::MIN_PREVIEW_WIDTH);
+    let preview = (show_preview && body.width() - preview_width >= list_min)
+        .then(|| Rect::from_min_max(pos2(body.right() - preview_width, body.top()), body.max));
+    let right = preview.map_or(body.right(), |p| p.left());
+    let rows = Rect::from_min_max(
+        pos2(body.left(), body.top() + theme::LIST_HEADER_HEIGHT),
+        pos2(right, body.bottom()),
+    );
+    ColumnsLayout {
+        columns: vec![(ColumnRole::Current, rows)],
+        preview,
+    }
+}
+
+/// Column titles over the list; clicking one sorts by it.
+fn list_header(ui: &mut Ui, ex: &mut Explorer, rows: Rect) {
+    use ferrite_core::entry::SortKey;
+    let strip = Rect::from_min_max(
+        pos2(rows.left(), rows.top() - theme::LIST_HEADER_HEIGHT),
+        pos2(rows.right(), rows.top()),
+    );
+    let painter = ui.painter().clone();
+    painter.rect_filled(strip, 0.0, theme::bar());
+    painter.hline(strip.x_range(), strip.bottom() - 0.5, theme::divider());
+    let pill = strip.shrink2(vec2(theme::ROW_PILL_INSET_X, 0.0));
+    let name_left = pill.left() + 14.0 + theme::ROW_ICON_SIZE + 12.0;
+    let right = pill.right() - 22.0 - 6.0;
+    let shown = detail_columns_shown(right - name_left);
+    let sort = ex.sort();
+    let font = theme::mono_font(theme::DETAIL_FONT_SIZE);
+    let cy = strip.center().y;
+    let mut titles: Vec<(Rect, &str, SortKey)> = Vec::new();
+    let mut x = right;
+    for i in (0..4).rev().filter(|&i| shown[i]) {
+        let (title, key) = [
+            ("Size", SortKey::Size),
+            ("%", SortKey::Size),
+            ("Items", SortKey::Size),
+            ("Modified", SortKey::Modified),
+        ][i];
+        let width = DETAIL_COLUMNS[i].0;
+        titles.push((
+            Rect::from_min_max(pos2(x - width + 4.0, strip.top()), pos2(x, strip.bottom())),
+            title,
+            key,
+        ));
+        x -= width;
+    }
+    titles.push((
+        Rect::from_min_max(pos2(name_left, strip.top()), pos2(x, strip.bottom())),
+        "Name",
+        SortKey::Name,
+    ));
+    for (rect, title, key) in titles {
+        let response = ui
+            .interact(rect, ui.id().with(("list_header", title)), Sense::click())
+            .on_hover_text(format!("Sort by {}", title.to_lowercase()));
+        let active = sort.key == key && title != "%" && title != "Items";
+        let color = if active || response.hovered() {
+            theme::text()
+        } else {
+            theme::text_dim()
+        };
+        let (pos, align) = if title == "Name" {
+            (pos2(rect.left(), cy), egui::Align2::LEFT_CENTER)
+        } else {
+            (pos2(rect.right(), cy), egui::Align2::RIGHT_CENTER)
+        };
+        let text = painter.text(pos, align, title, font.clone(), color);
+        if active {
+            // A small arrow for the direction.
+            let x = if title == "Name" {
+                text.right() + 8.0
+            } else {
+                text.left() - 8.0
+            };
+            let d = if sort.descending { 1.0 } else { -1.0 };
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(x - 3.5, cy - 2.0 * d),
+                    pos2(x + 3.5, cy - 2.0 * d),
+                    pos2(x, cy + 2.5 * d),
+                ],
+                theme::ember(),
+                Stroke::NONE,
+            ));
+        }
+        if response.clicked() {
+            ex.header_sort = Some(key);
+        }
+    }
+    if ex.group != GroupBy::None {
+        painter.text(
+            pos2(name_left + 70.0, cy),
+            egui::Align2::LEFT_CENTER,
+            format!("grouped by {}", ex.group.title()),
+            font,
+            theme::with_opacity(theme::ember(), 0.9),
+        );
+    }
+}
+
+/// A group title row in the list.
+fn group_header(ui: &mut Ui, label: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), theme::ROW_HEIGHT),
+        Sense::hover(),
+    );
+    let left = rect.left() + theme::ROW_PILL_INSET_X + 14.0;
+    let y = rect.bottom() - 14.0;
+    let text = ui.painter().text(
+        pos2(left, y),
+        egui::Align2::LEFT_BOTTOM,
+        label,
+        theme::ui_bold_font(theme::STATUS_FONT_SIZE),
+        theme::ember(),
+    );
+    ui.painter().hline(
+        (text.right() + 12.0)..=(rect.right() - theme::ROW_PILL_INSET_X - 6.0),
+        text.center().y,
+        theme::divider(),
+    );
 }
 
 /// Dragging in the empty space under the current column's rows draws a
@@ -417,10 +558,15 @@ fn column_view(
     let mut area = ScrollArea::vertical()
         .id_salt(("ferrite_column", column.dir.as_deref()))
         .auto_shrink(false);
+    let groups = info.groups;
     if std::mem::take(&mut column.scroll_to_selected)
         && let Some(sel) = column.selected
-        && let Some(offset) =
-            scroll_into_view(sel, theme::ROW_HEIGHT, column.scroll_offset, rect.height())
+        && let Some(offset) = scroll_into_view(
+            groups.map_or(sel, |g| g.row_of(sel)),
+            theme::ROW_HEIGHT,
+            column.scroll_offset,
+            rect.height(),
+        )
     {
         area = area.vertical_scroll_offset(offset);
     }
@@ -429,9 +575,17 @@ fn column_view(
     let entries = &column.entries;
     let dir = column.dir.as_deref();
     let total = info.sizes.map_or(0, DirSizes::total);
-    let output = area.show_rows(&mut ui, theme::ROW_HEIGHT, entries.len(), |ui, rows| {
+    let count = groups.map_or(entries.len(), Groups::rows);
+    let output = area.show_rows(&mut ui, theme::ROW_HEIGHT, count, |ui, rows| {
         let mut clicked = None;
-        for i in rows {
+        for r in rows {
+            let i = match groups.map_or(Slot::Entry(r), |g| g.at(r)) {
+                Slot::Entry(i) => i,
+                Slot::Header(k) => {
+                    group_header(ui, groups.map_or("", |g| g.label(k)));
+                    continue;
+                }
+            };
             let style = if selected == Some(i) {
                 RowStyle::Selected
             } else if info.visual.as_ref().is_some_and(|r| r.contains(&i))
@@ -541,6 +695,8 @@ struct RowInfo<'a> {
     /// Detail columns, with the start of today for short dates.
     details: Option<i64>,
     hide_extensions: bool,
+    /// Group headers between the rows (list view).
+    groups: Option<&'a Groups>,
 }
 
 /// Per-row extras: a git badge and the share of the parent's size.

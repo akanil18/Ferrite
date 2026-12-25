@@ -6,6 +6,7 @@
 //! into the current one, opening turns the child into the current one.
 
 pub mod cache;
+pub mod grouping;
 pub mod preview_view;
 pub mod view;
 
@@ -24,6 +25,7 @@ use ferrite_index::sizes::DirSizes;
 use ferrite_preview::Preview;
 
 use cache::{Cached, Key, PreviewCache};
+use grouping::{GroupBy, Groups, ViewMode};
 
 use crate::keymap::Action;
 use crate::workers::{Command, Event, JobId, Workers};
@@ -440,6 +442,16 @@ pub struct Explorer {
     /// A right-click asked for a menu here: on the selected items (`true`)
     /// or on the folder's empty space.
     pub menu_request: Option<(egui::Pos2, bool)>,
+    /// Columns, details list or grid.
+    pub view: ViewMode,
+    /// Grouping in the list and grid views.
+    pub group: GroupBy,
+    /// Group headers of the current folder (list and grid views).
+    pub groups: Option<Groups>,
+    /// A list header was clicked: sort by this key.
+    pub header_sort: Option<SortKey>,
+    /// Cells per row in the grid view (written by the view).
+    pub grid_cols: usize,
     /// Folders visited, for back and forward.
     history: History,
     /// What was selected in the current folder as of the last poll (the
@@ -482,6 +494,11 @@ impl Explorer {
             hide_extensions: false,
             details: false,
             menu_request: None,
+            view: ViewMode::Columns,
+            group: GroupBy::None,
+            groups: None,
+            header_sort: None,
+            grid_cols: 1,
         }
     }
 
@@ -631,6 +648,9 @@ impl Explorer {
     pub fn set_sizes(&mut self, sizes: Arc<DirSizes>) {
         self.sizes = Some(sizes);
         self.sort_by_known_sizes();
+        if self.groups.is_some() {
+            self.regroup();
+        }
     }
 
     /// Re-sorts the current column by folder totals, keeping the selection.
@@ -656,6 +676,63 @@ impl Explorer {
         }
     }
 
+    /// Switches the view and grouping. Leaving a grouping lists the folder
+    /// again in plain sort order.
+    pub fn set_view(&mut self, view: ViewMode, group: GroupBy) {
+        if (view, group) == (self.view, self.group) {
+            return;
+        }
+        let was_grouped = self.groups.is_some();
+        self.view = view;
+        self.group = group;
+        self.current.scroll_to_selected = true;
+        if self.grouping() {
+            self.regroup();
+        } else {
+            self.groups = None;
+            if was_grouped {
+                self.refresh(None);
+            }
+        }
+    }
+
+    /// Whether the current folder is shown grouped.
+    fn grouping(&self) -> bool {
+        self.view != ViewMode::Columns && self.group != GroupBy::None
+    }
+
+    /// Orders the current folder by group and builds its headers, keeping
+    /// the selection.
+    fn regroup(&mut self) {
+        /// Above this, re-sorting on the UI thread could cost a frame.
+        const MAX_REGROUP: usize = 50_000;
+        if !self.grouping() || self.current.is_loading() || self.current.entries.len() > MAX_REGROUP
+        {
+            self.groups = None;
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let today = ferrite_core::time::local_day_start(now);
+        let selected = self.current.selected_name().map(str::to_owned);
+        grouping::sort_grouped(&mut self.current.entries, self.group, today);
+        let mut groups = Groups::build(&self.current.entries, self.group, today);
+        groups.dir = self.current.dir.clone();
+        self.groups = Some(groups);
+        if let Some(i) = selected.and_then(|n| self.current.position_of(&n)) {
+            self.current.selected = Some(i);
+            self.current.scroll_to_selected = true;
+        }
+    }
+
+    /// Headers for the current folder, if they still match its entries.
+    pub fn current_groups(&self) -> Option<&Groups> {
+        self.groups
+            .as_ref()
+            .filter(|g| g.dir == self.current.dir && g.entries == self.current.entries.len())
+    }
+
     /// Size data for the current folder, if it is for that folder.
     pub fn current_sizes(&self) -> Option<&DirSizes> {
         self.sizes
@@ -677,6 +754,7 @@ impl Explorer {
                     }
                     if done {
                         self.sort_by_known_sizes();
+                        self.regroup();
                     }
                 } else if self.parent.job_id() == Some(job) {
                     self.parent.apply(msg);

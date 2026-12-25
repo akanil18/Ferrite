@@ -582,6 +582,8 @@ pub const PANE_GAP: f32 = 6.0;
 /// forward and up take in the path bar while it is on.
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
 pub const NAV_WIDTH: f32 = 104.0;
+/// Column titles over the list view.
+pub const LIST_HEADER_HEIGHT: f32 = 30.0;
 /// Navigation sidebar (Ctrl+B).
 pub const SIDEBAR_WIDTH: f32 = 230.0;
 pub const SIDEBAR_ROW_HEIGHT: f32 = 34.0;
