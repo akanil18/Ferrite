@@ -129,6 +129,8 @@ mod tests {
         );
         let r = parse(&args(&[r#"/select,"C:\My Files\x.txt""#]));
         assert_eq!(r.select, Some(PathBuf::from(r"C:\My Files\x.txt")));
+        // Only Windows reads `\` as a separator.
+        #[cfg(windows)]
         assert_eq!(r.dir, Some(PathBuf::from(r"C:\My Files")));
         // Windows splits unquoted spaces into several arguments.
         let r = parse(&args(&["/select,C:\\My", "Files\\x.txt"]));
