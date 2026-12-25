@@ -48,15 +48,23 @@ pub fn parse(args: &[String]) -> Request {
     request
 }
 
-/// Splits on commas outside double quotes, trimming each part.
+/// Splits on commas outside double quotes, trimming each part. Windows has
+/// already removed the quotes of `/select,"C:\a,b"`, so after `/select` and
+/// `/root` a comma only ends the path when another switch follows it.
 fn split_commas(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
-    for c in text.chars() {
+    for (i, c) in text.char_indices() {
+        let in_path = parts
+            .last()
+            .is_some_and(|p| ["/select", "/root"].contains(&p.to_ascii_lowercase().as_str()));
+        let ends = !in_path || text[i + c.len_utf8()..].trim_start().starts_with('/');
         match c {
             '"' => quoted = !quoted,
-            ',' if !quoted => parts.push(std::mem::take(&mut current).trim().to_owned()),
+            ',' if !quoted && ends => {
+                parts.push(std::mem::take(&mut current).trim().to_owned());
+            }
             _ => current.push(c),
         }
     }
@@ -135,6 +143,12 @@ mod tests {
         // Windows splits unquoted spaces into several arguments.
         let r = parse(&args(&["/select,C:\\My", "Files\\x.txt"]));
         assert_eq!(r.select, Some(PathBuf::from(r"C:\My Files\x.txt")));
+        // Commas inside the path, whose quotes Windows already removed.
+        let r = parse(&args(&[r"/select,C:\a, b\x,y.txt"]));
+        assert_eq!(r.select, Some(PathBuf::from(r"C:\a, b\x,y.txt")));
+        let r = parse(&args(&[r"/root,C:\a,b,/select,C:\a,b\c"]));
+        assert_eq!(r.dir, Some(PathBuf::from(r"C:\a,b")));
+        assert_eq!(r.select, Some(PathBuf::from(r"C:\a,b\c")));
         let r = parse(&args(&["/e,/root,D:\\work"]));
         assert_eq!(r.dir, Some(PathBuf::from(r"D:\work")));
         assert_eq!(

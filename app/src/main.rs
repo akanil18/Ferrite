@@ -185,8 +185,6 @@ fn install_window_frame(cc: &eframe::CreationContext<'_>) {
     }
 }
 
-/// The folder from the command line, else the working directory, else home.
-/// (Reading the working directory is process state, not disk I/O.)
 /// Listens for later launches; each one opens a tab and raises the window.
 fn serve_launches(app: &mut FerriteApp, channel: &str, ctx: &egui::Context) {
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -202,6 +200,8 @@ fn serve_launches(app: &mut FerriteApp, channel: &str, ctx: &egui::Context) {
     }
 }
 
+/// Where to start without a folder argument: the working directory, else home.
+/// (Reading the working directory is process state, not disk I/O.)
 fn start_dir(home: Option<&PathBuf>) -> PathBuf {
     std::env::current_dir()
         .ok()

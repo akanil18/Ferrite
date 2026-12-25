@@ -109,7 +109,9 @@ impl Registry {
     pub fn make_default(&self, exe: &Path) -> Result<(), String> {
         if reg::get(&self.state, "Installed").is_none() {
             for (key, slot) in DEFAULTS {
-                if let Some(old) = reg::get(&self.class(key), "") {
+                // Never save our own verb: restoring it would leave folders
+                // with a default that no longer exists.
+                if let Some(old) = reg::get(&self.class(key), "").filter(|v| v != "ferrite") {
                     reg::set(&self.state, slot, &old, false)?;
                 }
             }
@@ -141,18 +143,21 @@ impl Registry {
     /// saved defaults.
     #[cfg(windows)]
     pub fn restore(&self) -> Result<(), String> {
-        for parent in VERB_PARENTS {
-            reg::delete_tree(&self.class(&format!("{parent}\\shell\\ferrite")))?;
-        }
         for (key, slot) in DEFAULTS {
             let key = self.class(key);
+            // A default chosen after ours is the user's; leave it.
+            if reg::get(&key, "").as_deref() != Some("ferrite") {
+                continue;
+            }
             match reg::get(&self.state, slot) {
                 Some(old) => reg::set(&key, "", &old, false)?,
-                None if reg::get(&key, "").as_deref() == Some("ferrite") => {
-                    reg::delete_value(&key, "")?
-                }
-                None => {}
+                None => reg::delete_value(&key, "")?,
             }
+        }
+        // After the defaults, so a failure never leaves them pointing at a
+        // verb that is gone.
+        for parent in VERB_PARENTS {
+            reg::delete_tree(&self.class(&format!("{parent}\\shell\\ferrite")))?;
         }
         if reg::get(&self.state, "WinE").as_deref() == Some("ours") {
             reg::delete_tree(&self.class(&format!("CLSID\\{WIN_E_CLSID}")))?;
@@ -382,5 +387,17 @@ mod tests {
             "{root}\\Classes\\CLSID\\{WIN_E_CLSID}"
         )));
         assert!(!reg::exists(&registry.state));
+
+        // A default picked after Ferrite's survives a restore.
+        registry.make_default(&exe).unwrap();
+        reg::set(&dir_shell, "", "other", false).unwrap();
+        registry.restore().unwrap();
+        assert_eq!(reg::get(&dir_shell, "").as_deref(), Some("other"));
+
+        // With the saved state lost, restore still leaves no dead default.
+        reg::set(&dir_shell, "", "ferrite", false).unwrap();
+        registry.make_default(&exe).unwrap();
+        registry.restore().unwrap();
+        assert_eq!(reg::get(&dir_shell, ""), None);
     }
 }
