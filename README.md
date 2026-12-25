@@ -126,7 +126,19 @@ preview pane explains what is missing.
 
 ## Keyboard shortcuts
 
-Every shortcut can be changed in [`keys.toml`](#keystoml).
+Every shortcut can be changed in [`keys.toml`](#keystoml). Ferrite has two
+sets of keys, chosen on first run and later with **Choose keys** in the
+command palette:
+
+- **Vim-style** (the tables below): letters move and run commands.
+- **Windows-style**: File Explorer's keys. Arrows move; `Backspace` /
+  `Alt+↑` go up; `Ctrl+F` / `F3` search; `Alt+D` / `F4` / `Ctrl+L` edit the
+  path; `Ctrl+T` / `Ctrl+W` open and close tabs; `Alt+P` toggles the
+  preview; `Alt+Enter` shows Properties; `Ctrl+Shift+T` toggles the
+  terminal. Typing letters jumps to the first matching name (pause a second
+  to start a new name), and repeating one letter cycles through names that
+  start with it. `F2`, `Delete`, `F5`, `Ctrl+Shift+N`, `Ctrl+C/X/V/Z/Y` and
+  `Alt+←/→` work as in Explorer.
 
 | Key | Action |
 |---|---|
@@ -187,6 +199,9 @@ Every shortcut can be changed in [`keys.toml`](#keystoml).
 | `Ctrl+T` | Toggle terminal (focus it if it's open but unfocused) |
 | `Shift+M` | Disk map |
 | `Shift+S` | Toggle size bars |
+| `Shift+L` | Largest files under this folder |
+| `Ctrl+Alt+N` | New text file (palette: "New…" for other types and shortcuts) |
+| `Alt+Enter` | Properties (Windows) |
 | `F12` | Show frame times |
 
 ---
@@ -226,6 +241,7 @@ Delete a line to go back to its default.
 ### `keys.toml`
 
 ```toml
+preset = "windows"        # or "vim": the keys that the list below changes
 [keys]
 search = ["/", "ctrl+f"]  # a list of chords
 hint_jump = "g"           # or a single chord

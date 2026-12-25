@@ -52,6 +52,8 @@ pub enum Action {
     ToggleSizeBars,
     DiskMap,
     FrameStats,
+    KeyPreset,
+    Properties,
     ExportCsv,
     LargestFiles,
     NewShortcut,
@@ -109,6 +111,8 @@ impl Action {
         Action::DiskMap,
         Action::ToggleSizeBars,
         Action::FrameStats,
+        Action::KeyPreset,
+        Action::Properties,
         Action::ExportCsv,
         Action::LargestFiles,
         Action::NewShortcut,
@@ -225,6 +229,8 @@ impl Action {
             Action::ToggleSizeBars => "toggle_size_bars",
             Action::DiskMap => "disk_map",
             Action::FrameStats => "frame_stats",
+            Action::KeyPreset => "key_preset",
+            Action::Properties => "properties",
             Action::ExportCsv => "export_csv",
             Action::LargestFiles => "largest_files",
             Action::NewShortcut => "new_shortcut",
@@ -319,6 +325,8 @@ impl Action {
             Action::ToggleSizeBars => "Toggle size bars",
             Action::DiskMap => "Disk map (treemap of this folder)",
             Action::FrameStats => "Show frame times",
+            Action::KeyPreset => "Choose keys: Vim-style or Windows-style…",
+            Action::Properties => "Properties",
             Action::ExportCsv => "Export sizes to CSV…",
             Action::LargestFiles => "Largest files",
             Action::NewShortcut => "New shortcut to selection",
@@ -367,7 +375,11 @@ impl Action {
     /// False for actions this system can't do (Windows-only shell
     /// features elsewhere): they are left out of the palette and ignored.
     pub fn available(self) -> bool {
-        cfg!(windows) || !matches!(self, Action::OpenWith | Action::RunAsAdmin)
+        cfg!(windows)
+            || !matches!(
+                self,
+                Action::OpenWith | Action::RunAsAdmin | Action::Properties
+            )
     }
 
     pub fn from_id(id: &str) -> Option<Action> {

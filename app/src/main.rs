@@ -135,6 +135,8 @@ const EXAMPLE_PLUGIN: &str = include_str!("../../assets/plugins/example.lua");
 /// Then applies theme and keys, starts hot reload and the plugin host.
 /// Runs once before the first frame, so reading files here is fine.
 fn setup_config(app: &mut FerriteApp, dir: &Path, ctx: &egui::Context) {
+    let first_run = !dir.join("keys.toml").exists();
+    app.keys_file = Some(dir.join("keys.toml"));
     let defaults = [
         ("theme.toml", theme::Palette::default_toml()),
         ("keys.toml", Keymap::default_toml()),
@@ -167,6 +169,10 @@ fn setup_config(app: &mut FerriteApp, dir: &Path, ctx: &egui::Context) {
     }
     let waker = ctx.clone();
     app.set_plugins(PluginHost::start(plugins, move || waker.request_repaint()));
+    if first_run {
+        // Vim-style or Windows-style keys: asked once, changeable later.
+        app.dispatch(ferrite_ui::actions::Action::KeyPreset);
+    }
 }
 
 fn load_settings(dir: &Path) -> Settings {

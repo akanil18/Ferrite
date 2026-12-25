@@ -21,7 +21,7 @@ use crate::finder;
 use crate::hints::{self, HintInput};
 use crate::inline_rename::{Apply, InlineRename};
 use crate::jump_view::{self, JumpView};
-use crate::keymap::Keymap;
+use crate::keymap::{Keymap, Preset};
 use crate::launcher::{Launcher, Outcome};
 use crate::new_menu::{Choice, NewKinds, NewMenu};
 use crate::palette::{self, Outcome as PickerOutcome, Picker};
@@ -143,6 +143,11 @@ pub struct FerriteApp {
     workspace_picker: Option<Picker<usize>>,
     checksum: Option<ChecksumView>,
     new_menu: Option<NewMenu>,
+    preset_picker: Option<Picker<Preset>>,
+    /// Where `keys.toml` lives, to save a preset choice.
+    pub keys_file: Option<PathBuf>,
+    /// Letters typed for type-ahead, and when the last one came.
+    type_ahead: (String, f64),
     new_kinds: NewKinds,
     /// A file just created: renamed in place once the listing shows it.
     rename_created: Option<PathBuf>,
@@ -252,6 +257,9 @@ impl FerriteApp {
             workspace_picker: None,
             checksum: None,
             new_menu: None,
+            preset_picker: None,
+            keys_file: None,
+            type_ahead: (String::new(), 0.0),
             new_kinds: NewKinds::default(),
             rename_created: None,
             filtering_largest: false,
@@ -775,6 +783,7 @@ impl FerriteApp {
         self.workspace_ui(&ctx, ui.max_rect());
         self.checksum_ui(&ctx, ui.max_rect());
         self.new_menu_ui(&ctx, ui.max_rect());
+        self.preset_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
         self.toasts.show(&ctx, layout.body);
@@ -1046,6 +1055,7 @@ impl FerriteApp {
             || self.workspace_picker.is_some()
             || self.checksum.is_some()
             || self.new_menu.is_some()
+            || self.preset_picker.is_some()
         {
             return; // they read their own keys while drawing
         }
@@ -1108,6 +1118,9 @@ impl FerriteApp {
             self.run_plugin(id);
         }
         let actions = ctx.input_mut(|i| self.keymap.take_actions(i));
+        if self.keymap.type_ahead() {
+            self.type_ahead_input(ctx);
+        }
         if !actions.is_empty() || !commands.is_empty() {
             // The key that opened a text popup ("/", "z") must not be typed
             // into it.
@@ -1383,6 +1396,14 @@ impl FerriteApp {
                 let files = self.target_files();
                 self.launch(Launch::RunAsAdmin, files);
             }
+            Action::Properties => {
+                let target = self.explorer.targets().into_iter().next();
+                let target = target.or_else(|| self.explorer.current.dir.clone());
+                self.launch(Launch::Properties, target.into_iter().collect());
+            }
+            Action::KeyPreset => {
+                self.preset_picker = Some(Picker::new("Choose your keys…"));
+            }
             Action::ShowInSystem => {
                 let target = self.explorer.targets().into_iter().next();
                 let target = target.or_else(|| self.explorer.current.dir.clone());
@@ -1650,6 +1671,101 @@ impl FerriteApp {
         } else if self.explorer.current.dir.as_deref() != want.parent() {
             self.rename_created = None; // the user went elsewhere
         }
+    }
+
+    /// Windows preset: letters typed quickly jump to the first name that
+    /// starts with them (case ignored), as in File Explorer. A pause of a
+    /// second starts a new name.
+    fn type_ahead_input(&mut self, ctx: &Context) {
+        let (typed, now) = ctx.input_mut(|i| {
+            let mut typed = String::new();
+            i.events.retain(|e| match e {
+                egui::Event::Text(t) if !t.chars().any(char::is_control) => {
+                    typed.push_str(t);
+                    false
+                }
+                _ => true,
+            });
+            (typed, i.time)
+        });
+        if typed.is_empty() {
+            return;
+        }
+        let (buffer, last) = &mut self.type_ahead;
+        if now - *last > 1.0 {
+            buffer.clear();
+        }
+        *last = now;
+        buffer.push_str(&typed.to_lowercase());
+        let prefix = buffer.clone();
+        // One letter repeated cycles through names with that letter.
+        let mut chars = prefix.chars();
+        let first = chars.next();
+        let cycle = prefix.chars().count() > 1 && chars.all(|c| Some(c) == first);
+        let entries = &self.explorer.current.entries;
+        let starts = |i: usize| entries[i].name.to_lowercase().starts_with(&prefix);
+        let found = if cycle {
+            let letter = first.map(String::from).unwrap_or_default();
+            let after = self.explorer.current.selected.map_or(0, |s| s + 1);
+            let named = |i: &usize| entries[*i].name.to_lowercase().starts_with(&letter);
+            (after..entries.len())
+                .find(named)
+                .or_else(|| (0..after).find(named))
+        } else {
+            (0..entries.len()).find(|&i| starts(i))
+        };
+        if let Some(i) = found {
+            self.explorer.click(ColumnRole::Current, i);
+        }
+    }
+
+    /// The Vim / Windows key choice (also offered on first run).
+    fn preset_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some(picker) = &mut self.preset_picker else {
+            return;
+        };
+        let items = [
+            (
+                Preset::Vim,
+                "Vim-style: j/k move, f jumps, letters run commands".to_owned(),
+            ),
+            (
+                Preset::Windows,
+                "Windows-style: File Explorer's keys, typing jumps to a name".to_owned(),
+            ),
+        ];
+        let current = self.keymap.preset;
+        let detail = move |p: &Preset| (*p == current).then(|| "current".to_owned());
+        match picker.ui(ctx, screen, &items, detail) {
+            PickerOutcome::Open => {}
+            PickerOutcome::Close => self.preset_picker = None,
+            PickerOutcome::Run(preset) => {
+                self.preset_picker = None;
+                self.choose_preset(preset);
+            }
+        }
+    }
+
+    /// Applies `preset` now and saves it in `keys.toml`.
+    pub fn choose_preset(&mut self, preset: Preset) {
+        let text = self
+            .config_texts
+            .get("keys.toml")
+            .cloned()
+            .unwrap_or_else(Keymap::default_toml);
+        let text = crate::keymap::set_preset(&text, preset);
+        self.apply_config("keys.toml", &text);
+        if let Some(path) = self.keys_file.clone() {
+            let bytes = text.into_bytes();
+            drop(self.workers.submit(Command::WriteFile { path, bytes }));
+        }
+        let name = match preset {
+            Preset::Vim => "Vim-style",
+            Preset::Windows => "Windows-style",
+        };
+        self.toasts.info(format!(
+            "{name} keys on · change them with “Choose keys” in Ctrl+K"
+        ));
     }
 
     fn new_menu_ui(&mut self, ctx: &Context, screen: Rect) {
@@ -3174,6 +3290,47 @@ mod tests {
         app.dispatch(Action::Undo);
         app.settle();
         assert!(!tmp.path().join("report.csv").exists());
+    }
+
+    #[test]
+    fn windows_keys_type_ahead_to_names() {
+        let tmp = tree();
+        fs::write(tmp.path().join("bravo.txt"), "b").unwrap();
+        let mut app = app_at(tmp.path());
+        app.settle();
+        app.choose_preset(Preset::Windows);
+        assert!(app.keymap.type_ahead());
+        assert!(app.config_texts["keys.toml"].contains("preset = \"windows\""));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut time = 10.0;
+        let mut frame = |app: &mut FerriteApp, events: Vec<egui::Event>, wait: f64| {
+            time += wait;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        let text = |t: &str| egui::Event::Text(t.into());
+        frame(&mut app, vec![], 0.0);
+        frame(&mut app, vec![text("r")], 0.1);
+        assert_eq!(selected(&app), "readme.md");
+        // "b" then "r" quickly: "br" matches bravo.txt, not beta.
+        frame(&mut app, vec![text("b")], 2.0);
+        assert_eq!(selected(&app), "beta");
+        frame(&mut app, vec![text("r")], 0.2);
+        assert_eq!(selected(&app), "bravo.txt");
+        // The same letter again cycles through names starting with it.
+        frame(&mut app, vec![text("a")], 2.0);
+        assert_eq!(selected(&app), "alpha");
+        frame(&mut app, vec![text("j")], 0.1);
+        assert_eq!(selected(&app), "alpha", "j no longer moves down");
+
+        app.choose_preset(Preset::Vim);
+        assert!(!app.keymap.type_ahead());
     }
 
     #[test]

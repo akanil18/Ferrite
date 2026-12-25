@@ -124,7 +124,70 @@ pub struct Keymap {
     bindings: Vec<Binding>,
     /// `plugin.<id> = [...]` chords, most modifiers first.
     plugins: Vec<(Chord, String)>,
+    pub preset: Preset,
 }
+
+/// The base set of keys that `keys.toml` changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preset {
+    /// Letters move and act (`j`/`k`, `f`, `z`, ...).
+    #[default]
+    Vim,
+    /// File Explorer's keys; typing letters jumps to a matching name.
+    Windows,
+}
+
+impl Preset {
+    pub fn id(self) -> &'static str {
+        match self {
+            Preset::Vim => "vim",
+            Preset::Windows => "windows",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "vim" => Some(Preset::Vim),
+            "windows" => Some(Preset::Windows),
+            _ => None,
+        }
+    }
+}
+
+/// What the Windows preset changes from [`DEFAULT_BINDINGS`]: Explorer's
+/// keys, and no bare letters, which type-ahead uses instead.
+pub const WINDOWS_BINDINGS: &[(Action, &[&str])] = &[
+    (Action::MoveDown, &["down"]),
+    (Action::MoveUp, &["up"]),
+    (Action::Parent, &["backspace", "alt+up", "left"]),
+    (Action::Open, &["enter", "right"]),
+    (Action::Last, &["end"]),
+    (Action::HintJump, &[]),
+    (Action::ToggleVisual, &[]),
+    (Action::SetMark, &[]),
+    (Action::JumpToMark, &[]),
+    (Action::TogglePreview, &["alt+p"]),
+    (Action::Undo, &["ctrl+z"]),
+    (Action::Redo, &["ctrl+y", "ctrl+shift+z"]),
+    (Action::Copy, &["ctrl+c"]),
+    (Action::Cut, &["ctrl+x"]),
+    (Action::Paste, &["ctrl+v"]),
+    (Action::Trash, &["delete"]),
+    (Action::Search, &["ctrl+f", "ctrl+e", "f3"]),
+    (Action::Filter, &[]),
+    (Action::FrecencyJump, &["ctrl+p"]),
+    (Action::EditPath, &["ctrl+l", "alt+d", "f4"]),
+    (Action::NewTab, &["ctrl+t"]),
+    (Action::ToggleTerminal, &["ctrl+shift+t"]),
+    (Action::CloseTab, &["ctrl+w"]),
+    (Action::ClosePane, &["ctrl+shift+w"]),
+    (Action::Timeline, &[]),
+    (Action::DiskMap, &[]),
+    (Action::LargestFiles, &[]),
+    (Action::ToggleSizeBars, &[]),
+    (Action::Tag, &[]),
+    (Action::SortMenu, &[]),
+];
 
 /// Default bindings, as `(action, chords)`. CLAUDE.md section 5.
 pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
@@ -159,6 +222,8 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ToggleTerminal, &["ctrl+t"]),
     (Action::DiskMap, &["shift+m"]),
     (Action::FrameStats, &["f12"]),
+    (Action::KeyPreset, &[]),
+    (Action::Properties, &["alt+enter"]),
     (Action::ExportCsv, &[]),
     (Action::LargestFiles, &["shift+l"]),
     (Action::NewShortcut, &[]),
@@ -216,12 +281,50 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
 
 impl Default for Keymap {
     fn default() -> Self {
-        let table = DEFAULT_BINDINGS
-            .iter()
-            .map(|(a, chords)| (*a, chords.iter().map(|c| c.to_string()).collect()))
-            .collect();
-        Self::from_table(&table).0
+        Self::preset(Preset::Vim)
     }
+}
+
+/// `action -> chords` for a preset.
+fn base_table(preset: Preset) -> BTreeMap<Action, Vec<String>> {
+    let list = |chords: &[&str]| chords.iter().map(|c| c.to_string()).collect();
+    let mut table: BTreeMap<Action, Vec<String>> = DEFAULT_BINDINGS
+        .iter()
+        .map(|(a, c)| (*a, list(c)))
+        .collect();
+    if preset == Preset::Windows {
+        table.extend(WINDOWS_BINDINGS.iter().map(|(a, c)| (*a, list(c))));
+    }
+    table
+}
+
+/// `text` (a `keys.toml`) with its top-level `preset` set to `preset`.
+pub fn set_preset(text: &str, preset: Preset) -> String {
+    let line = format!("preset = \"{}\"", preset.id());
+    let mut out = Vec::new();
+    let mut done = false;
+    let mut in_table = false;
+    for l in text.lines() {
+        let t = l.trim_start();
+        if t.starts_with('[') {
+            if !done {
+                out.push(line.clone());
+                out.push(String::new());
+                done = true;
+            }
+            in_table = true;
+        }
+        if !in_table && !done && t.starts_with("preset") && t[6..].trim_start().starts_with('=') {
+            out.push(line.clone());
+            done = true;
+            continue;
+        }
+        out.push(l.to_owned());
+    }
+    if !done {
+        out.push(line);
+    }
+    out.join("\n") + "\n"
 }
 
 impl Keymap {
@@ -243,18 +346,35 @@ impl Keymap {
             Self {
                 bindings,
                 plugins: Vec::new(),
+                preset: Preset::Vim,
             },
             errors,
         )
     }
 
+    /// The bindings of `preset` alone.
+    pub fn preset(preset: Preset) -> Self {
+        let mut map = Self::from_table(&base_table(preset)).0;
+        map.preset = preset;
+        map
+    }
+
+    /// Letters typed with no binding jump to a matching name.
+    pub fn type_ahead(&self) -> bool {
+        self.preset == Preset::Windows
+    }
+
     /// Default bindings with `overrides` (`action id -> chords`) replacing
     /// the chords of the actions they name.
     pub fn with_overrides(overrides: &BTreeMap<String, Vec<String>>) -> (Self, Vec<String>) {
-        let mut table: BTreeMap<Action, Vec<String>> = DEFAULT_BINDINGS
-            .iter()
-            .map(|(a, chords)| (*a, chords.iter().map(|c| c.to_string()).collect()))
-            .collect();
+        Self::preset_with_overrides(Preset::Vim, overrides)
+    }
+
+    fn preset_with_overrides(
+        preset: Preset,
+        overrides: &BTreeMap<String, Vec<String>>,
+    ) -> (Self, Vec<String>) {
+        let mut table = base_table(preset);
         let mut errors = Vec::new();
         for (id, chords) in overrides {
             match Action::from_id(id) {
@@ -264,7 +384,8 @@ impl Keymap {
                 None => errors.push(format!("unknown action `{id}`")),
             }
         }
-        let (map, mut more) = Self::from_table(&table);
+        let (mut map, mut more) = Self::from_table(&table);
+        map.preset = preset;
         errors.append(&mut more);
         (map, errors)
     }
@@ -296,6 +417,8 @@ impl Keymap {
         #[derive(serde::Deserialize)]
         struct KeysFile {
             #[serde(default)]
+            preset: Option<String>,
+            #[serde(default)]
             keys: BTreeMap<String, Entry>,
         }
         match toml::from_str::<KeysFile>(text) {
@@ -303,6 +426,13 @@ impl Keymap {
                 let mut overrides = BTreeMap::new();
                 let mut plugins = BTreeMap::new();
                 let mut errors = Vec::new();
+                let preset = match file.preset.as_deref() {
+                    None => Preset::Vim,
+                    Some(id) => Preset::from_id(id).unwrap_or_else(|| {
+                        errors.push(format!("unknown preset `{id}` (vim or windows)"));
+                        Preset::Vim
+                    }),
+                };
                 for (id, entry) in file.keys {
                     match entry {
                         Entry::Chords(chords) => {
@@ -314,7 +444,7 @@ impl Keymap {
                         Entry::Plugins(_) => errors.push(format!("unknown action `{id}`")),
                     }
                 }
-                let (mut map, mut more) = Self::with_overrides(&overrides);
+                let (mut map, mut more) = Self::preset_with_overrides(preset, &overrides);
                 errors.append(&mut more);
                 for (id, chords) in plugins {
                     for text in chords {
@@ -339,7 +469,10 @@ impl Keymap {
             "# Ferrite key bindings: action = [chords]. Saved changes apply at once.\n\
              # Chords look like \"j\", \"ctrl+k\", \"ctrl+shift+z\", \"space\", \"f2\".\n\
              # An empty list unbinds an action; a missing one keeps its default.\n\
-             # Plugin commands take chords too: plugin.count_lines = [\"ctrl+alt+c\"]\n\n[keys]\n",
+             # Plugin commands take chords too: plugin.count_lines = [\"ctrl+alt+c\"]\n\n\
+             # Base keys: \"vim\" (letters move and act) or \"windows\" (File Explorer's\n\
+             # keys; typing a name jumps to it). The list below shows the vim keys.\n\
+             preset = \"vim\"\n\n[keys]\n",
         );
         for (action, chords) in DEFAULT_BINDINGS {
             let list: Vec<String> = chords.iter().map(|c| format!("{c:?}")).collect();
@@ -424,6 +557,77 @@ impl Keymap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_preset_frees_letters_for_type_ahead() {
+        let map = Keymap::preset(Preset::Windows);
+        assert!(map.type_ahead());
+        for b in map.bindings() {
+            let bare = b.chord.modifiers.is_none() || b.chord.modifiers == Modifiers::SHIFT;
+            let name = b.chord.key.name();
+            let printable = name.chars().count() == 1 || b.chord.key == Key::Space;
+            assert!(!(bare && printable), "{:?} takes {name}", b.action);
+        }
+        let key = |a| map.shortcut(a).map(|c| c.label());
+        assert_eq!(key(Action::Search).as_deref(), Some("F3"));
+        assert!(
+            map.bindings()
+                .iter()
+                .any(|b| b.action == Action::Search && b.chord == Chord::parse("ctrl+f").unwrap())
+        );
+        assert_eq!(key(Action::CloseTab).as_deref(), Some("Ctrl+W"));
+        assert!(
+            map.bindings()
+                .iter()
+                .any(|b| b.action == Action::EditPath && b.chord == Chord::parse("alt+d").unwrap())
+        );
+        assert!(!Keymap::default().type_ahead());
+    }
+
+    #[test]
+    fn keys_toml_picks_a_preset_and_overrides_it() {
+        let (map, errors) = Keymap::from_toml("preset = \"windows\"\n[keys]\nsearch = [\"f3\"]\n");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(map.preset, Preset::Windows);
+        assert_eq!(
+            map.shortcut(Action::Search).map(|c| c.label()).as_deref(),
+            Some("F3")
+        );
+        assert_eq!(
+            map.shortcut(Action::MoveDown).map(|c| c.label()).as_deref(),
+            Some("Down")
+        );
+        let (map, errors) = Keymap::from_toml("preset = \"emacs\"\n");
+        assert_eq!(map.preset, Preset::Vim);
+        assert_eq!(errors.len(), 1);
+        let (map, errors) = Keymap::from_toml(&Keymap::default_toml());
+        assert!(errors.is_empty() && map.preset == Preset::Vim);
+    }
+
+    #[test]
+    fn set_preset_rewrites_or_adds_the_line() {
+        let text = Keymap::default_toml();
+        let windows = set_preset(&text, Preset::Windows);
+        assert_eq!(Keymap::from_toml(&windows).0.preset, Preset::Windows);
+        assert_eq!(
+            windows
+                .lines()
+                .filter(|l| l.starts_with("preset ="))
+                .count(),
+            1
+        );
+        let added = set_preset("# mine\n[keys]\nundo = \"u\"\n", Preset::Windows);
+        assert!(
+            added.starts_with("# mine\npreset = \"windows\"\n\n[keys]"),
+            "{added}"
+        );
+        let (map, _) = Keymap::from_toml(&added);
+        assert_eq!(
+            map.shortcut(Action::Undo).map(|c| c.label()).as_deref(),
+            Some("U")
+        );
+        assert_eq!(set_preset("", Preset::Vim), "preset = \"vim\"\n");
+    }
+
     use super::*;
     use std::collections::HashSet;
 

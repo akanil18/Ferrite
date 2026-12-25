@@ -19,6 +19,8 @@ pub enum Launch {
     RunAsAdmin,
     /// The system file manager, with the file selected.
     Reveal,
+    /// The system's Properties dialog (Windows).
+    Properties,
 }
 
 /// What happened, when it worked.
@@ -43,6 +45,7 @@ pub fn launch(how: Launch, path: &Path) -> Result<Launched, String> {
         Launch::OpenWith => sys::open_with(&path),
         Launch::RunAsAdmin => sys::run_as_admin(&path),
         Launch::Reveal => sys::reveal(&path),
+        Launch::Properties => sys::properties(&path),
     }
     .map(|()| Launched::Started)
 }
@@ -162,6 +165,26 @@ mod sys {
         }
     }
 
+    pub fn properties(path: &Path) -> Result<(), String> {
+        init_com();
+        let file = wide(path.as_os_str());
+        // SAFETY: `file` is NUL-terminated and outlives the call; the shell
+        // shows the dialog on its own thread.
+        let ok = unsafe {
+            windows_sys::Win32::UI::Shell::SHObjectProperties(
+                std::ptr::null_mut(),
+                windows_sys::Win32::UI::Shell::SHOP_FILEPATH as u32,
+                file.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("Windows could not show its properties".into())
+        }
+    }
+
     pub fn reveal(path: &Path) -> Result<(), String> {
         // explorer.exe parses its own command line: quote the path as-is.
         let mut cmd = Command::new("explorer.exe");
@@ -185,6 +208,10 @@ mod sys {
 
     pub fn run_as_admin(_: &Path) -> Result<(), String> {
         Err("running as administrator is a Windows feature".into())
+    }
+
+    pub fn properties(_: &Path) -> Result<(), String> {
+        Err("the Properties dialog is a Windows feature".into())
     }
 
     pub fn reveal(path: &Path) -> Result<(), String> {
@@ -215,6 +242,10 @@ mod sys {
 
     pub fn run_as_admin(_: &Path) -> Result<(), String> {
         Err("running as administrator is a Windows feature".into())
+    }
+
+    pub fn properties(_: &Path) -> Result<(), String> {
+        Err("the Properties dialog is a Windows feature".into())
     }
 
     pub fn reveal(path: &Path) -> Result<(), String> {
