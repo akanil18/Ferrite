@@ -116,6 +116,20 @@ enum Internal {
 
 /// Most walked folder totals kept to show at once next time.
 const MAX_CACHED_WALKS: usize = 20_000;
+/// Quiet time after a change in walked folders before measuring again,
+/// and the least time between two such re-walks.
+const REWALK_DEBOUNCE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1000 });
+const REWALK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
+
+/// Watches the walked parts of the folder being measured (they are outside
+/// the index, so its watcher doesn't see them).
+struct SizeWatch {
+    dir: PathBuf,
+    _watcher: notify::RecommendedWatcher,
+    /// When the next re-walk is due (after a change).
+    due: Option<Instant>,
+    last: Instant,
+}
 
 /// Measuring one folder's children.
 struct SizeJob {
@@ -174,6 +188,8 @@ impl IndexHandle {
                 size_job: None,
                 next_job: 0,
                 walk_cache: HashMap::new(),
+                size_events: None,
+                size_watch: None,
             }
         };
         let supervisor_stop = stop.clone();
@@ -342,6 +358,9 @@ struct Service {
     /// Totals of folders walked before (by path), shown while they are
     /// measured again.
     walk_cache: HashMap<PathBuf, u64>,
+    /// Where watchers of walked folders send events.
+    size_events: Option<Sender<notify::Result<notify::Event>>>,
+    size_watch: Option<SizeWatch>,
 }
 
 impl Service {
@@ -351,6 +370,8 @@ impl Service {
         self.start_crawl(internal_tx);
 
         let (fs_tx, fs_events) = crossbeam_channel::unbounded::<notify::Result<notify::Event>>();
+        let (size_tx, size_events) = crossbeam_channel::unbounded();
+        self.size_events = Some(size_tx);
         let watcher = notify::recommended_watcher(move |e| {
             let _ = fs_tx.send(e);
         });
@@ -406,8 +427,14 @@ impl Service {
                     }
                     flush_at.get_or_insert_with(|| Instant::now() + DEBOUNCE);
                 },
+                recv(size_events) -> e => {
+                    if let Ok(Ok(event)) = e {
+                        self.walked_changed(&event);
+                    }
+                },
                 recv(tick) -> _ => {}
             }
+            self.rewalk_if_due();
             if flush_at.is_some_and(|t| Instant::now() >= t) && self.crawled {
                 flush_at = None;
                 if std::mem::take(&mut rescan) {
@@ -720,6 +747,90 @@ impl Service {
         }
     }
 
+    /// Watches what the current size job walks: the whole folder when it is
+    /// outside the index, else the skipped child folders it walks.
+    fn watch_walked(&mut self, walk: &[String]) {
+        let Some(job) = &self.size_job else { return };
+        let dir = job.sizes.dir.clone();
+        if self.size_watch.as_ref().is_some_and(|w| w.dir == dir) {
+            return;
+        }
+        self.size_watch = None;
+        if job.covered && walk.is_empty() {
+            return;
+        }
+        let Some(tx) = self.size_events.clone() else {
+            return;
+        };
+        let mut watcher = match notify::recommended_watcher(move |e| {
+            let _ = tx.send(e);
+        }) {
+            Ok(w) => w,
+            Err(err) => {
+                log::warn!("not watching sizes in {}: {err}", dir.display());
+                return;
+            }
+        };
+        // Linux watches one folder per inotify watch: only the top level.
+        let mode = if cfg!(target_os = "linux") {
+            RecursiveMode::NonRecursive
+        } else {
+            RecursiveMode::Recursive
+        };
+        let targets: Vec<PathBuf> = if job.covered {
+            walk.iter().map(|name| dir.join(name)).collect()
+        } else {
+            vec![dir.clone()]
+        };
+        for target in targets {
+            if let Err(err) = watcher.watch(&target, mode) {
+                log::debug!("not watching {}: {err}", target.display());
+            }
+        }
+        self.size_watch = Some(SizeWatch {
+            dir,
+            _watcher: watcher,
+            due: None,
+            last: Instant::now(),
+        });
+    }
+
+    /// A change in a walked folder: measure again soon.
+    fn walked_changed(&mut self, event: &notify::Event) {
+        let Some(job) = &self.size_job else { return };
+        let Some(watch) = &mut self.size_watch else {
+            return;
+        };
+        let relevant = event
+            .paths
+            .iter()
+            .any(|p| p.starts_with(&watch.dir) && (!job.covered || self.options.is_skipped(p)));
+        if relevant && !event.kind.is_access() {
+            watch.due = Some(Instant::now() + REWALK_DEBOUNCE);
+        }
+    }
+
+    /// Measures the current folder again once changes have settled.
+    fn rewalk_if_due(&mut self) {
+        let Some(watch) = &mut self.size_watch else {
+            return;
+        };
+        let now = Instant::now();
+        let ready = watch
+            .due
+            .is_some_and(|due| now >= due && now >= watch.last + REWALK_INTERVAL);
+        if !ready {
+            return;
+        }
+        watch.due = None;
+        watch.last = now;
+        let Some(job) = self.size_job.take() else {
+            return;
+        };
+        let id = job.id.load(Ordering::Relaxed);
+        self.sizes(id, job.sizes.dir);
+    }
+
     /// The running job for `job`, if it is still the current one.
     fn size_job(&mut self, job: u64) -> Option<&mut SizeJob> {
         self.size_job.as_mut().filter(|j| j.job == job)
@@ -730,6 +841,7 @@ impl Service {
         let Some(running) = self.size_job.as_mut().filter(|j| j.job == job) else {
             return;
         };
+        let walk_names = walk.clone();
         let sizes = &mut running.sizes;
         if !running.covered {
             for (name, size) in files {
@@ -744,6 +856,7 @@ impl Service {
         }
         sizes.complete = sizes.measuring.is_empty();
         self.send_sizes();
+        self.watch_walked(&walk_names);
     }
 
     fn walked(&mut self, job: u64, name: String, size: u64) {
@@ -882,6 +995,41 @@ mod tests {
         };
         assert!(files.iter().all(|f| !f.is_dir));
         assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn sizes_outside_the_index_stay_live() {
+        let roots = tempfile::tempdir().unwrap();
+        let mut handle =
+            IndexHandle::start(CrawlOptions::new(vec![roots.path().to_path_buf()]), || {});
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir_all(other.path().join("x/deep")).unwrap();
+        fs::write(other.path().join("x/deep/f"), [0u8; 9]).unwrap();
+        let id = handle.sizes(other.path());
+        wait_for(
+            &handle,
+            |r| matches!(r, Response::Sizes { id: i, sizes } if *i == id && sizes.complete),
+        );
+        // A change inside is measured again without a new request.
+        std::thread::sleep(Duration::from_millis(200));
+        let changed = if cfg!(target_os = "linux") {
+            other.path().join("new") // only the top level is watched there
+        } else {
+            other.path().join("x/deep/g")
+        };
+        fs::write(&changed, [0u8; 20]).unwrap();
+        let expect = if cfg!(target_os = "linux") {
+            ("new", 20)
+        } else {
+            ("x", 29)
+        };
+        wait_for(&handle, |r| {
+            matches!(r, Response::Sizes { id: i, sizes }
+                if *i == id && sizes.complete && sizes.get(expect.0) == Some(expect.1))
+        });
     }
 
     #[test]

@@ -411,8 +411,8 @@ Open work is tracked in
   ([#1](https://github.com/akanil18/Ferrite/issues/1)).
 - PDF previews need the pdfium library
   ([#2](https://github.com/akanil18/Ferrite/issues/2)).
-- Folder sizes outside the indexed folders don't update live
-  ([#4](https://github.com/akanil18/Ferrite/issues/4)).
+- On Linux, folder sizes outside the indexed folders update live only for
+  changes at the top level of the open folder.
 - `config.toml` changes need a restart
   ([#5](https://github.com/akanil18/Ferrite/issues/5)).
 - Split panes are always 50/50 and can't be resized
