@@ -44,6 +44,8 @@ Runs on **Windows, Linux and macOS**.
 - **Tabs and tiling panes:** split vertically or horizontally, each pane with
   its own folder. Drag files between panes, or copy/move to the other pane
   with a key.
+- **More windows:** "New window" opens the current folder in another window,
+  and dragging a tab down off the tab strip moves it into its own window.
 - **Workspaces:** save your tabs and panes under a name and restore them with
   `Ctrl+1..9`.
 
@@ -187,7 +189,7 @@ command palette:
 - **Vim-style** (the tables below): letters move and run commands.
 - **Windows-style**: File Explorer's keys. Arrows move; `Backspace` /
   `Alt+↑` go up; `Ctrl+F` / `F3` search; `Alt+D` / `F4` / `Ctrl+L` edit the
-  path; `Ctrl+T` / `Ctrl+W` open and close tabs; `Alt+P` toggles the
+  path; `Ctrl+T` / `Ctrl+W` open and close tabs; `Ctrl+N` opens a new window; `Alt+P` toggles the
   preview; `Alt+Enter` shows Properties; `Ctrl+Shift+T` toggles the
   terminal. Typing letters jumps to the first matching name (pause a second
   to start a new name), and repeating one letter cycles through names that
@@ -238,6 +240,7 @@ command palette:
 | Key | Action |
 |---|---|
 | `Ctrl+N` / `Ctrl+Shift+W` | New tab / close tab |
+| `Ctrl+Alt+W` | New window (at the current folder) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+\` / `Ctrl+Shift+\` | Split side by side / stacked |
 | `Ctrl+W` | Close pane |

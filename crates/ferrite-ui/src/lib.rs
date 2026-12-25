@@ -23,6 +23,7 @@ pub mod launcher;
 pub mod multiedit;
 pub mod nested_map;
 pub mod new_menu;
+pub mod new_window;
 pub mod op_status;
 pub mod palette;
 pub mod path_edit;

@@ -961,6 +961,9 @@ impl FerriteApp {
         if layout.breadcrumb_clicked && self.path_edit.is_none() {
             self.dispatch(Action::EditPath);
         }
+        if let Some(i) = layout.tab_detached {
+            self.detach_tab(i);
+        }
         match layout.tab_clicked {
             Some(i) if i < self.tabs.len() => {
                 self.timeline_active = false;
@@ -2248,6 +2251,7 @@ impl FerriteApp {
             Action::ExportCsv => self.export_sizes(),
             Action::ToggleTerminal => self.toggle_terminal(),
             Action::NewTab => self.new_tab(),
+            Action::NewWindow => crate::new_window::open(&self.start_dir()),
             Action::CloseTab => self.close_tab(),
             Action::NextTab => self.cycle_tab(1),
             Action::PrevTab => self.cycle_tab(-1),
@@ -3512,6 +3516,19 @@ impl FerriteApp {
         self.tabs.push(Tab::single(id));
         self.timeline_active = false;
         self.activate(self.tabs.len() - 1, id);
+    }
+
+    /// Moves tab `i` into a new window: the window opens at the tab's
+    /// focused folder and the tab closes here.
+    fn detach_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() || self.tabs.len() == 1 {
+            return;
+        }
+        self.timeline_active = false;
+        self.switch_tab(i);
+        let dir = self.start_dir();
+        self.close_tab();
+        crate::new_window::open(&dir);
     }
 
     fn close_tab(&mut self) {
@@ -5628,6 +5645,32 @@ mod tests {
         assert!(app.panes.is_empty());
         app.dispatch(Action::ClosePane);
         assert_eq!(app.tabs[0].root.leaves().len(), 1, "last pane stays");
+    }
+
+    #[test]
+    fn new_window_and_detaching_a_tab_open_its_folder_elsewhere() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        crate::new_window::take_opened();
+        app.dispatch(Action::NewWindow);
+        assert_eq!(crate::new_window::take_opened(), [tmp.path().to_path_buf()]);
+
+        // The only tab stays put.
+        app.detach_tab(0);
+        assert!(crate::new_window::take_opened().is_empty());
+        assert_eq!(app.tabs.len(), 1);
+
+        app.dispatch(Action::NewTab);
+        app.settle();
+        app.explorer.navigate_to(tmp.path().join("beta"), None);
+        app.settle();
+        app.dispatch(Action::NextTab);
+        app.detach_tab(1);
+        assert_eq!(crate::new_window::take_opened(), [tmp.path().join("beta")]);
+        assert_eq!(
+            (app.tabs.len(), dir_of(&app)),
+            (1, tmp.path().to_path_buf())
+        );
     }
 
     #[test]

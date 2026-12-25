@@ -70,6 +70,9 @@ pub struct Layout {
     pub breadcrumb_clicked: bool,
     /// A tab pill was clicked this frame.
     pub tab_clicked: Option<usize>,
+    /// A tab was dragged off the tab strip this frame (open it in a new
+    /// window).
+    pub tab_detached: Option<usize>,
     /// The command bar's strip, when it is on.
     pub toolbar: Option<Rect>,
     window: Rect,
@@ -86,10 +89,10 @@ pub fn begin(ui: &mut Ui, shell: &Shell) -> Layout {
 
     ui.painter().rect_filled(window, radius, theme::panel());
 
-    let tab_clicked = Panel::top("ferrite_title_bar")
+    let (tab_clicked, tab_detached) = Panel::top("ferrite_title_bar")
         .exact_size(theme::TITLE_BAR_HEIGHT)
         .frame(Frame::new().fill(theme::bar()).corner_radius(top(radius)))
-        .show(ui, |ui| title_bar(ui, shell, maximized))
+        .show(ui, |ui| title_bar(ui, shell, maximized, window))
         .inner;
 
     let path = Panel::top("ferrite_path_bar")
@@ -122,6 +125,7 @@ pub fn begin(ui: &mut Ui, shell: &Shell) -> Layout {
         path_bar: path.inner.0,
         breadcrumb_clicked: path.inner.1,
         tab_clicked,
+        tab_detached,
         toolbar,
         body,
         status_bar: status.inner,
@@ -166,8 +170,13 @@ fn bottom(r: u8) -> CornerRadius {
 // Title bar
 // ---------------------------------------------------------------------------
 
-/// Returns the tab clicked, if any.
-fn title_bar(ui: &mut Ui, shell: &Shell, maximized: bool) -> Option<usize> {
+/// Returns the tab clicked and the tab dragged off the strip, if any.
+fn title_bar(
+    ui: &mut Ui,
+    shell: &Shell,
+    maximized: bool,
+    window: Rect,
+) -> (Option<usize>, Option<usize>) {
     let bar = ui.max_rect();
 
     // Registered first so every widget drawn afterwards sits on top of it.
@@ -193,9 +202,19 @@ fn title_bar(ui: &mut Ui, shell: &Shell, maximized: bool) -> Option<usize> {
     );
     x = title.right() + 22.0;
     let mut clicked = None;
+    let mut detached = None;
     for (i, tab) in shell.tabs.iter().enumerate() {
         let rect = tab_pill(ui, x, bar.center().y, tab, i == shell.active_tab);
-        let response = ui.interact(rect, Id::new(("ferrite_tab", i)), Sense::click());
+        let response = ui.interact(rect, Id::new(("ferrite_tab", i)), Sense::click_and_drag());
+        if response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if response.drag_stopped() && shell.tabs.len() > 1 {
+            let pointer = ui.ctx().input(|i| i.pointer.latest_pos());
+            if crate::new_window::detaches(pointer, bar.bottom(), window) {
+                detached = Some(i);
+            }
+        }
         if response.hovered() && i != shell.active_tab {
             ui.painter()
                 .rect_filled(rect, theme::CHIP_RADIUS, theme::hover_fill());
@@ -208,7 +227,7 @@ fn title_bar(ui: &mut Ui, shell: &Shell, maximized: bool) -> Option<usize> {
 
     let right = window_buttons(ui, bar, maximized);
     mode_badge(ui, right - 14.0, bar.center().y, shell.mode);
-    clicked
+    (clicked, detached)
 }
 
 /// Rounded ember square with a darker `selection` bottom edge. Returns its right edge.
