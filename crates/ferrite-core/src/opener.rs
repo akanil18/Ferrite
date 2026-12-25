@@ -21,6 +21,20 @@ pub enum Launch {
     Reveal,
     /// The system's Properties dialog (Windows).
     Properties,
+    /// Mount a disk image (`.iso`, `.vhd`, `.vhdx`) as a drive (Windows).
+    Mount,
+    /// The Windows Format dialog for a drive root. Ferrite never formats
+    /// anything itself, and refuses the Windows drive.
+    Format,
+}
+
+/// Disk images Windows can mount.
+pub fn is_disk_image(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["iso", "vhd", "vhdx"]
+            .iter()
+            .any(|x| e.eq_ignore_ascii_case(x))
+    })
 }
 
 /// What happened, when it worked.
@@ -46,6 +60,9 @@ pub fn launch(how: Launch, path: &Path) -> Result<Launched, String> {
         Launch::RunAsAdmin => sys::run_as_admin(&path),
         Launch::Reveal => sys::reveal(&path),
         Launch::Properties => sys::properties(&path),
+        Launch::Mount if is_disk_image(&path) => sys::mount(&path),
+        Launch::Mount => Err("only .iso, .vhd and .vhdx files can be mounted".into()),
+        Launch::Format => sys::format(&path),
     }
     .map(|()| Launched::Started)
 }
@@ -73,6 +90,25 @@ fn plain(path: &Path) -> PathBuf {
         Some(rest) => PathBuf::from(format!(r"\\{}", &rest[4..])),
         None => path.to_path_buf(),
     }
+}
+
+/// `E:\` -> 4 (A is 0), for drive roots only.
+pub fn drive_index(root: &Path) -> Option<u32> {
+    let text = root.to_string_lossy();
+    let text = text.trim_end_matches(['\\', '/']);
+    let mut chars = text.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some(letter), Some(':'), None) if letter.is_ascii_alphabetic() => {
+            Some(letter.to_ascii_uppercase() as u32 - 'A' as u32)
+        }
+        _ => None,
+    }
+}
+
+/// Whether drive `index` (A is 0) may be offered for formatting: never the
+/// Windows drive `system` (`C:`).
+pub fn may_format(index: u32, system: &str) -> bool {
+    drive_index(Path::new(system)) != Some(index)
 }
 
 /// Starts `cmd` without waiting for it, reporting only a failure to start.
@@ -185,6 +221,28 @@ mod sys {
         }
     }
 
+    pub fn mount(path: &Path) -> Result<(), String> {
+        shell_execute("mount", path)
+    }
+
+    pub fn format(root: &Path) -> Result<(), String> {
+        use windows_sys::Win32::UI::Shell::{SHFMT_ID_DEFAULT, SHFormatDrive};
+        let index = drive_index(root).ok_or("only a drive letter can be formatted")?;
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        if !may_format(index, &system) {
+            return Err("Ferrite won't format the Windows drive".into());
+        }
+        // SAFETY: no owner window; Windows shows and runs its own dialog.
+        let result = unsafe { SHFormatDrive(std::ptr::null_mut(), index, SHFMT_ID_DEFAULT, 0) };
+        match result {
+            // Cancelled (SHFMT_CANCEL) or done.
+            0xFFFF_FFFE => Ok(()),
+            0xFFFF_FFFF => Err("Windows could not format it".into()),
+            0xFFFF_FFFD => Err("this drive can't be formatted".into()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn reveal(path: &Path) -> Result<(), String> {
         // explorer.exe parses its own command line: quote the path as-is.
         let mut cmd = Command::new("explorer.exe");
@@ -208,6 +266,14 @@ mod sys {
 
     pub fn run_as_admin(_: &Path) -> Result<(), String> {
         Err("running as administrator is a Windows feature".into())
+    }
+
+    pub fn mount(_: &Path) -> Result<(), String> {
+        Err("mounting disk images is only supported on Windows".into())
+    }
+
+    pub fn format(_: &Path) -> Result<(), String> {
+        Err("formatting is only offered on Windows".into())
     }
 
     pub fn properties(_: &Path) -> Result<(), String> {
@@ -244,6 +310,14 @@ mod sys {
         Err("running as administrator is a Windows feature".into())
     }
 
+    pub fn mount(_: &Path) -> Result<(), String> {
+        Err("mounting disk images is only supported on Windows".into())
+    }
+
+    pub fn format(_: &Path) -> Result<(), String> {
+        Err("formatting is only offered on Windows".into())
+    }
+
     pub fn properties(_: &Path) -> Result<(), String> {
         Err("the Properties dialog is a Windows feature".into())
     }
@@ -256,6 +330,25 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_letters_and_disk_images() {
+        assert_eq!(drive_index(Path::new(r"E:\")), Some(4));
+        assert_eq!(drive_index(Path::new("a:")), Some(0));
+        assert_eq!(drive_index(Path::new(r"E:\dir")), None);
+        assert_eq!(drive_index(Path::new("/media/usb")), None);
+        assert!(is_disk_image(Path::new("ubuntu.ISO")));
+        assert!(is_disk_image(Path::new("disk.vhdx")));
+        assert!(!is_disk_image(Path::new("notes.txt")));
+    }
+
+    #[test]
+    fn the_windows_drive_is_never_offered_for_formatting() {
+        assert!(!may_format(2, "C:"));
+        assert!(!may_format(2, "c:"));
+        assert!(may_format(4, "C:"));
+        assert!(!may_format(4, "E:"));
+    }
 
     #[test]
     fn strips_verbatim_prefixes() {

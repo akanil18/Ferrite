@@ -1,11 +1,15 @@
 //! Short messages at the bottom of the window ("Undone: …", errors).
 
-use egui::{Context, Id, Order, Pos2, Rect, Vec2, pos2, vec2};
+use std::path::PathBuf;
+
+use egui::{Context, Id, Order, Pos2, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::theme;
 
 const LIFETIME: f64 = 3.0;
 const FADE: f64 = 0.25;
+/// Toasts you can click stay longer.
+const LINK_LIFETIME: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
@@ -19,6 +23,18 @@ struct Toast {
     text: String,
     kind: ToastKind,
     created: Option<f64>,
+    /// Clicking the toast opens this folder.
+    link: Option<PathBuf>,
+}
+
+impl Toast {
+    fn lifetime(&self) -> f64 {
+        if self.link.is_some() {
+            LINK_LIFETIME
+        } else {
+            LIFETIME
+        }
+    }
 }
 
 #[derive(Default)]
@@ -40,11 +56,20 @@ impl Toasts {
         self.push(text.into(), ToastKind::Error);
     }
 
+    /// A toast that opens `folder` when clicked.
+    pub fn link(&mut self, text: impl Into<String>, folder: PathBuf) {
+        self.push(text.into(), ToastKind::Info);
+        if let Some(t) = self.items.last_mut() {
+            t.link = Some(folder);
+        }
+    }
+
     fn push(&mut self, text: String, kind: ToastKind) {
         self.items.push(Toast {
             text,
             kind,
             created: None,
+            link: None,
         });
         if self.items.len() > 4 {
             self.items.remove(0);
@@ -56,23 +81,27 @@ impl Toasts {
         self.items.last().map(|t| t.text.as_str())
     }
 
-    /// Draws the toasts stacked upwards from `bottom_center`.
-    pub fn show(&mut self, ctx: &Context, area: Rect) {
+    /// Draws the toasts stacked upwards from `bottom_center`. Returns the
+    /// folder of a clicked link toast.
+    pub fn show(&mut self, ctx: &Context, area: Rect) -> Option<PathBuf> {
         let now = ctx.input(|i| i.time);
         for t in &mut self.items {
             t.created.get_or_insert(now);
         }
         self.items
-            .retain(|t| now - t.created.unwrap_or(now) < LIFETIME);
+            .retain(|t| now - t.created.unwrap_or(now) < t.lifetime());
         if self.items.is_empty() {
-            return;
+            return None;
         }
+        let mut opened = None;
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
 
         let mut y = area.bottom() - 14.0;
         for (i, t) in self.items.iter().enumerate().rev() {
             let age = now - t.created.unwrap_or(now);
-            let alpha = (age / FADE).min((LIFETIME - age) / FADE).clamp(0.0, 1.0) as f32;
+            let alpha = (age / FADE)
+                .min((t.lifetime() - age) / FADE)
+                .clamp(0.0, 1.0) as f32;
             let painter = ctx.layer_painter(egui::LayerId::new(
                 Order::Tooltip,
                 Id::new(("ferrite_toast", i)),
@@ -115,7 +144,27 @@ impl Toasts {
                 galley,
                 theme::with_opacity(theme::text(), alpha),
             );
+            if let Some(folder) = &t.link {
+                let area = egui::Area::new(Id::new(("ferrite_toast_link", i)))
+                    .order(Order::Tooltip)
+                    .fixed_pos(rect.min);
+                let clicked = area
+                    .show(ctx, |ui| {
+                        ui.allocate_exact_size(rect.size(), Sense::click())
+                            .1
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    })
+                    .inner;
+                if clicked {
+                    opened = Some(folder.clone());
+                }
+            }
             y = rect.top() - 8.0;
         }
+        if let Some(folder) = &opened {
+            self.items.retain(|t| t.link.as_ref() != Some(folder));
+        }
+        opened
     }
 }

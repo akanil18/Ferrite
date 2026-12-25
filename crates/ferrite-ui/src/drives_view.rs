@@ -25,6 +25,11 @@ pub enum Outcome {
     Analyze(PathBuf),
     /// Eject this drive.
     Eject(PathBuf),
+    /// The Windows Properties dialog of this drive (file system,
+    /// capacity, BitLocker).
+    Properties(PathBuf),
+    /// The Windows Format dialog for this drive.
+    Format(PathBuf),
 }
 
 #[derive(Default)]
@@ -83,7 +88,8 @@ impl DrivesView {
         self.pump();
         ctx.request_repaint_after(Duration::from_millis(500));
         let n = self.drives.len();
-        let (esc, enter, analyze, eject, delta) = ctx.input_mut(|i| {
+        let windows = ferrite_core::eject::SUPPORTED;
+        let (esc, enter, analyze, eject, props, format, delta) = ctx.input_mut(|i| {
             let mut delta = 0isize;
             for (key, d) in [
                 (Key::ArrowDown, 1),
@@ -99,7 +105,9 @@ impl DrivesView {
                 i.consume_key(Modifiers::NONE, Key::Escape),
                 i.consume_key(Modifiers::NONE, Key::Enter) | i.consume_key(Modifiers::NONE, Key::L),
                 i.consume_key(Modifiers::NONE, Key::A),
-                ferrite_core::eject::SUPPORTED && i.consume_key(Modifiers::NONE, Key::E),
+                windows && i.consume_key(Modifiers::NONE, Key::E),
+                windows && i.consume_key(Modifiers::NONE, Key::P),
+                windows && i.consume_key(Modifiers::NONE, Key::F),
                 delta,
             )
         });
@@ -156,7 +164,7 @@ impl DrivesView {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(if ferrite_core::eject::SUPPORTED {
-                        "Enter opens · A disk map · E eject · Esc closes"
+                        "Enter opens · A disk map · E eject · P properties · F format · Esc"
                     } else {
                         "Enter opens · A disk map · Esc closes"
                     })
@@ -173,6 +181,8 @@ impl DrivesView {
             (Some(d), true, _, _) => Outcome::Browse(d.root.clone()),
             (Some(d), _, true, _) => Outcome::Analyze(d.root.clone()),
             (Some(d), _, _, true) => Outcome::Eject(d.root.clone()),
+            (Some(d), ..) if props => Outcome::Properties(d.root.clone()),
+            (Some(d), ..) if format => Outcome::Format(d.root.clone()),
             _ => Outcome::Open,
         }
     }

@@ -24,9 +24,17 @@ pub struct Leaving {
     pub done: Sender<()>,
 }
 
-/// Hears removal requests on its own thread.
+/// What the listener heard.
+pub enum DriveEvent {
+    /// Windows wants to remove a drive.
+    Leaving(Leaving),
+    /// A drive was plugged in (or a disk image mounted) while Ferrite ran.
+    Arrived(PathBuf),
+}
+
+/// Hears removal requests and new drives on its own thread.
 pub struct Listener {
-    rx: Receiver<Leaving>,
+    rx: Receiver<DriveEvent>,
 }
 
 impl Listener {
@@ -36,7 +44,7 @@ impl Listener {
         imp::start(tx, waker).then_some(Self { rx })
     }
 
-    pub fn try_recv(&self) -> Option<Leaving> {
+    pub fn try_recv(&self) -> Option<DriveEvent> {
         self.rx.try_recv().ok()
     }
 }
@@ -56,7 +64,7 @@ pub fn eject(root: &Path) -> Result<(), String> {
 mod imp {
     use super::*;
 
-    pub fn start(_: Sender<Leaving>, _: Arc<dyn Fn() + Send + Sync>) -> bool {
+    pub fn start(_: Sender<DriveEvent>, _: Arc<dyn Fn() + Send + Sync>) -> bool {
         false
     }
 
@@ -90,7 +98,9 @@ mod imp {
     use windows_sys::Win32::System::Ioctl::{
         GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
     };
-    use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_CDROM, DRIVE_FIXED, DRIVE_REMOVABLE,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DBT_CUSTOMEVENT, DBT_DEVICEQUERYREMOVE, DBT_DEVICEQUERYREMOVEFAILED,
         DBT_DEVICEREMOVECOMPLETE, DBT_DEVICEREMOVEPENDING, DBT_DEVTYP_HANDLE, DEV_BROADCAST_HANDLE,
@@ -119,23 +129,25 @@ mod imp {
 
     struct State {
         hwnd: HWND,
-        tx: Sender<Leaving>,
+        tx: Sender<DriveEvent>,
         waker: Arc<dyn Fn() + Send + Sync>,
         drives: BTreeMap<PathBuf, Watched>,
+        /// The first scan is done: later new drives are arrivals.
+        started: bool,
     }
 
     thread_local! {
         static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     }
 
-    pub fn start(tx: Sender<Leaving>, waker: Arc<dyn Fn() + Send + Sync>) -> bool {
+    pub fn start(tx: Sender<DriveEvent>, waker: Arc<dyn Fn() + Send + Sync>) -> bool {
         std::thread::Builder::new()
             .name("ferrite-eject".into())
             .spawn(move || run(tx, waker))
             .is_ok()
     }
 
-    fn run(tx: Sender<Leaving>, waker: Arc<dyn Fn() + Send + Sync>) {
+    fn run(tx: Sender<DriveEvent>, waker: Arc<dyn Fn() + Send + Sync>) {
         let class = wide("STATIC");
         // SAFETY: a hidden top-level window of a system class (top-level so
         // volume broadcasts reach it); it is never shown.
@@ -165,11 +177,17 @@ mod imp {
                 tx,
                 waker,
                 drives: BTreeMap::new(),
+                started: false,
             })
         });
         // SAFETY: our own window; `wndproc` matches WNDPROC.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as *const () as isize) };
         rescan();
+        STATE.with(|s| {
+            if let Some(state) = s.borrow_mut().as_mut() {
+                state.started = true;
+            }
+        });
         // SAFETY: a timer on our own window.
         unsafe { SetTimer(hwnd, 1, RESCAN_MS, None) };
         let mut msg = MSG::default();
@@ -211,6 +229,9 @@ mod imp {
                     continue;
                 }
                 if let Some(w) = watch(state.hwnd, &root) {
+                    if state.started && state.tx.send(DriveEvent::Arrived(root.clone())).is_ok() {
+                        (state.waker)();
+                    }
                     state.drives.insert(root, w);
                 }
             }
@@ -296,7 +317,7 @@ mod imp {
                 root: root.to_path_buf(),
                 done,
             };
-            state.tx.send(leaving).ok()?;
+            state.tx.send(DriveEvent::Leaving(leaving)).ok()?;
             (state.waker)();
             Some(wait)
         });
@@ -517,11 +538,39 @@ mod imp {
         }
     }
 
+    /// Disc drives, including a mounted disk image: the shell's Eject verb
+    /// opens the tray or unmounts the image.
+    fn eject_disc(letter: &str) -> Result<(), String> {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let verb = wide("eject");
+        let file = wide(&format!("{letter}\\"));
+        // SAFETY: NUL-terminated strings that outlive the call.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        } as isize;
+        if result > 32 {
+            Ok(())
+        } else {
+            Err(format!("Windows can't eject {letter} (code {result})"))
+        }
+    }
+
     pub fn eject(root: &Path) -> Result<(), String> {
         let letter = root
             .to_string_lossy()
             .trim_end_matches(['\\', '/'])
             .to_owned();
+        // SAFETY: NUL-terminated root path.
+        if unsafe { GetDriveTypeW(wide(&format!("{letter}\\")).as_ptr()) } == DRIVE_CDROM {
+            return eject_disc(&letter);
+        }
         let number = device_number(&wide(&format!(r"\\.\{letter}")))
             .ok_or_else(|| format!("{letter} is not a disk Windows can eject"))?;
         let disk = disk_instance(&number).ok_or("Windows doesn't list this disk")?;

@@ -889,7 +889,10 @@ impl FerriteApp {
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
         self.update_compare(ctx.input(|i| i.time));
-        self.toasts.show(&ctx, layout.body);
+        if let Some(folder) = self.toasts.show(&ctx, layout.body) {
+            self.timeline_active = false;
+            self.explorer.navigate_to(folder, None);
+        }
         if self.terminal.as_ref().is_some_and(|t| t.more_output) {
             ctx.request_repaint();
         }
@@ -947,9 +950,17 @@ impl FerriteApp {
 
     /// Lets go of drives Windows wants to remove, and reports ejects.
     fn pump_drives(&mut self) {
-        while let Some(leaving) = self.drive_listener.as_ref().and_then(|l| l.try_recv()) {
-            self.release_drive(&leaving.root);
-            let _ = leaving.done.send(());
+        while let Some(event) = self.drive_listener.as_ref().and_then(|l| l.try_recv()) {
+            match event {
+                ferrite_core::eject::DriveEvent::Leaving(leaving) => {
+                    self.release_drive(&leaving.root);
+                    let _ = leaving.done.send(());
+                }
+                ferrite_core::eject::DriveEvent::Arrived(root) => {
+                    let text = format!("Drive {} connected · click to open", root.display());
+                    self.toasts.link(text, root);
+                }
+            }
         }
         let Some((root, result)) = self.ejects.as_ref().and_then(|rx| rx.try_recv().ok()) else {
             return;
@@ -1674,6 +1685,19 @@ impl FerriteApp {
             Action::ToggleSidebar => {
                 self.ui_state.sidebar = !self.ui_state.sidebar;
                 self.ui_state_dirty = true;
+            }
+            Action::MountImage => {
+                let images: Vec<PathBuf> = self
+                    .target_files()
+                    .into_iter()
+                    .filter(|p| ferrite_core::opener::is_disk_image(p))
+                    .collect();
+                if images.is_empty() {
+                    self.toasts
+                        .error("Select an .iso, .vhd or .vhdx file to mount");
+                } else {
+                    self.launch(Launch::Mount, images);
+                }
             }
             Action::Eject => {
                 let root = self
@@ -3659,6 +3683,13 @@ impl FerriteApp {
                 self.disk_map_active = true;
             }
             drives_view::Outcome::Eject(root) => self.eject(root),
+            drives_view::Outcome::Properties(root) => {
+                self.launch(Launch::Properties, vec![root]);
+            }
+            drives_view::Outcome::Format(root) => {
+                self.drives = None;
+                self.launch(Launch::Format, vec![root]);
+            }
         }
     }
 
@@ -5545,6 +5576,22 @@ mod tests {
         } else {
             assert!(app.properties.is_some(), "Folder properties");
         }
+    }
+
+    #[test]
+    fn disk_images_mount_and_new_drives_offer_a_link() {
+        let tmp = tree();
+        let image = tmp.path().join("disk.iso");
+        std::fs::write(&image, b"").unwrap();
+        let mut app = app_at(tmp.path());
+        app.explorer.reveal(&image);
+        app.settle();
+        app.dispatch(Action::MountImage);
+        let log = app.launcher.log.lock().unwrap().clone();
+        assert_eq!(log, [(Launch::Mount, image)]);
+        app.toasts
+            .link("Drive E: connected", tmp.path().to_path_buf());
+        assert_eq!(app.toasts.last(), Some("Drive E: connected"));
     }
 
     #[test]
