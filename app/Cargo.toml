@@ -10,6 +10,8 @@ default = ["pdf"]
 # First-page PDF previews (loads the pdfium library at run time; without it
 # the preview pane says where to put it).
 pdf = ["ferrite-preview/pdf"]
+# SFTP servers and S3 buckets as folders.
+remote = ["dep:ferrite-remote"]
 
 [dependencies]
 log.workspace = true
@@ -17,6 +19,7 @@ eframe.workspace = true
 ferrite-core.workspace = true
 ferrite-index.workspace = true
 ferrite-preview.workspace = true
+ferrite-remote = { workspace = true, optional = true }
 ferrite-ui.workspace = true
 ferrite-plugins.workspace = true
 raw-window-handle = "0.6"

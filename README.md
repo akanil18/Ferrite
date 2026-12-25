@@ -18,6 +18,7 @@ Runs on **Windows, Linux and macOS**.
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Configuration](#configuration)
 - [Languages](#languages)
+- [Remote folders](#remote-folders)
 - [Plugins](#plugins)
 - [Architecture](#architecture)
 - [Development](#development)
@@ -64,6 +65,9 @@ Runs on **Windows, Linux and macOS**.
   it off with `run_commands = false` under `[path_bar]` in `config.toml`).
   On Windows, `\\server` lists the server's shared folders, and going up
   from a share leads back to its server.
+- **Servers as folders** (optional): `sftp://me@host/srv/www` and
+  `s3://bucket/photos` open in columns like any folder. See
+  [Remote folders](#remote-folders).
 
 ### Finding things
 - **Search** (`/`): searches every indexed file as you type, with filter
@@ -371,6 +375,47 @@ translation exists in the English file.
 
 ---
 
+## Remote folders
+
+SFTP servers and S3 buckets are behind a build feature, so the default build
+stays small:
+
+```sh
+cargo run --release -p ferrite --features remote
+```
+
+Type `sftp://me@host` (port: `me@host:2222`, home folder: `me@host/~`) or
+`s3://bucket/prefix` in the path bar, or pick "Connect to a server" in the
+palette. Pin the folder to the sidebar or set a mark to come back. Listing,
+previews, copy, move, rename, delete and undo work as on a local disk, also
+between two servers.
+
+- **Signing in.** SFTP tries ssh-agent, then `~/.ssh/id_ed25519`, `id_ecdsa`
+  and `id_rsa`, then asks for a password. S3 uses the `AWS_*` variables or
+  `~/.aws/credentials`, then asks for keys. What you type is kept in the
+  system's password store, never in a config file.
+- **Server keys** are checked against `~/.ssh/known_hosts`. Ferrite asks about
+  a server it has not seen, and refuses one whose key has changed.
+- **Deleting** moves items to a `.ferrite-trash` folder on the server (in your
+  home folder, or at the top of the bucket). Undo brings them back; empty it
+  yourself when you need the space.
+- **Opening a file** opens a read-only copy from the temporary folder.
+  Changes don't go back to the server.
+- **Limits.** Aliases in `~/.ssh/config` are not read, and keys with a
+  passphrase need ssh-agent. S3 has no rename, so renaming copies the data on
+  the server and removes the original. Thumbnails, checksums, archives, properties, the
+  disk map, git status and search don't work on servers.
+
+For storage that speaks S3 but isn't Amazon (MinIO, R2, …):
+
+```toml
+[remote]
+s3_endpoint = "https://minio.example.com"
+s3_region = "us-east-1"
+```
+
+---
+
 ## Plugins
 
 Plugins are Lua 5.4 files in the `plugins` folder of the config dir.
@@ -447,6 +492,7 @@ ferrite/
     │                        folder sizes, git status
     ├── ferrite-preview/     previews: text/code, Markdown, image, archive, PDF
     ├── ferrite-plugins/     Lua plugin host
+    ├── ferrite-remote/      SFTP and S3 (only with the `remote` feature)
     └── ferrite-ui/          egui widgets, theme, keymap, overlays, terminal
 ```
 
@@ -467,6 +513,8 @@ Design rules:
 - `nucleo` (fuzzy matching) and `syntect` (syntax highlighting);
 - `image`, `pulldown-cmark`, `zip`/`tar` and `pdfium-render` (previews);
 - `gix` (git), `portable-pty` + `vt100` (terminal) and `mlua` (plugins);
+- `russh` + `russh-sftp` (SFTP), `rusty-s3` + `ureq` (S3) and `keyring`
+  (passwords), with the `remote` feature;
 - `trash` (safe delete) and `serde` + `toml` (config).
 
 ---
@@ -544,8 +592,6 @@ Open work is tracked in
   ([#34](https://github.com/akanil18/Ferrite/issues/34));
 - checksums
   ([#35](https://github.com/akanil18/Ferrite/issues/35));
-- remote locations: SFTP, S3 and network shares
-  ([#36](https://github.com/akanil18/Ferrite/issues/36));
 - accessibility: zoom, high contrast and screen readers
   ([#38](https://github.com/akanil18/Ferrite/issues/38)).
 

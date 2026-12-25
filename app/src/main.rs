@@ -54,6 +54,7 @@ fn main() -> eframe::Result {
         "Ferrite",
         options,
         Box::new(move |cc| {
+            install_remote();
             theme::apply(&cc.egui_ctx);
             theme::set_reduce_motion(ferrite_core::accessibility::reduce_motion());
             install_window_frame(cc);
@@ -125,6 +126,18 @@ fn main() -> eframe::Result {
         }),
     )
 }
+
+/// Lets paths like `sftp://me@host` and `s3://bucket` open.
+#[cfg(feature = "remote")]
+fn install_remote() {
+    if let Some(env) = ferrite_remote::Env::of_user() {
+        let remotes = ferrite_remote::Remotes::new(env);
+        ferrite_core::remote::install(std::sync::Arc::new(remotes));
+    }
+}
+
+#[cfg(not(feature = "remote"))]
+fn install_remote() {}
 
 /// Windows: Snap Layouts on our maximize button and the system menu
 /// (Alt+Space, right-click on the title bar) for the frameless window.
