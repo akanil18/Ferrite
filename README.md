@@ -286,6 +286,7 @@ command palette:
 
 | Key | Action |
 |---|---|
+| `Ctrl+,` | Settings: language, keys, theme, accent color, index, previews, plugins and more, with search. Changes are written to the config files below, keeping your comments |
 | `Ctrl+T` | Toggle terminal (focus it if it's open but unfocused) |
 | `Shift+M` | Disk map (palette: "Disk map: what grew since last time" compares with a daily snapshot) |
 | `Shift+S` | Toggle size bars |
@@ -330,7 +331,7 @@ On first run, Ferrite writes default config files to its config folder:
 |---|---|---|
 | `theme.toml` | Every color token, as `"#RRGGBB"`; `preset = "high-contrast"` or `"light"` picks a built-in theme (WCAG AA contrast) | As soon as you save it |
 | `keys.toml` | Every action and its key chords | As soon as you save it |
-| `config.toml` | The folders to index (`[index] roots`) | On restart |
+| `config.toml` | What to index, previews, copying, language, plugins | As soon as you save it (`single_instance` and `start_folder`: next start) |
 | `plugins/*.lua` | Lua plugins | When any plugin file changes |
 | `frecency.toml`, `workspaces.toml` | Saved state (written by Ferrite) | — |
 
@@ -380,9 +381,25 @@ generated file.
 ```toml
 [index]
 roots = ["D:/work", "E:/photos"]  # empty = your home folder
+skip = ["node_modules", ".git"]   # folder names to leave out; no line = built-in list
+
+[general]
+start_folder = "D:/work"   # opened when Ferrite starts without a folder
+single_instance = true     # starting Ferrite again opens a tab in the running one
+
+[preview]
+text_kb = 256              # how much of a text file is read
+image_megapixels = 120     # larger images are not decoded
+pdf_library = ""           # folder of the pdfium library
+
+[log]
+level = "info"             # error, warn, info, debug or trace
+
+[plugins.example]
+enabled = false            # don't run plugins/example.lua
 ```
 
-The indexer skips `.git`, `node_modules`, `target`, `AppData` and other noisy
+By default the indexer skips `.git`, `node_modules`, `target`, `AppData` and other noisy
 folders. Folder sizes for skipped folders are still measured on demand.
 
 ---
@@ -594,8 +611,6 @@ Open work is tracked in
   Finder's Put Back.
 - On Linux, folder sizes outside the indexed folders update live only for
   changes at the top level of the open folder.
-- `config.toml` changes need a restart
-  ([#5](https://github.com/akanil18/Ferrite/issues/5)).
 - Split panes are always 50/50 and can't be resized
   ([#7](https://github.com/akanil18/Ferrite/issues/7)).
 - You can't select text in the terminal

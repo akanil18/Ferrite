@@ -518,6 +518,11 @@ impl Explorer {
         (parent, Column::load(workers, dir, select))
     }
 
+    /// Drops kept previews, so new preview settings apply to them.
+    pub fn forget_previews(&mut self) {
+        self.preview_cache = PreviewCache::default();
+    }
+
     /// For components that need their own jobs (e.g. path completion).
     pub fn workers_mut(&mut self) -> &mut Workers {
         &mut self.workers

@@ -42,6 +42,8 @@ fn main() -> eframe::Result {
     // The configured language replaces this once config.toml is read.
     ferrite_ui::i18n::set_language("auto");
     let home = std::env::home_dir();
+    let config_dir = debug_env("CONFIG_DIR").or_else(config::config_dir);
+    let settings = config_dir.as_deref().map(load_settings).unwrap_or_default();
     let new_window = args.iter().skip(1).any(|a| a == "--new-window");
     let rest: Vec<String> = args
         .iter()
@@ -52,8 +54,9 @@ fn main() -> eframe::Result {
     let cwd = std::env::current_dir().unwrap_or_default();
     let request = ferrite_core::launch::parse(&rest).resolve(&cwd, |p| p.is_file());
     // Scripted debug runs (FERRITE_ACTIONS) always get their own window.
-    let single =
-        !new_window && !(cfg!(debug_assertions) && std::env::var_os("FERRITE_ACTIONS").is_some());
+    let single = settings.general.single_instance
+        && !new_window
+        && !(cfg!(debug_assertions) && std::env::var_os("FERRITE_ACTIONS").is_some());
     let channel = ferrite_core::instance::name(
         debug_env("CONFIG_DIR")
             .or_else(config::config_dir)
@@ -65,6 +68,10 @@ fn main() -> eframe::Result {
     let start = request
         .dir
         .clone()
+        .or_else(|| {
+            let folder = &settings.general.start_folder;
+            (!new_window && folder.is_dir()).then(|| folder.clone())
+        })
         .unwrap_or_else(|| start_dir(home.as_ref()));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -86,8 +93,6 @@ fn main() -> eframe::Result {
             install_window_frame(cc);
             let ctx = cc.egui_ctx.clone();
             let waker = ctx.clone();
-            let config_dir = debug_env("CONFIG_DIR").or_else(config::config_dir);
-            let settings = config_dir.as_deref().map(load_settings).unwrap_or_default();
             let fallback = vec![home.clone().unwrap_or_else(|| start.clone())];
             let mut app = FerriteApp::new(move || ctx.request_repaint(), start, home);
             if request.select.is_some() {
@@ -111,11 +116,17 @@ fn main() -> eframe::Result {
                 )),
                 None => {
                     let waker = std::sync::Arc::new(waker);
-                    app.set_index_roots(settings.roots_or(&fallback), fallback, move |roots| {
-                        let waker = std::sync::Arc::clone(&waker);
-                        let options = CrawlOptions::new(roots).cached_in(index_file.clone());
-                        IndexHandle::start(options, move || waker())
-                    });
+                    app.set_index_roots(
+                        settings.roots_or(&fallback),
+                        fallback,
+                        move |roots, skip| {
+                            let waker = std::sync::Arc::clone(&waker);
+                            let options = CrawlOptions::new(roots)
+                                .skipping(skip)
+                                .cached_in(index_file.clone());
+                            IndexHandle::start(options, move || waker())
+                        },
+                    );
                 }
             }
             let (history, file) = load_state(
@@ -264,7 +275,10 @@ fn setup_config(app: &mut FerriteApp, dir: &Path, ctx: &egui::Context) {
         Err(err) => log::warn!("config hot reload is off: {err}"),
     }
     let waker = ctx.clone();
-    app.set_plugins(PluginHost::start(plugins, move || waker.request_repaint()));
+    let settings = app.plugin_settings().clone();
+    app.set_plugins(PluginHost::start_configured(plugins, settings, move || {
+        waker.request_repaint()
+    }));
     if first_run {
         // Vim-style or Windows-style keys: asked once, changeable later.
         app.dispatch(ferrite_ui::actions::Action::KeyPreset);

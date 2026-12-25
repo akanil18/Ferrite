@@ -36,6 +36,7 @@ pub mod remote_view;
 pub mod rename_view;
 pub mod search_view;
 pub mod send_to;
+pub mod settings_view;
 pub mod sidebar;
 pub mod sys_clip;
 pub mod sys_icons;

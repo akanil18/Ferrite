@@ -48,6 +48,8 @@ We'll write a command that moves the selected images into a folder chosen in
 
    `ferrite.settings()` returns it as a Lua table (`{ dest = "..." }`).
    Changing `config.toml` takes effect on the next call, without a restart.
+   `enabled = false` in that table turns the plugin off (also a switch in
+   Settings, `Ctrl+,`).
 
 4. Move the files. `ferrite.move`, `ferrite.copy` and `ferrite.trash` don't
    touch the disk themselves: they queue the operation, and when `run`

@@ -82,6 +82,11 @@ impl Chord {
         out
     }
 
+    /// The form `keys.toml` uses: `ctrl+shift+z`.
+    pub fn to_config(&self) -> String {
+        self.label().to_ascii_lowercase()
+    }
+
     fn modifier_count(&self) -> u8 {
         let m = self.modifiers;
         u8::from(m.command || m.ctrl) + u8::from(m.shift) + u8::from(m.alt)
@@ -317,6 +322,7 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ToggleSizeBars, &["shift+s"]),
     (Action::NewTab, &["ctrl+n"]),
     (Action::NewWindow, &["ctrl+alt+w"]),
+    (Action::Settings, &["ctrl+,"]),
     (Action::CloseTab, &["ctrl+shift+w"]),
     (Action::NextTab, &["ctrl+tab"]),
     (Action::PrevTab, &["ctrl+shift+tab"]),
@@ -617,6 +623,20 @@ impl Keymap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chords_round_trip_through_their_config_form() {
+        for preset in [Preset::Vim, Preset::Windows] {
+            for b in Keymap::preset(preset).bindings() {
+                assert_eq!(
+                    Chord::parse(&b.chord.to_config()),
+                    Ok(b.chord),
+                    "{:?}",
+                    b.chord
+                );
+            }
+        }
+    }
+
     #[test]
     fn windows_preset_frees_letters_for_type_ahead() {
         let map = Keymap::preset(Preset::Windows);

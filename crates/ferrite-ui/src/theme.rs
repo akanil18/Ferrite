@@ -755,6 +755,21 @@ pub fn popup_shadow() -> Shadow {
     }
 }
 
+/// Accent colors Settings offers besides the theme's own.
+pub const ACCENTS: &[(&str, Color32)] = &[
+    ("Gold", hex(0xD9A441)),
+    ("Green", hex(0x6FB07F)),
+    ("Teal", hex(0x4FA3A5)),
+    ("Blue", hex(0x5B9BD5)),
+    ("Purple", hex(0xA77BCA)),
+    ("Pink", hex(0xD9748F)),
+];
+
+/// `color` the way `theme.toml` writes it.
+pub fn to_hex(color: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

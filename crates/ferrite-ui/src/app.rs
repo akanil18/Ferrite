@@ -3,6 +3,7 @@
 //! an `eframe::App`.
 
 mod os_drag;
+mod settings_glue;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -94,8 +95,8 @@ struct HintMode {
 
 pub type PaneId = u32;
 
-/// Starts an index service over some roots.
-type IndexStarter = Box<dyn Fn(Vec<PathBuf>) -> IndexHandle>;
+/// Starts an index of these roots, leaving out folders with these names.
+type IndexStarter = Box<dyn Fn(Vec<PathBuf>, Vec<String>) -> IndexHandle>;
 
 /// A command palette entry: a built-in action or a plugin command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +181,12 @@ pub struct FerriteApp {
     remote_ask: RemoteAsk,
     workspace_picker: Option<Picker<usize>>,
     checksum: Option<ChecksumView>,
+    settings_view: Option<crate::settings_view::SettingsView>,
+    /// Plugin files and whether they are on, for Settings.
+    plugin_files: Vec<(String, bool)>,
+    /// The `config.toml` in use, and theme.toml's preset and accent row.
+    settings: Settings,
+    theme_choice: (String, crate::settings_view::Control),
     new_menu: Option<NewMenu>,
     preset_picker: Option<Picker<Preset>>,
     drives: Option<DrivesView>,
@@ -275,6 +282,8 @@ pub struct FerriteApp {
     /// config.toml changes.
     index_starter: Option<IndexStarter>,
     index_roots: Vec<PathBuf>,
+    /// Folder names left out of the index.
+    index_skip: Vec<String>,
     /// Roots used when config.toml lists none.
     fallback_roots: Vec<PathBuf>,
     /// A new index crawling changed roots; the old one answers until it
@@ -333,6 +342,10 @@ impl FerriteApp {
             remote_ask: RemoteAsk::default(),
             workspace_picker: None,
             checksum: None,
+            settings_view: None,
+            plugin_files: Vec::new(),
+            settings: Settings::default(),
+            theme_choice: settings_glue::theme_choice(""),
             new_menu: None,
             conflict_view: ConflictView::default(),
             recovery_view: RecoveryView::default(),
@@ -410,6 +423,7 @@ impl FerriteApp {
             index_status: IndexStatus::default(),
             index_starter: None,
             index_roots: Vec::new(),
+            index_skip: settings_glue::skip_list(None),
             fallback_roots: Vec::new(),
             next_index: None,
             search: None,
@@ -429,32 +443,38 @@ impl FerriteApp {
         }
     }
 
+    /// The `[plugins.*]` settings of the config read so far.
+    pub fn plugin_settings(&self) -> &ferrite_plugins::PluginSettings {
+        &self.plugin_settings
+    }
+
     /// Connects the search index (started by the binary).
     pub fn set_index(&mut self, index: IndexHandle) {
         self.index = Some(index);
     }
 
     /// Indexes `roots` with `start`, and again whenever config.toml's
-    /// `[index] roots` change (`fallback` when it lists none).
+    /// `[index]` settings change (`fallback` when it lists none).
     pub fn set_index_roots(
         &mut self,
         roots: Vec<PathBuf>,
         fallback: Vec<PathBuf>,
-        start: impl Fn(Vec<PathBuf>) -> IndexHandle + 'static,
+        start: impl Fn(Vec<PathBuf>, Vec<String>) -> IndexHandle + 'static,
     ) {
-        self.index = Some(start(roots.clone()));
+        self.index = Some(start(roots.clone(), self.index_skip.clone()));
         self.index_roots = roots;
         self.fallback_roots = fallback;
         self.index_starter = Some(Box::new(start));
         self.next_index = None;
     }
 
-    /// config.toml changed: re-index when the roots differ.
+    /// config.toml changed: re-index when what to index differs.
     fn apply_settings(&mut self, text: &str) -> Vec<String> {
         let settings = match Settings::from_toml(text) {
             Ok(s) => s,
             Err(e) => return vec![e],
         };
+        let mut errors = Vec::new();
         let roots = settings.roots_or(&self.fallback_roots);
         self.cleanup_settings = settings.cleanup.clone();
         self.run_commands = settings.path_bar.run_commands;
@@ -467,20 +487,33 @@ impl FerriteApp {
         if let Some(connector) = remote::connector() {
             connector.configure(&settings.remote);
         }
-        let Some(start) = &self.index_starter else {
-            return Vec::new();
-        };
-        if roots == self.index_roots {
-            return Vec::new();
+        if !ferrite_core::logging::set_level(&settings.log.level) {
+            errors.push(format!("unknown log level `{}`", settings.log.level));
         }
-        self.next_index = Some(start(roots.clone()));
+        if self.settings.preview != settings.preview {
+            ferrite_preview::limits::set(&settings.preview);
+            for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
+                ex.forget_previews();
+            }
+        }
+        let skip = settings_glue::skip_list(settings.index.skip.as_ref());
+        let same_skip = skip == self.index_skip;
+        self.settings = settings;
+        self.index_skip = skip;
+        let Some(start) = &self.index_starter else {
+            return errors;
+        };
+        if roots == self.index_roots && same_skip {
+            return errors;
+        }
+        self.next_index = Some(start(roots.clone(), self.index_skip.clone()));
         let names: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
         self.toasts.info(format!(
             "Indexing {}: search uses the old index until it finishes",
             names.join(", ")
         ));
         self.index_roots = roots;
-        Vec::new()
+        errors
     }
 
     /// Swaps in the new index once its first crawl is done.
@@ -740,6 +773,7 @@ impl FerriteApp {
                 theme::set_tag_styles(tags);
                 errors.append(&mut more);
                 self.visuals_dirty = true;
+                self.theme_choice = settings_glue::theme_choice(text);
                 errors
             }
             "config.toml" => self.apply_settings(text),
@@ -789,6 +823,7 @@ impl FerriteApp {
                 HostEvent::Loaded(catalog) => {
                     let reload = !self.plugin_commands.is_empty();
                     self.plugin_commands = catalog.commands;
+                    self.plugin_files = settings_glue::plugin_files(&catalog.plugins, &catalog.off);
                     self.plugins_loaded = true;
                     self.warn_unknown_plugin_keys();
                     if let Some(first) = catalog.errors.first() {
@@ -1052,6 +1087,7 @@ impl FerriteApp {
         self.jump_ui(&ctx, ui.max_rect());
         self.workspace_ui(&ctx, ui.max_rect());
         self.checksum_ui(&ctx, ui.max_rect());
+        self.settings_ui(&ctx, ui.max_rect());
         self.new_menu_ui(&ctx, ui.max_rect());
         self.preset_ui(&ctx, ui.max_rect());
         self.conflict_ui(&ctx, ui.max_rect());
@@ -1713,6 +1749,7 @@ impl FerriteApp {
             || self.prompt.is_some()
             || self.workspace_picker.is_some()
             || self.checksum.is_some()
+            || self.settings_view.is_some()
             || self.new_menu.is_some()
             || self.preset_picker.is_some()
             || self.file_ops.conflict().is_some()
@@ -2404,6 +2441,7 @@ impl FerriteApp {
             Action::ToggleTerminal => self.toggle_terminal(),
             Action::NewTab => self.new_tab(),
             Action::NewWindow => crate::new_window::open(&self.start_dir()),
+            Action::Settings => self.open_settings(),
             Action::CloseTab => self.close_tab(),
             Action::NextTab => self.cycle_tab(1),
             Action::PrevTab => self.cycle_tab(-1),
@@ -5947,6 +5985,91 @@ mod tests {
     }
 
     #[test]
+    fn settings_edit_the_toml_files_and_apply_at_once() {
+        use crate::settings_view::{Change, Control, Section};
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        let config = format!("# mine\n{}", Settings::default_toml());
+        app.apply_config("config.toml", &config);
+        app.apply_config("keys.toml", &Keymap::default_toml());
+        app.dispatch(Action::Settings);
+        assert!(app.settings_view.is_some());
+
+        app.apply_setting(Change::Toggle("verify_copies", true));
+        app.apply_setting(Change::Text("roots", "D:/a; E:/b".into()));
+        let text = app.config_texts["config.toml"].clone();
+        assert!(text.starts_with("# mine\n"), "comments stay: {text}");
+        let parsed = Settings::from_toml(&text).unwrap();
+        assert!(parsed.copy.verify);
+        assert_eq!(
+            parsed.index.roots,
+            [PathBuf::from("D:/a"), PathBuf::from("E:/b")]
+        );
+
+        let chord = crate::keymap::Chord::parse("ctrl+alt+j").unwrap();
+        app.apply_setting(Change::Bind(Action::Copy, chord));
+        assert_eq!(app.keymap.shortcut(Action::Copy), Some(chord));
+        app.apply_setting(Change::Bind(Action::Paste, chord));
+        let items = app.settings_items();
+        let copy = items.iter().find(|i| i.id == "copy").unwrap();
+        assert_eq!(copy.section, Section::Keys);
+        let Control::Keys { conflicts, .. } = &copy.control else {
+            panic!("not a key row");
+        };
+        assert_eq!(conflicts, &[Action::Paste.title().to_owned()]);
+        app.apply_setting(Change::ResetKey(Action::Copy));
+        assert_ne!(app.keymap.shortcut(Action::Copy), Some(chord));
+
+        app.apply_setting(Change::Text("text_kb", "64".into()));
+        app.apply_setting(Change::Text("image_megapixels", "lots".into()));
+        app.apply_setting(Change::Text("skip", "out; tmp".into()));
+        app.apply_setting(Change::Text("start_folder", "D:/work".into()));
+        app.apply_setting(Change::Toggle("single_instance", false));
+        app.apply_setting(Change::Plugin("tidy.lua".into(), false));
+        let text = app.config_texts["config.toml"].clone();
+        let parsed = Settings::from_toml(&text).unwrap();
+        assert_eq!(parsed.preview.text_kb, 64);
+        assert_eq!(
+            parsed.preview.image_megapixels, 120,
+            "not a number: unchanged"
+        );
+        assert_eq!(app.index_skip, ["out", "tmp"]);
+        assert_eq!(parsed.general.start_folder, PathBuf::from("D:/work"));
+        assert!(!parsed.general.single_instance);
+        assert!(ferrite_plugins::is_off(app.plugin_settings(), "tidy"));
+        app.apply_setting(Change::Text("skip", " ".into()));
+        let parsed = Settings::from_toml(&app.config_texts["config.toml"]).unwrap();
+        assert_eq!(
+            parsed.index.skip, None,
+            "empty goes back to the built-in list"
+        );
+
+        let theme =
+            theme::Palette::default_toml().replace("ember = \"#E8743B\"", "ember = \"#123456\"");
+        let light = settings_glue::set_theme_preset(&theme, "light").unwrap();
+        assert!(light.contains("preset = \"light\""));
+        assert!(light.contains("ember = \"#123456\""), "own colors stay");
+        assert!(!light.contains("panel = "), "default colors go");
+    }
+
+    #[test]
+    fn listing_the_settings_rows_is_cheap() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.apply_config("config.toml", Settings::default_toml());
+        let mut times: Vec<_> = (0..50)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                assert!(app.settings_items().len() > 50);
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        println!("settings rows: {:?} median", times[25]);
+        assert!(times[25] < std::time::Duration::from_millis(8), "{times:?}");
+    }
+
+    #[test]
     fn new_window_and_detaching_a_tab_open_its_folder_elsewhere() {
         let tmp = tree();
         let mut app = app_at(tmp.path());
@@ -7018,9 +7141,10 @@ mod tests {
         app.set_index_roots(
             vec![first.path().to_path_buf()],
             vec![first.path().to_path_buf()],
-            move |roots| {
+            move |roots, skip| {
                 log.lock().unwrap().push(roots.clone());
-                IndexHandle::start(ferrite_index::crawl::CrawlOptions::new(roots), || {})
+                let options = ferrite_index::crawl::CrawlOptions::new(roots).skipping(skip);
+                IndexHandle::start(options, || {})
             },
         );
         pump_until(&mut app, |a| a.index_status.done);
@@ -7052,6 +7176,13 @@ mod tests {
             2,
             "a broken file changes nothing"
         );
+        app.apply_config("config.toml", &format!("{toml}skip = [\"tmp\"]\n"));
+        assert_eq!(
+            started.lock().unwrap().len(),
+            3,
+            "a new skip list re-indexes"
+        );
+        assert_eq!(app.index_skip, ["tmp"]);
     }
 
     #[test]
