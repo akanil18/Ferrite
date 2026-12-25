@@ -69,6 +69,8 @@ Runs on **Windows, Linux and macOS**.
   under the current folder instead, showing each file's first matching line;
   binary files, files over 32 MB and `.git`/`node_modules`/`target` are
   skipped. Lowercase text ignores case.
+  The index is saved, so search works right after start; on Windows only the
+  folders that changed since then are read again.
 - **Frecency jump** (`z` or `Ctrl+P`): jump to folders ranked by how often
   and how recently you visit them.
 - **Timeline** (`Shift+T`): recently changed files from all indexed folders,

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, select};
+use ferrite_core::change_journal::{self, Mark};
 use ferrite_core::jobs::CancelToken;
 use ferrite_core::size_tree::Node;
 use notify::{RecursiveMode, Watcher};
@@ -114,7 +115,17 @@ pub enum Response {
 
 enum Internal {
     Crawled(Vec<Record>),
-    CrawlDone,
+    /// The crawl finished; where the journals stood when it began.
+    CrawlDone(Vec<Mark>),
+    /// What is now in each folder that changed since the index was saved
+    /// (`None` for a folder that can't be read), and the journals' new
+    /// positions.
+    CaughtUp {
+        folders: Vec<(PathBuf, Option<Vec<Record>>)>,
+        marks: Vec<Mark>,
+    },
+    /// The journals can't tell what changed: crawl again.
+    CantCatchUp,
     /// A size job listed its folder: files with sizes, folders to walk.
     Listed {
         job: u64,
@@ -128,6 +139,12 @@ enum Internal {
         size: u64,
     },
 }
+
+/// The saved index is written at most this often, to spare SSDs.
+const SAVE_INTERVAL: Duration = Duration::from_secs(600);
+/// Journal positions are noted this long before a save, so changes whose
+/// events were still on their way are read again next time.
+const SAVE_DELAY: Duration = Duration::from_secs(5);
 
 /// Most walked folder totals kept to show at once next time.
 const MAX_CACHED_WALKS: usize = 20_000;
@@ -203,6 +220,9 @@ impl IndexHandle {
                 latest_tree: Arc::clone(&latest_tree),
                 stop: stop.clone(),
                 crawled: false,
+                building: None,
+                missed: BTreeSet::new(),
+                saves: Saves::default(),
                 internal: None,
                 size_job: None,
                 next_job: 0,
@@ -369,8 +389,10 @@ const MAX_RESTARTS: u32 = 5;
 /// panics, so one bug doesn't leave search dead for the whole session.
 fn supervise(make: impl Fn() -> Service, requests: &Receiver<Request>, stop: &CancelToken) {
     for attempt in 0..=MAX_RESTARTS {
-        let service = make();
+        let mut service = make();
         if attempt > 0 {
+            // The saved index may be what went wrong.
+            service.saves.skip_loading = true;
             service.send(Response::Progress {
                 records: 0,
                 done: false,
@@ -390,6 +412,17 @@ fn supervise(make: impl Fn() -> Service, requests: &Receiver<Request>, stop: &Ca
     log::error!("the index failed {MAX_RESTARTS} times in a row; search is off until restart");
 }
 
+/// When the index is saved.
+#[derive(Default)]
+struct Saves {
+    skip_loading: bool,
+    /// Something changed since the last save.
+    dirty: bool,
+    last: Option<Instant>,
+    /// Positions for the save about to happen, and since when.
+    noted: Option<(Instant, Vec<Mark>)>,
+}
+
 struct Service {
     index: Index,
     options: CrawlOptions,
@@ -401,6 +434,11 @@ struct Service {
     latest_tree: Arc<AtomicU64>,
     stop: CancelToken,
     crawled: bool,
+    /// The index of a crawl running while `index` keeps answering.
+    building: Option<Index>,
+    /// Paths that changed since that crawl began.
+    missed: BTreeSet<PathBuf>,
+    saves: Saves,
     /// Where size jobs report (set when the service runs).
     internal: Option<Sender<Internal>>,
     size_job: Option<SizeJob>,
@@ -416,8 +454,7 @@ struct Service {
 impl Service {
     fn run(mut self, requests: &Receiver<Request>) {
         let (internal_tx, internal) = crossbeam_channel::unbounded();
-        self.internal = Some(internal_tx.clone());
-        self.start_crawl(internal_tx);
+        self.internal = Some(internal_tx);
 
         let (fs_tx, fs_events) = crossbeam_channel::unbounded::<notify::Result<notify::Event>>();
         let (size_tx, size_events) = crossbeam_channel::unbounded();
@@ -440,6 +477,9 @@ impl Service {
             }
         };
 
+        // Watching already, so nothing is missed in between.
+        self.begin();
+
         let mut changed: BTreeSet<PathBuf> = BTreeSet::new();
         let mut rescan = false;
         let mut flush_at: Option<Instant> = None;
@@ -455,13 +495,16 @@ impl Service {
                 },
                 recv(internal) -> m => match m {
                     Ok(Internal::Crawled(records)) => {
-                        self.index.extend(records);
-                        self.send(Response::Progress { records: self.index.len(), done: false });
+                        if let Some(building) = &mut self.building {
+                            building.extend(records);
+                        } else {
+                            self.index.extend(records);
+                            self.send(Response::Progress { records: self.index.len(), done: false });
+                        }
                     }
-                    Ok(Internal::CrawlDone) => {
-                        self.crawled = true;
-                        self.send(Response::Progress { records: self.index.len(), done: true });
-                    }
+                    Ok(Internal::CrawlDone(marks)) => self.crawl_done(marks),
+                    Ok(Internal::CaughtUp { folders, marks }) => self.caught_up(folders, marks),
+                    Ok(Internal::CantCatchUp) => self.rebuild(),
                     Ok(Internal::Listed { job, files, walk }) => self.listed(job, files, walk),
                     Ok(Internal::Walked { job, name, size }) => self.walked(job, name, size),
                     Err(_) => {}
@@ -487,27 +530,199 @@ impl Service {
             self.rewalk_if_due();
             if flush_at.is_some_and(|t| Instant::now() >= t) && self.crawled {
                 flush_at = None;
-                if std::mem::take(&mut rescan) {
-                    changed.clear();
-                    self.index.clear();
-                    self.crawled = false;
-                    let (tx, rx) = crossbeam_channel::unbounded();
-                    self.start_crawl(tx);
-                    // Swap in the new crawl's channel by draining it here.
-                    for m in rx {
-                        if let Internal::Crawled(records) = m {
-                            self.index.extend(records);
-                        }
-                    }
-                    self.crawled = true;
-                } else {
-                    self.apply_changes(std::mem::take(&mut changed));
+                if rescan && self.building.is_none() {
+                    rescan = false;
+                    self.rebuild();
+                } else if rescan {
+                    // Events were lost during a crawl: crawl again after it.
+                    flush_at = Some(Instant::now() + DEBOUNCE);
                 }
+                self.apply_changes(std::mem::take(&mut changed));
+            }
+            if changed.is_empty() {
+                self.save_if_due();
             }
         }
     }
 
-    fn start_crawl(&self, tx: Sender<Internal>) {
+    /// Starts from the saved index when there is one, else with a crawl.
+    fn begin(&mut self) {
+        let start = Instant::now();
+        let saved = self
+            .options
+            .cache
+            .as_deref()
+            .filter(|_| !self.saves.skip_loading)
+            .and_then(|file| crate::save::load(file, &self.options));
+        let Some((index, marks)) = saved else {
+            self.start_crawl();
+            return;
+        };
+        log::info!(
+            "loaded {} saved records in {:?}",
+            index.len(),
+            start.elapsed()
+        );
+        self.index = index;
+        self.crawled = true;
+        self.send(Response::Progress {
+            records: self.index.len(),
+            done: true,
+        });
+        self.catch_up(marks);
+    }
+
+    /// Lists the folders that changed while Ferrite was not running, on a
+    /// helper thread.
+    fn catch_up(&self, marks: Vec<Mark>) {
+        let Some(tx) = self.internal.clone() else {
+            return;
+        };
+        let options = self.options.clone();
+        let stop = self.stop.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-catch-up".into())
+            .spawn(move || {
+                ferrite_core::priority::lower_current_thread();
+                let _ = tx.send(changes_since(&marks, &options, &stop));
+            });
+        if let Err(err) = spawned {
+            log::warn!("could not catch up with changes: {err}");
+        }
+    }
+
+    /// Compares the changed folders' listings with the index.
+    fn caught_up(&mut self, folders: Vec<(PathBuf, Option<Vec<Record>>)>, marks: Vec<Mark>) {
+        let listed = folders.len();
+        let ids: Vec<Option<u32>> = {
+            let paths: Vec<&Path> = folders.iter().map(|(dir, _)| dir.as_path()).collect();
+            self.index.find_all(&paths)
+        };
+        let children = self
+            .index
+            .children(&ids.iter().flatten().copied().collect());
+        let mut gone = Vec::new();
+        let mut fresh = Vec::new();
+        let mut new_folders = BTreeSet::new();
+        for ((dir, records), id) in folders.into_iter().zip(ids) {
+            // An unknown folder is new; its parent changed too.
+            let Some(id) = id else { continue };
+            let Some(records) = records else {
+                if !dir.exists() {
+                    gone.push(dir);
+                }
+                continue;
+            };
+            let known = children.get(&id).map_or(&[][..], Vec::as_slice);
+            let mut before: HashMap<&str, bool> = known
+                .iter()
+                .map(|&c| (self.index.name(c), self.index.is_dir(c)))
+                .collect();
+            for r in records {
+                let was_dir = before.remove(r.name());
+                if r.is_dir && was_dir != Some(true) {
+                    if was_dir.is_some() {
+                        gone.push(r.path_buf()); // it was a file
+                    }
+                    new_folders.insert(r.path_buf());
+                } else {
+                    fresh.push(r);
+                }
+            }
+            gone.extend(before.keys().map(|name| dir.join(name)));
+        }
+        log::info!(
+            "caught up: {listed} folders changed, {} entries gone, {} new folders",
+            gone.len(),
+            new_folders.len()
+        );
+        self.index.update(&gone, fresh);
+        self.apply_changes(new_folders);
+        self.send(Response::Progress {
+            records: self.index.len(),
+            done: true,
+        });
+        self.saves.dirty = true;
+        self.saves.noted = Some((Instant::now(), marks));
+        // Not again soon if the file is recent.
+        let age = self
+            .options
+            .cache
+            .as_deref()
+            .and_then(|f| f.metadata().ok()?.modified().ok()?.elapsed().ok())
+            .unwrap_or(SAVE_INTERVAL);
+        self.saves.last = Instant::now().checked_sub(age);
+    }
+
+    /// Crawls into a new index while the current one keeps answering.
+    fn rebuild(&mut self) {
+        if self.building.is_none() {
+            self.building = Some(Index::default());
+            self.missed.clear();
+            self.start_crawl();
+        }
+    }
+
+    fn crawl_done(&mut self, marks: Vec<Mark>) {
+        if let Some(built) = self.building.take() {
+            self.index = built;
+        }
+        self.index.finish();
+        self.crawled = true;
+        let missed = std::mem::take(&mut self.missed);
+        self.apply_changes(missed);
+        self.send(Response::Progress {
+            records: self.index.len(),
+            done: true,
+        });
+        self.save(marks);
+    }
+
+    fn save_if_due(&mut self) {
+        let due = self.options.cache.is_some()
+            && self.saves.dirty
+            && self.crawled
+            && self.building.is_none()
+            && self.saves.last.is_none_or(|t| t.elapsed() >= SAVE_INTERVAL);
+        if !due {
+            return;
+        }
+        match &self.saves.noted {
+            None => self.saves.noted = Some((Instant::now(), marks_for(&self.options))),
+            Some((since, _)) if since.elapsed() < SAVE_DELAY => {}
+            Some(_) => {
+                let marks = self.saves.noted.take().map(|n| n.1).unwrap_or_default();
+                self.save(marks);
+            }
+        }
+    }
+
+    /// Writes a copy of the index on a helper thread.
+    fn save(&mut self, marks: Vec<Mark>) {
+        let Some(file) = self.options.cache.clone() else {
+            return;
+        };
+        self.saves.dirty = false;
+        self.saves.noted = None;
+        self.saves.last = Some(Instant::now());
+        let (index, options) = (self.index.clone(), self.options.clone());
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-save-index".into())
+            .spawn(move || {
+                ferrite_core::priority::lower_current_thread();
+                if let Err(err) = crate::save::save(&file, &options, &index, &marks) {
+                    log::warn!("could not save the index: {err}");
+                }
+            });
+        if let Err(err) = spawned {
+            log::warn!("could not save the index: {err}");
+        }
+    }
+
+    fn start_crawl(&self) {
+        let Some(tx) = self.internal.clone() else {
+            return;
+        };
         let options = self.options.clone();
         let stop = self.stop.clone();
         let waker = Arc::clone(&self.waker);
@@ -515,13 +730,14 @@ impl Service {
             .name("ferrite-crawl".into())
             .spawn(move || {
                 ferrite_core::priority::lower_current_thread();
+                let marks = marks_for(&options);
                 for root in &options.roots {
                     crawl::crawl(root, &options, &stop, |batch| {
                         let _ = tx.send(Internal::Crawled(batch));
                         waker();
                     });
                 }
-                let _ = tx.send(Internal::CrawlDone);
+                let _ = tx.send(Internal::CrawlDone(marks));
             });
         if let Err(err) = spawned {
             log::warn!("could not start crawling: {err}");
@@ -534,18 +750,24 @@ impl Service {
         if changed.is_empty() {
             return;
         }
+        if self.building.is_some() {
+            self.missed.extend(changed.iter().cloned());
+        }
+        self.saves.dirty = true;
         let mut gone = Vec::new();
         let mut fresh = Vec::new();
         // Sorted, so a new folder comes before its contents, which its
         // crawl already covers.
         let mut crawled: Vec<&Path> = Vec::new();
-        for path in &changed {
+        let paths: Vec<&Path> = changed.iter().map(PathBuf::as_path).collect();
+        let ids = self.index.find_all(&paths);
+        for (path, id) in changed.iter().zip(ids) {
             if crawled.iter().any(|dir| path.starts_with(dir)) {
                 continue;
             }
             match crawl::record_for(path) {
                 None => gone.push(path.clone()),
-                Some(record) if record.is_dir && !self.contains(path) => {
+                Some(record) if record.is_dir && !id.is_some_and(|id| self.index.is_dir(id)) => {
                     // A new (or moved-in) folder: index everything in it.
                     gone.push(path.clone());
                     crawled.push(path);
@@ -559,11 +781,6 @@ impl Service {
             records: self.index.len(),
             done: true,
         });
-    }
-
-    fn contains(&self, path: &Path) -> bool {
-        let text = path.to_string_lossy();
-        self.index.records().iter().any(|r| *r.path == *text)
     }
 
     fn answer(&mut self, request: Request) {
@@ -597,7 +814,7 @@ impl Service {
                         } else {
                             self.index.match_indices(&query, h.id)
                         };
-                        self.index.get(h.id).map(|r| found(r, matched))
+                        self.index.get(h.id).map(|r| found(&r, matched))
                     })
                     .collect();
                 let elapsed = start.elapsed();
@@ -619,7 +836,7 @@ impl Service {
                     .index
                     .recent_files(since, limit)
                     .into_iter()
-                    .filter_map(|i| self.index.get(i).map(|r| found(r, Vec::new())))
+                    .filter_map(|i| self.index.get(i).map(|r| found(&r, Vec::new())))
                     .collect();
                 self.send(Response::Recent { id, files });
             }
@@ -628,7 +845,7 @@ impl Service {
             Request::Types { id, dir } => {
                 let covered = !self.options.is_skipped(&dir.join("x"));
                 let types = if covered {
-                    sizes::by_extension(&dir, self.index.records())
+                    sizes::by_extension(&dir, &self.index)
                 } else {
                     Vec::new()
                 };
@@ -663,11 +880,7 @@ impl Service {
         }
         let start = Instant::now();
         let covered = !self.options.is_skipped(&dir.join("x"));
-        let files = if covered {
-            sizes::files_under(&dir, self.index.records())
-        } else {
-            Vec::new()
-        };
+        let known = covered.then(|| sizes::subtree(&dir, &self.index));
         let options = self.options.clone();
         let latest = Arc::clone(&self.latest_tree);
         let stop = self.stop.clone();
@@ -678,10 +891,8 @@ impl Service {
                 ferrite_core::priority::lower_current_thread();
                 let cancelled = || latest.load(Ordering::Relaxed) != id || stop.is_cancelled();
                 let mut walked = !covered;
-                let tree = if covered {
-                    let files = files.iter().map(|(path, size)| (&**path, *size)).collect();
-                    let known = Node::from_files("", files);
-                    let mut children = known.children;
+                let tree = if let Some(known) = known {
+                    let mut children = known.into_nodes();
                     for name in sizes::list_children(&dir).1 {
                         let path = dir.join(&name);
                         if !options.is_skipped(&path.join("x")) {
@@ -730,7 +941,7 @@ impl Service {
                 .index
                 .largest(&dir, &query, now_secs(), limit)
                 .into_iter()
-                .filter_map(|i| self.index.get(i).map(|r| found(r, Vec::new())))
+                .filter_map(|i| self.index.get(i).map(|r| found(&r, Vec::new())))
                 .collect();
             let elapsed = start.elapsed();
             self.send(Response::Largest {
@@ -800,7 +1011,7 @@ impl Service {
         }
         let covered = !self.options.is_skipped(&dir.join("x"));
         let known = if covered {
-            sizes::aggregate(&dir, self.index.records())
+            sizes::aggregate(&dir, &self.index)
         } else {
             DirSizes {
                 dir: dir.clone(),
@@ -1025,6 +1236,55 @@ impl Service {
     }
 }
 
+/// The journal position of every root's drive. Nothing if any root has none
+/// (then the next start has to crawl) or the index is not saved.
+fn marks_for(options: &CrawlOptions) -> Vec<Mark> {
+    let mut marks: Vec<Mark> = Vec::new();
+    if options.cache.is_none() {
+        return marks;
+    }
+    for root in &options.roots {
+        let Some(mark) = change_journal::mark(root) else {
+            return Vec::new();
+        };
+        if !marks.iter().any(|m| m.drive == mark.drive) {
+            marks.push(mark);
+        }
+    }
+    marks
+}
+
+/// Lists every indexed folder that changed since `marks`.
+fn changes_since(marks: &[Mark], options: &CrawlOptions, stop: &CancelToken) -> Internal {
+    use rayon::prelude::*;
+    let now = marks_for(options);
+    if marks.is_empty() || now.len() != marks.len() {
+        return Internal::CantCatchUp;
+    }
+    let mut changed = Vec::new();
+    for mark in marks {
+        match change_journal::changed_folders(mark) {
+            Some(folders) => changed.extend(folders),
+            None => return Internal::CantCatchUp,
+        }
+    }
+    changed.retain(|dir| !options.is_skipped(&dir.join("x")));
+    let folders = crate::pool::background().install(|| {
+        changed
+            .into_par_iter()
+            .filter(|_| !stop.is_cancelled())
+            .map(|dir| {
+                let records = crawl::list(&dir);
+                (dir, records)
+            })
+            .collect()
+    });
+    Internal::CaughtUp {
+        folders,
+        marks: now,
+    }
+}
+
 fn found(r: &Record, matched: Vec<u32>) -> Found {
     Found {
         path: r.path_buf(),
@@ -1189,6 +1449,67 @@ mod tests {
             if let Some(Response::Sizes { .. }) = handle.recv_timeout(Duration::from_millis(100)) {
                 panic!("a released folder was measured again");
             }
+        }
+    }
+
+    #[test]
+    fn a_saved_index_answers_at_once_and_catches_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = root.to_string_lossy();
+        let root = PathBuf::from(root.strip_prefix(r"\\?\").unwrap_or(&root)).join("home");
+        fs::create_dir_all(root.join("docs/old")).unwrap();
+        fs::write(root.join("docs/report.pdf"), "pdf").unwrap();
+        fs::write(root.join("docs/old/letter.txt"), "x").unwrap();
+        fs::write(root.join("swap"), "a file at first").unwrap();
+        let file = tmp.path().join("index.bin");
+        let start = || {
+            let options = CrawlOptions::new(vec![root.clone()]).cached_in(Some(file.clone()));
+            let handle = IndexHandle::start(options, || {});
+            wait_for(&handle, |r| {
+                matches!(r, Response::Progress { done: true, .. })
+            });
+            handle
+        };
+        let mut first = start();
+        assert_eq!(search(&mut first, "report"), ["report.pdf"]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !file.exists() {
+            assert!(Instant::now() < deadline, "not saved");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(first);
+        std::thread::sleep(Duration::from_millis(300)); // its watcher ends
+
+        // Changes nobody watches.
+        fs::write(root.join("docs/budget.xlsx"), "x").unwrap();
+        fs::create_dir_all(root.join("new/inner")).unwrap();
+        fs::write(root.join("new/inner/deep-note.md"), "x").unwrap();
+        fs::remove_dir_all(root.join("docs/old")).unwrap();
+        fs::remove_file(root.join("swap")).unwrap();
+        fs::create_dir(root.join("swap")).unwrap();
+        fs::write(root.join("swap/within.txt"), "x").unwrap();
+
+        let mut second = start();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let budget = search(&mut second, "budget");
+            let deep = search(&mut second, "deep-note");
+            let letter = search(&mut second, "letter");
+            assert_eq!(search(&mut second, "report"), ["report.pdf"]);
+            let within = search(&mut second, "within");
+            if budget == ["budget.xlsx"]
+                && deep == ["deep-note.md"]
+                && letter.is_empty()
+                && within == ["within.txt"]
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{budget:?} {deep:?} {letter:?} {within:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

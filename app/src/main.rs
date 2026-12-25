@@ -65,15 +65,21 @@ fn main() -> eframe::Result {
                 setup_config(&mut app, dir, &cc.egui_ctx);
             }
             let waker = move || waker.request_repaint();
+            // Kept apart from the real one when testing with another config.
+            let index_file = debug_env("CONFIG_DIR")
+                .or_else(config::data_dir)
+                .map(|d| d.join("index.bin"));
             match debug_env("INDEX_ROOT") {
-                Some(root) => {
-                    app.set_index(IndexHandle::start(CrawlOptions::new(vec![root]), waker))
-                }
+                Some(root) => app.set_index(IndexHandle::start(
+                    CrawlOptions::new(vec![root]).cached_in(index_file),
+                    waker,
+                )),
                 None => {
                     let waker = std::sync::Arc::new(waker);
                     app.set_index_roots(settings.roots_or(&fallback), fallback, move |roots| {
                         let waker = std::sync::Arc::clone(&waker);
-                        IndexHandle::start(CrawlOptions::new(roots), move || waker())
+                        let options = CrawlOptions::new(roots).cached_in(index_file.clone());
+                        IndexHandle::start(options, move || waker())
                     });
                 }
             }

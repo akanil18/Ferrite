@@ -16,6 +16,8 @@ pub struct CrawlOptions {
     pub roots: Vec<PathBuf>,
     /// Folder names never entered (still indexed themselves).
     pub skip: Vec<String>,
+    /// Where the index is saved between runs, if it is.
+    pub cache: Option<PathBuf>,
 }
 
 /// Folders that are huge, churn constantly or are never searched for.
@@ -36,7 +38,14 @@ impl CrawlOptions {
         Self {
             roots,
             skip: DEFAULT_SKIP.iter().map(|s| (*s).to_owned()).collect(),
+            cache: None,
         }
+    }
+
+    /// Saves the index in `file` and starts from it next time.
+    pub fn cached_in(mut self, file: Option<PathBuf>) -> Self {
+        self.cache = file;
+        self
     }
 
     /// Whether `path` is inside a skipped folder (below a root).
@@ -73,6 +82,22 @@ pub fn record_for(path: &Path) -> Option<Record> {
         mtime_secs(&meta),
         is_dir,
     ))
+}
+
+/// Records for what is directly in `folder`; `None` if it can't be read.
+pub fn list(folder: &Path) -> Option<Vec<Record>> {
+    let entries = std::fs::read_dir(folder).ok()?.flatten();
+    Some(
+        entries
+            .filter_map(|e| {
+                // Comes with the listing on Windows, so no call per file.
+                let meta = e.metadata().ok()?;
+                let is_dir = meta.is_dir();
+                let size = if is_dir { 0 } else { meta.len() };
+                Some(Record::new(&e.path(), size, mtime_secs(&meta), is_dir))
+            })
+            .collect(),
+    )
 }
 
 /// Walks `root` (including it) and calls `batch` with records in groups.

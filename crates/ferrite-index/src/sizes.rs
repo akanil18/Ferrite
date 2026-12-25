@@ -2,7 +2,7 @@
 //! index (or by walking folders the index does not cover).
 
 use std::collections::HashMap;
-use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ferrite_core::size_tree::Node;
 use rayon::prelude::*;
 
-use crate::index::Record;
+use crate::index::{Index, NONE};
 
 /// Sizes of the direct children of `dir`, in bytes (folders hold the sum of
 /// every file below them).
@@ -54,53 +54,49 @@ impl DirSizes {
     }
 }
 
-/// Sums file sizes in `records` by the child of `dir` they are under.
-pub fn aggregate(dir: &Path, records: &[Record]) -> DirSizes {
-    let mut prefix = dir.to_string_lossy().into_owned();
-    if !prefix.ends_with(['/', '\\']) {
-        prefix.push(MAIN_SEPARATOR);
-    }
-    type Acc = (HashMap<String, u64>, HashMap<String, u64>);
-    let (children, items) = records
-        .par_chunks(16 * 1024)
-        .fold(Acc::default, |(mut sizes, mut items): Acc, chunk| {
-            for r in chunk {
-                let Some(rest) = r.path.strip_prefix(prefix.as_str()) else {
-                    continue;
-                };
-                let (child, inside) = match rest.find(['/', '\\']) {
-                    Some(i) => (&rest[..i], !rest[i + 1..].is_empty()),
-                    None => (rest, false),
-                };
-                if child.is_empty() {
-                    continue;
-                }
-                let slot = sizes.entry(child.to_owned()).or_default();
-                if !r.is_dir {
-                    *slot += r.size;
-                }
-                if inside {
-                    *items.entry(child.to_owned()).or_default() += 1;
-                } else if r.is_dir {
-                    items.entry(child.to_owned()).or_default();
-                }
-            }
-            (sizes, items)
-        })
-        .reduce(Acc::default, |(mut a, mut ai), (b, bi)| {
-            for (k, v) in b {
-                *a.entry(k).or_default() += v;
-            }
-            for (k, v) in bi {
-                *ai.entry(k).or_default() += v;
-            }
-            (a, ai)
-        });
-    DirSizes {
+/// Sums file sizes by the child of `dir` they are under.
+pub fn aggregate(dir: &Path, index: &Index) -> DirSizes {
+    let mut out = DirSizes {
         dir: dir.to_path_buf(),
-        children,
-        items,
         ..DirSizes::default()
+    };
+    let Some(top) = index.branches(dir) else {
+        return out;
+    };
+    // Bytes and items per child, by the child's entry.
+    let mut totals: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut last = (NONE, (0, 0));
+    for (id, &child) in top.iter().enumerate() {
+        if child == NONE {
+            continue;
+        }
+        // Neighbors are mostly in the same child: add up runs.
+        if last.0 != child {
+            add(&mut totals, last);
+            last = (child, (0, 0));
+        }
+        let id = id as u32;
+        if !index.is_dir(id) {
+            last.1.0 += index.size(id);
+        }
+        last.1.1 += u64::from(id != child);
+    }
+    add(&mut totals, last);
+    for (child, (bytes, items)) in totals {
+        let name = index.name(child);
+        if index.is_dir(child) {
+            out.items.insert(name.to_owned(), items);
+        }
+        out.children.insert(name.to_owned(), bytes);
+    }
+    out
+}
+
+fn add(totals: &mut HashMap<u32, (u64, u64)>, (child, (bytes, items)): (u32, (u64, u64))) {
+    if child != NONE {
+        let slot = totals.entry(child).or_default();
+        slot.0 += bytes;
+        slot.1 += items;
     }
 }
 
@@ -115,22 +111,20 @@ pub struct TypeTotal {
 }
 
 /// Totals per extension of every file under `dir` (any depth), biggest
-/// first. One parallel pass over the records.
-pub fn by_extension(dir: &Path, records: &[Record]) -> Vec<TypeTotal> {
-    let dir = dir.to_string_lossy();
-    let map = records
-        .par_chunks(16 * 1024)
+/// first. One parallel pass over the index.
+pub fn by_extension(dir: &Path, index: &Index) -> Vec<TypeTotal> {
+    let Some(top) = index.branches(dir) else {
+        return Vec::new();
+    };
+    let map = (0..index.len() as u32)
+        .into_par_iter()
+        .filter(|&id| top[id as usize] != NONE && !index.is_dir(id))
         .fold(
             HashMap::new,
-            |mut acc: HashMap<String, (u64, usize)>, chunk| {
-                for r in chunk {
-                    if r.is_dir || !crate::index::is_under(&r.path, &dir) {
-                        continue;
-                    }
-                    let slot = acc.entry(extension(r.name())).or_default();
-                    slot.0 += r.size;
-                    slot.1 += 1;
-                }
+            |mut acc: HashMap<String, (u64, usize)>, id| {
+                let slot = acc.entry(extension(index.name(id))).or_default();
+                slot.0 += index.size(id);
+                slot.1 += 1;
                 acc
             },
         )
@@ -305,15 +299,54 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// The files under `dir` (any depth) as paths relative to it, with sizes.
-pub fn files_under(dir: &Path, records: &[Record]) -> Vec<(Box<str>, u64)> {
-    let dir = dir.to_string_lossy();
-    let start = dir.trim_end_matches(['/', '\\']).len() + 1;
-    records
-        .par_iter()
-        .filter(|r| !r.is_dir && crate::index::is_under(&r.path, &dir))
-        .map(|r| (r.path[start..].into(), r.size))
-        .collect()
+/// Everything the index has under `dir`, copied out so a size tree can be
+/// built elsewhere: parents before their contents.
+pub struct Subtree(Vec<SubtreeEntry>);
+
+struct SubtreeEntry {
+    id: u32,
+    parent: u32,
+    name: Box<str>,
+    size: u64,
+    is_dir: bool,
+}
+
+pub fn subtree(dir: &Path, index: &Index) -> Subtree {
+    let Some(top) = index.branches(dir) else {
+        return Subtree(Vec::new());
+    };
+    let entries = (0..index.len() as u32)
+        .into_par_iter()
+        .filter(|&id| top[id as usize] != NONE)
+        .map(|id| SubtreeEntry {
+            id,
+            parent: index.parent[id as usize],
+            name: index.name(id).into(),
+            size: index.size(id),
+            is_dir: index.is_dir(id),
+        })
+        .collect();
+    Subtree(entries)
+}
+
+impl Subtree {
+    /// The nodes directly in the folder.
+    pub fn into_nodes(mut self) -> Vec<Node> {
+        // Backwards, so a folder's contents are complete before it is.
+        let mut inside: HashMap<u32, Vec<Node>> = HashMap::new();
+        let mut last = NONE;
+        while let Some(e) = self.0.pop() {
+            let node = if e.is_dir {
+                Node::folder(&e.name, inside.remove(&e.id).unwrap_or_default())
+            } else {
+                Node::file(&e.name, e.size)
+            };
+            inside.entry(e.parent).or_default().push(node);
+            last = e.parent;
+        }
+        // The first entry is directly in the folder.
+        inside.remove(&last).unwrap_or_default()
+    }
 }
 
 /// One folder found by [`walk_tree`]. Ids grow downwards: a folder's is
@@ -415,6 +448,14 @@ pub fn list_children(dir: &Path) -> (Vec<(String, u64)>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::Record;
+    use std::path::MAIN_SEPARATOR;
+
+    fn index(records: impl IntoIterator<Item = Record>) -> Index {
+        let mut index = Index::default();
+        index.extend(records);
+        index
+    }
 
     fn rec(path: &str, size: u64, is_dir: bool) -> Record {
         Record::new(Path::new(path), size, 0, is_dir)
@@ -425,6 +466,7 @@ mod tests {
         let sep = MAIN_SEPARATOR;
         let p = |s: &str| s.replace('/', &sep.to_string());
         let records = vec![
+            rec(&p("/r"), 0, true),
             rec(&p("/r/a"), 0, true),
             rec(&p("/r/a/x.bin"), 100, false),
             rec(&p("/r/a/deep/y.bin"), 50, false),
@@ -433,13 +475,13 @@ mod tests {
             rec(&p("/rr/other.txt"), 999, false),
             rec(&p("/elsewhere/z"), 1, false),
         ];
-        let sizes = aggregate(Path::new(&p("/r")), &records);
+        let sizes = aggregate(Path::new(&p("/r")), &index(records));
         assert_eq!(sizes.get("a"), Some(150));
         assert_eq!(sizes.get("b.txt"), Some(7));
         assert_eq!(sizes.get("empty"), Some(0));
         assert_eq!(sizes.get("other.txt"), None, "/rr is not under /r");
         assert_eq!(sizes.total(), 157);
-        assert_eq!(sizes.items_in("a"), Some(2));
+        assert_eq!(sizes.items_in("a"), Some(3));
         assert_eq!(sizes.items_in("empty"), Some(0));
         assert_eq!(sizes.items_in("b.txt"), None, "files hold no items");
         assert_eq!(
@@ -467,7 +509,10 @@ mod tests {
             std::fs::create_dir_all(tmp.path().join(d)).unwrap();
         }
         let files = [("a/b/c/deep.bin", 900), ("a/d/x", 30), ("top.txt", 5)];
-        let mut records = vec![rec("/elsewhere/z", 1, false)];
+        let mut records = vec![
+            rec("/elsewhere/z", 1, false),
+            Record::new(tmp.path(), 0, 0, true),
+        ];
         for (name, size) in files {
             let path = tmp.path().join(Path::new(name).iter().collect::<PathBuf>());
             std::fs::write(&path, vec![0u8; size]).unwrap();
@@ -477,9 +522,8 @@ mod tests {
         assert_eq!((walked.size, walked.children.len()), (935, 3));
         assert_eq!(&*walked.children[0].children[0].name, "b");
         walked.prune(); // drops the empty folder, which the index list lacks
-        let listed = files_under(tmp.path(), &records);
-        let listed = listed.iter().map(|(p, s)| (&**p, *s)).collect();
-        assert_eq!(Node::from_files("r", listed).children, walked.children);
+        let listed = subtree(tmp.path(), &index(records)).into_nodes();
+        assert_eq!(Node::folder("r", listed).children, walked.children);
         assert_eq!(walk_tree(tmp.path(), "r", &|| true), None);
     }
 
@@ -520,16 +564,16 @@ mod tests {
     fn totals_by_extension_and_category() {
         let rec = |p: &str, size, is_dir| Record::new(Path::new(p), size, 0, is_dir);
         let records = [
+            rec("/r", 0, true),
             rec("/r/a/Movie.MP4", 1000, false),
             rec("/r/a/b/clip.mp4", 500, false),
             rec("/r/notes.txt", 10, false),
             rec("/r/.bashrc", 7, false),
             rec("/r/Makefile", 3, false),
             rec("/r/photo.jpg", 200, false),
-            rec("/r/a", 0, true),
             rec("/other/x.mp4", 9999, false),
         ];
-        let types = by_extension(Path::new("/r"), &records);
+        let types = by_extension(Path::new("/r"), &index(records));
         let keys: Vec<(&str, u64, usize)> = types
             .iter()
             .map(|t| (t.key.as_str(), t.size, t.files))
