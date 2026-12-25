@@ -6,6 +6,7 @@ pub mod config;
 pub mod config_watch;
 pub mod csv;
 pub mod dir_watch;
+pub mod drives;
 pub mod entry;
 pub mod format;
 pub mod frecency;

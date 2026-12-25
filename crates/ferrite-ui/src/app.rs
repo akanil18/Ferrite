@@ -15,6 +15,7 @@ use crate::checksum_view::{self, ChecksumView};
 use crate::chrome::{self, Mode, Shell};
 use crate::conflict_view::{self, ConflictView};
 use crate::disk_map;
+use crate::drives_view::{self, DrivesView};
 use crate::explorer::view::{self, ColumnWidths, DropZone};
 use crate::explorer::{ColumnRole, ColumnStatus, Explorer, VisibleRow};
 use crate::file_ops::{FileOps, Finished, Request};
@@ -145,6 +146,7 @@ pub struct FerriteApp {
     checksum: Option<ChecksumView>,
     new_menu: Option<NewMenu>,
     preset_picker: Option<Picker<Preset>>,
+    drives: Option<DrivesView>,
     /// The copy/move clash dialog, while `file_ops` has a conflict.
     conflict_view: ConflictView,
     /// Compare panes is on; recomputed when `compared_at` is old.
@@ -264,6 +266,7 @@ impl FerriteApp {
             checksum: None,
             new_menu: None,
             conflict_view: ConflictView::default(),
+            drives: None,
             preset_picker: None,
             compare_panes: false,
             compared_at: f64::NEG_INFINITY,
@@ -794,6 +797,7 @@ impl FerriteApp {
         self.new_menu_ui(&ctx, ui.max_rect());
         self.preset_ui(&ctx, ui.max_rect());
         self.conflict_ui(&ctx, ui.max_rect());
+        self.drives_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
         self.update_compare(ctx.input(|i| i.time));
@@ -1070,6 +1074,7 @@ impl FerriteApp {
             || self.new_menu.is_some()
             || self.preset_picker.is_some()
             || self.file_ops.conflict().is_some()
+            || self.drives.is_some()
         {
             return; // they read their own keys while drawing
         }
@@ -1531,6 +1536,7 @@ impl FerriteApp {
             Action::Timeline => self.open_timeline(),
             Action::LargestFiles => self.open_largest(),
             Action::FindDuplicates => self.open_duplicates(),
+            Action::Drives => self.drives = Some(DrivesView::default()),
             Action::KeepThisCopy | Action::KeepOldestCopies | Action::KeepNewestCopies => {
                 self.toasts
                     .info("Find duplicate files first (Shift+U), then pick what to keep");
@@ -2959,6 +2965,28 @@ impl FerriteApp {
             .collect()
     }
 
+    fn drives_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some(view) = &mut self.drives else {
+            return;
+        };
+        match view.ui(ctx, screen) {
+            drives_view::Outcome::Open => {}
+            drives_view::Outcome::Close => self.drives = None,
+            drives_view::Outcome::Browse(root) => {
+                self.drives = None;
+                self.close_timeline();
+                self.disk_map_active = false;
+                self.explorer.navigate_to(root, None);
+            }
+            drives_view::Outcome::Analyze(root) => {
+                self.drives = None;
+                self.close_timeline();
+                self.explorer.navigate_to(root, None);
+                self.disk_map_active = true;
+            }
+        }
+    }
+
     /// Asks what to do with names a copy or move would clash with.
     fn conflict_ui(&mut self, ctx: &Context, screen: Rect) {
         let Some(conflict) = self.file_ops.conflict() else {
@@ -3973,6 +4001,24 @@ mod tests {
         assert!(tmp.path().join("alpha/photo copy.jpg").exists());
         app.dispatch(Action::FindDuplicates);
         assert!(!app.timeline_active, "the same key closes it");
+    }
+
+    #[test]
+    fn drives_popup_lists_drives_and_opens_one() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::Drives);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.drives.as_ref().unwrap().loaded {
+            assert!(std::time::Instant::now() < deadline);
+            frames(&mut app, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let root = app.drives.as_ref().unwrap().selected().unwrap().root.clone();
+        key_frame(&mut app, egui::Key::A);
+        assert!(app.drives.is_none());
+        assert!(app.disk_map_active);
+        assert_eq!(app.explorer.current.dir.as_deref(), Some(root.as_path()));
     }
 
     #[test]

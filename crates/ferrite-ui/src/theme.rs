@@ -291,6 +291,16 @@ pub fn disk_block(share: f32) -> Color32 {
         SIZE_BAR_OPACITY + (SIZE_BAR_DISK_OPACITY - SIZE_BAR_OPACITY) * t,
     )
 }
+/// Used-space bar of a drive: ember, rust red when over 90% full.
+pub fn drive_fill(fill: f32) -> Color32 {
+    if fill > 0.9 { selection() } else { ember() }
+}
+
+/// The empty track behind a drive's used-space bar.
+pub fn drive_track() -> Color32 {
+    with_opacity(text(), 0.08)
+}
+
 /// Color of the `i`th file type in the disk map's type list (dim after
 /// the palette runs out).
 pub fn type_color(i: usize) -> Color32 {
