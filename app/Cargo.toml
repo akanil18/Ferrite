@@ -20,5 +20,8 @@ ferrite-plugins.workspace = true
 serde.workspace = true
 toml.workspace = true
 
+[build-dependencies]
+embed-manifest = "1.5"
+
 [lints]
 workspace = true

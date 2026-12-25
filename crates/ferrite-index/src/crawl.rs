@@ -124,7 +124,7 @@ pub fn crawl(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
@@ -151,5 +151,41 @@ mod tests {
         assert!(options.is_skipped(&tmp.path().join("node_modules/pkg/x.js")));
         assert!(!options.is_skipped(&tmp.path().join("node_modules")));
         assert!(!options.is_skipped(&tmp.path().join("src/deep/a.rs")));
+    }
+
+    /// A junction (Windows) or symlink pointing back up the tree.
+    pub(crate) fn make_loop(link: &std::path::Path, target: &std::path::Path) -> bool {
+        #[cfg(windows)]
+        {
+            let fix = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\");
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(fix(link))
+                .arg(fix(target))
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn link_loops_are_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        fs::write(tmp.path().join("a/b/file.txt"), "123").unwrap();
+        assert!(make_loop(&tmp.path().join("a/b/up"), &tmp.path().join("a")));
+        let options = CrawlOptions::new(vec![tmp.path().to_path_buf()]);
+        let mut records = Vec::new();
+        crawl(tmp.path(), &options, &CancelToken::new(), |b| {
+            records.extend(b)
+        });
+        let files = records.iter().filter(|r| r.name() == "file.txt").count();
+        assert_eq!(files, 1, "the loop was followed");
+        assert!(records.iter().any(|r| r.name() == "up"));
     }
 }

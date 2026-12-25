@@ -885,6 +885,23 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry) {
         EntryKind::File => paint_file(painter, rect, theme::file()),
         EntryKind::BrokenLink => paint_file(painter, rect, theme::git_ignored()),
     }
+    if entry.is_symlink {
+        paint_link_badge(painter, rect);
+    }
+}
+
+/// A small arrow in the icon's lower-left corner: a link or junction.
+fn paint_link_badge(painter: &Painter, rect: Rect) {
+    let r = rect.width() * 0.3;
+    let center = pos2(rect.left() + r * 0.6, rect.bottom() - r * 0.6);
+    painter.circle_filled(center, r, theme::panel());
+    let stroke = Stroke::new((r * 0.28).max(1.0), theme::text());
+    let a = r * 0.45;
+    let from = center + vec2(-a, a);
+    let to = center + vec2(a, -a);
+    painter.line_segment([from, to], stroke);
+    painter.line_segment([to, to + vec2(-a * 1.1, 0.0)], stroke);
+    painter.line_segment([to, to + vec2(0.0, a * 1.1)], stroke);
 }
 
 /// Folder: a body with a small tab on top, in the folder color.

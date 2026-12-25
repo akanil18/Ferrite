@@ -150,12 +150,11 @@ pub struct FolderTrash {
 
 impl FolderTrash {
     fn slot(&self, path: &Path) -> PathBuf {
-        let key: String = path
-            .to_string_lossy()
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect();
-        self.dir.join(key)
+        use std::hash::{Hash, Hasher};
+        // A hash keeps slots short, however long the path.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        self.dir.join(format!("{:016x}", hasher.finish()))
     }
 }
 

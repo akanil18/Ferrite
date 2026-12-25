@@ -361,6 +361,18 @@ mod tests {
     }
 
     #[test]
+    fn size_walks_do_not_follow_link_loops() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        std::fs::write(tmp.path().join("a/b/file"), [0u8; 10]).unwrap();
+        assert!(crate::crawl::tests::make_loop(
+            &tmp.path().join("a/b/up"),
+            &tmp.path().join("a")
+        ));
+        assert_eq!(walk_total(tmp.path(), &|| false), Some(10));
+    }
+
+    #[test]
     fn walks_folders_and_lists_children() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("n/deep/deeper")).unwrap();
