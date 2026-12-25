@@ -3,6 +3,7 @@
 pub mod accessibility;
 pub mod archive;
 pub mod bin;
+pub mod change_journal;
 pub mod checksum;
 pub mod cleanup;
 pub mod cloud;
