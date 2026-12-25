@@ -1,4 +1,5 @@
-//! Thumbnails for the grid view. Images are decoded and downscaled in their
+//! Thumbnails for the grid view. Videos and documents get the system's
+//! thumbnail (Windows). Images are decoded and downscaled in their
 //! own lane (never on the UI thread), kept on disk so the next visit is
 //! quick, and held as textures for the cells on screen.
 //!
@@ -16,6 +17,7 @@ use crossbeam_channel::{Receiver, Sender};
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use ferrite_core::jobs::CancelToken;
 use ferrite_core::lanes::Lane;
+use ferrite_core::sys_icon;
 use image::ImageReader;
 
 /// Longest side of a thumbnail, in pixels.
@@ -42,7 +44,7 @@ pub fn is_thumbnailable(name: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "webp" | "tga" | "qoi"
-    )
+    ) || sys_icon::has_system_thumbnail(name)
 }
 
 enum Slot {
@@ -217,7 +219,17 @@ impl Job {
         {
             return Some(image.to_rgba8());
         }
-        let thumb = decode(&self.path, &self.token)?;
+        // Making a thumbnail reads the file, which would download it.
+        if ferrite_core::cloud::is_online_only(&self.path) {
+            return None;
+        }
+        let name = self.path.file_name()?.to_string_lossy();
+        let thumb = if sys_icon::has_system_thumbnail(&name) {
+            let t = sys_icon::thumbnail(&self.path, SIDE)?;
+            image::RgbaImage::from_raw(t.width, t.height, t.rgba)?
+        } else {
+            decode(&self.path, &self.token)?
+        };
         if self.size >= CACHE_MIN_BYTES
             && let Some(file) = &cached
         {
