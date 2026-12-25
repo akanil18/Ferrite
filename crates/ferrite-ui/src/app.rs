@@ -439,6 +439,7 @@ impl FerriteApp {
         let roots = settings.roots_or(&self.fallback_roots);
         self.cleanup_settings = settings.cleanup.clone();
         self.run_commands = settings.path_bar.run_commands;
+        crate::i18n::set_language(&settings.ui.language);
         self.plugin_settings = ferrite_plugins::settings_from_config(text);
         if let Some(host) = &self.plugins {
             host.set_settings(self.plugin_settings.clone());
@@ -4331,10 +4332,10 @@ impl FerriteApp {
         let mut count = match current.filter() {
             Some(_) => format!(
                 "{} of {}",
-                format_count(current.entries.len(), "match", "matches"),
-                format_count(current.total(), "item", "items")
+                crate::i18n::count(current.entries.len(), "match", "match", "matches"),
+                crate::i18n::count(current.total(), "item", "item", "items")
             ),
-            None => format_count(current.entries.len(), "item", "items"),
+            None => crate::i18n::count(current.entries.len(), "item", "item", "items"),
         };
         if current.hidden > 0 {
             count.push_str(&format!(" ({} hidden)", current.hidden));
@@ -4343,7 +4344,7 @@ impl FerriteApp {
             count = format!(
                 "{} of {} selected · {}",
                 group_thousands(chosen),
-                format_count(current.entries.len(), "item", "items"),
+                crate::i18n::count(current.entries.len(), "item", "item", "items"),
                 format_size(chosen_bytes)
             );
         }
@@ -4392,11 +4393,16 @@ impl FerriteApp {
                 ColumnStatus::Ready | ColumnStatus::Unused => {
                     let sort = self.ui_state.sort;
                     if sort.is_default() {
-                        format!("{count}   ·   Ctrl+K commands   f jump   / search")
+                        format!(
+                            "{count}   ·   {}",
+                            crate::i18n::tr("status.hints", "Ctrl+K commands   f jump   / search")
+                        )
                     } else {
                         format!(
-                            "{count}   ·   sort: {}   ·   Ctrl+K commands   / search",
-                            sort.label()
+                            "{count}   ·   {}: {}   ·   {}",
+                            crate::i18n::tr("status.sort", "sort"),
+                            sort.label(),
+                            crate::i18n::tr("status.hints_sorted", "Ctrl+K commands   / search")
                         )
                     }
                 }

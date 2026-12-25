@@ -399,8 +399,13 @@ impl Action {
         }
     }
 
-    /// Title shown in the command palette.
+    /// Title shown in the command palette, in the interface language.
     pub fn title(self) -> &'static str {
+        crate::i18n::action(self.id()).unwrap_or_else(|| self.english_title())
+    }
+
+    /// The English title (the fallback, and `assets/locales/en.toml`).
+    pub fn english_title(self) -> &'static str {
         match self {
             Action::MoveDown => "Move down",
             Action::MoveUp => "Move up",

@@ -17,6 +17,7 @@ Runs on **Windows, Linux and macOS**.
 - [Getting started](#getting-started)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Configuration](#configuration)
+- [Languages](#languages)
 - [Plugins](#plugins)
 - [Architecture](#architecture)
 - [Development](#development)
@@ -342,6 +343,25 @@ roots = ["D:/work", "E:/photos"]  # empty = your home folder
 
 The indexer skips `.git`, `node_modules`, `target`, `AppData` and other noisy
 folders. Folder sizes for skipped folders are still measured on demand.
+
+---
+
+## Languages
+
+Ferrite follows your system language when it has a translation for it, and
+falls back to English otherwise. Bundled today: English, German (`de`) and
+Spanish (`es`). Pick one in `config.toml`; the change applies right away:
+
+```toml
+[ui]
+language = "de"   # or "auto" for the system language
+```
+
+Translations live in `assets/locales/<code>.toml`. To add one, copy
+`en.toml`, translate the values (keep the keys and `{n}` placeholders), and
+add the file to `LANGUAGES` in `crates/ferrite-ui/src/i18n.rs`. Missing keys
+fall back to English, and a test checks that every key and placeholder in a
+translation exists in the English file.
 
 ---
 

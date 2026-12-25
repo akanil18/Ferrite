@@ -25,6 +25,7 @@ pub mod journal;
 pub mod lanes;
 pub mod layout;
 pub mod listing;
+pub mod locale;
 pub mod logging;
 pub mod name_filter;
 pub mod named_trash;

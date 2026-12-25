@@ -120,10 +120,14 @@ impl ContextMenu {
     fn title(&self, entry: Entry) -> &str {
         match entry {
             Entry::Plugin(i) => self.plugins.get(i).map_or("", |(_, t)| t.as_str()),
-            Entry::Action(Action::ToggleTerminal) => "Open terminal here",
-            Entry::Action(Action::Properties) if !self.on_items => "Folder properties",
+            Entry::Action(Action::ToggleTerminal) => {
+                crate::i18n::tr("menu.open_terminal_here", "Open terminal here")
+            }
+            Entry::Action(Action::Properties) if !self.on_items => {
+                crate::i18n::tr("menu.folder_properties", "Folder properties")
+            }
             Entry::Action(action) => action.title(),
-            Entry::More => "Show more options",
+            Entry::More => crate::i18n::tr("menu.show_more_options", "Show more options"),
             Entry::Separator => "",
         }
     }

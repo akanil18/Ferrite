@@ -11,6 +11,7 @@ use ferrite_core::drives::Drive;
 
 use crate::drives_view::DrivesView;
 use crate::explorer::view::DropZone;
+use crate::i18n::tr;
 use crate::{finder, theme};
 
 /// Seconds between drive re-reads.
@@ -90,21 +91,25 @@ impl Sidebar {
                     }
                 };
                 if !places.pinned.is_empty() {
-                    header(ui, "Pinned");
+                    header(ui, tr("sidebar.pinned", "Pinned"));
                     for path in places.pinned {
                         row(ui, folder_place(path, None), true);
                     }
                 }
-                header(ui, "Places");
+                header(ui, tr("sidebar.places", "Places"));
                 if let Some(home) = places.home {
-                    row(ui, folder_place(home, Some("Home")), false);
+                    row(
+                        ui,
+                        folder_place(home, Some(tr("sidebar.home", "Home"))),
+                        false,
+                    );
                 }
                 for (title, path) in places.special {
                     row(ui, folder_place(path, Some(title)), false);
                 }
-                header(ui, "This PC");
+                header(ui, tr("sidebar.this_pc", "This PC"));
                 if self.drives.drives.is_empty() && !self.drives.loaded {
-                    header(ui, "Reading drives…");
+                    header(ui, tr("sidebar.reading_drives", "Reading drives…"));
                 }
                 for drive in &self.drives.drives {
                     let place = Place {
@@ -119,7 +124,7 @@ impl Sidebar {
                 if places.bin {
                     ui.add_space(6.0);
                     let place = Place {
-                        title: "Recycle Bin".into(),
+                        title: tr("sidebar.recycle_bin", "Recycle Bin").into(),
                         path: None,
                         fill: None,
                         eject: false,

@@ -14,6 +14,8 @@ pub struct Settings {
     pub path_bar: PathBarSettings,
     #[serde(default)]
     pub copy: CopySettings,
+    #[serde(default)]
+    pub ui: UiSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -21,6 +23,24 @@ pub struct CopySettings {
     /// Read every copied file back and compare it with the original.
     #[serde(default)]
     pub verify: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct UiSettings {
+    /// Interface language: a code such as "de" or "es", or "auto" for the
+    /// system's display language.
+    #[serde(default = "auto")]
+    pub language: String,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self { language: auto() }
+    }
+}
+
+fn auto() -> String {
+    "auto".to_owned()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -71,7 +91,11 @@ impl Settings {
          [copy]\n\
          # Read every copied file back and compare it with the original.\n\
          # Safer for bad disks and cables, but takes about twice as long.\n\
-         verify = false\n"
+         verify = false\n\n\
+         [ui]\n\
+         # Interface language: \"auto\" follows the system, or a code such as\n\
+         # \"en\", \"de\" or \"es\".\n\
+         language = \"auto\"\n"
     }
 
     /// The roots to index: the configured ones, else `fallback`.
@@ -105,5 +129,8 @@ mod tests {
         assert!(!def.copy.verify);
         let on = Settings::from_toml("[copy]\nverify = true").unwrap();
         assert!(on.copy.verify);
+        assert_eq!(def.ui.language, "auto");
+        let de = Settings::from_toml("[ui]\nlanguage = \"de\"").unwrap();
+        assert_eq!(de.ui.language, "de");
     }
 }

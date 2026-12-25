@@ -441,9 +441,9 @@ fn status_bar(ui: &mut Ui, status: &str, busy: bool) {
         theme::text_dim(),
     );
     let (label, color) = if busy {
-        ("Loading", theme::ember())
+        (crate::i18n::tr("status.loading", "Loading"), theme::ember())
     } else {
-        ("Ready", theme::success())
+        (crate::i18n::tr("status.ready", "Ready"), theme::success())
     };
     let state = painter.text(
         pos2(bar.right() - theme::BAR_PADDING_X, cy),

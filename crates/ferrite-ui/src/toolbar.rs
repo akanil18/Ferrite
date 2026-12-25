@@ -123,10 +123,12 @@ fn button(
     ui: &mut Ui,
     x: &mut f32,
     cy: f32,
-    label: &str,
+    label: &'static str,
     menu: bool,
     tip: String,
 ) -> (Response, bool) {
+    let id_label = label;
+    let label = crate::i18n::tr(&format!("toolbar.{}", label.to_ascii_lowercase()), label);
     let font = theme::ui_font(theme::TOOLBAR_FONT_SIZE);
     let galley = ui
         .painter()
@@ -139,7 +141,7 @@ fn button(
     );
     *x = rect.right() + GAP;
     let response = ui
-        .interact(rect, Id::new(("ferrite_toolbar", label)), Sense::click())
+        .interact(rect, Id::new(("ferrite_toolbar", id_label)), Sense::click())
         .on_hover_text(tip);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let painter = ui.painter();

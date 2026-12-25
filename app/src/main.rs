@@ -36,6 +36,8 @@ fn main() -> eframe::Result {
     let crash = logs
         .as_deref()
         .and_then(ferrite_core::logging::take_crash_report);
+    // The configured language replaces this once config.toml is read.
+    ferrite_ui::i18n::set_language("auto");
     let home = std::env::home_dir();
     let start = start_dir(home.as_ref());
     let options = eframe::NativeOptions {
