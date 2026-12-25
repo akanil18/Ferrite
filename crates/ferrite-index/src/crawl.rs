@@ -1,12 +1,11 @@
-//! Walking folder trees in parallel (jwalk) into index records.
+//! Walking folder trees in parallel into index records.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
+use crossbeam_channel::Sender;
 use ferrite_core::jobs::CancelToken;
-use std::sync::Arc;
-
-use jwalk::{Parallelism, WalkDirGeneric};
 
 use crate::index::Record;
 
@@ -100,52 +99,109 @@ pub fn list(folder: &Path) -> Option<Vec<Record>> {
     )
 }
 
-/// Walks `root` (including it) and calls `batch` with records in groups.
-/// Stops early when `cancel` is set. Metadata is read on the walker threads.
+/// Walks `root` (including it) in parallel and calls `batch` with records in
+/// groups. Folders come before their contents, but otherwise in the order
+/// they were read, so one slow folder doesn't hold back the rest. Stops
+/// early when `cancel` is set.
 pub fn crawl(
     root: &Path,
     options: &CrawlOptions,
     cancel: &CancelToken,
+    batch: impl FnMut(Vec<Record>),
+) {
+    crawl_counting(root, options, cancel, &AtomicU64::new(0), batch);
+}
+
+/// Like [`crawl`], counting the folders that can't be read in `denied`.
+pub fn crawl_counting(
+    root: &Path,
+    options: &CrawlOptions,
+    cancel: &CancelToken,
+    denied: &AtomicU64,
     mut batch: impl FnMut(Vec<Record>),
 ) {
-    let skip = options.skip.clone();
-    let walker = WalkDirGeneric::<((), (u64, i64))>::new(root)
-        .skip_hidden(false)
-        .follow_links(false)
-        .parallelism(Parallelism::RayonExistingPool {
-            pool: Arc::clone(crate::pool::for_path(root)),
-            busy_timeout: None,
-        })
-        .process_read_dir(move |_depth, _dir, _state, children| {
-            for entry in children.iter_mut().flatten() {
-                let is_dir = entry.file_type.is_dir();
-                if is_dir && skip.iter().any(|s| entry.file_name == s.as_str()) {
-                    entry.read_children = None;
-                }
-                if let Ok(meta) = entry.metadata() {
-                    entry.client_state = (if is_dir { 0 } else { meta.len() }, mtime_secs(&meta));
+    let Some(first) = record_for(root) else {
+        return;
+    };
+    let is_dir = first.is_dir;
+    let mut pending = vec![first];
+    if is_dir {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let walk = Walk {
+            skip: &options.skip,
+            cancel,
+            denied,
+        };
+        crate::pool::for_path(root).in_place_scope(|scope| {
+            let root = root.to_path_buf();
+            scope.spawn(move |scope| walk.folder(scope, &root, tx));
+            // Ends when the last folder's sender is gone.
+            for records in rx {
+                pending.extend(records);
+                if pending.len() >= BATCH {
+                    batch(std::mem::take(&mut pending));
                 }
             }
         });
-    let mut pending = Vec::with_capacity(4096);
-    for entry in walker.into_iter().flatten() {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let (size, modified) = entry.client_state;
-        pending.push(Record::new(
-            &entry.path(),
-            size,
-            modified,
-            entry.file_type.is_dir(),
-        ));
-        if pending.len() == 4096 {
-            batch(std::mem::replace(&mut pending, Vec::with_capacity(4096)));
-        }
     }
-    if !pending.is_empty() {
+    if !pending.is_empty() && !cancel.is_cancelled() {
         batch(pending);
     }
+}
+
+/// Records per batch, at least (except the last).
+const BATCH: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct Walk<'a> {
+    skip: &'a [String],
+    cancel: &'a CancelToken,
+    denied: &'a AtomicU64,
+}
+
+impl<'a> Walk<'a> {
+    fn folder(self, scope: &rayon::Scope<'a>, dir: &Path, tx: Sender<Vec<Record>>) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let Some(records) = list(dir) else {
+            self.denied.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let inside: Vec<PathBuf> = enterable(&records, self.skip).collect();
+        // Before its folders are walked, so parents always come first.
+        if tx.send(records).is_err() {
+            return;
+        }
+        for dir in inside {
+            let tx = tx.clone();
+            scope.spawn(move |scope| self.folder(scope, &dir, tx));
+        }
+    }
+}
+
+/// The folders among `records` whose contents are indexed too.
+fn enterable<'r>(records: &'r [Record], skip: &'r [String]) -> impl Iterator<Item = PathBuf> + 'r {
+    records
+        .iter()
+        .filter(|r| r.is_dir && !skip.iter().any(|s| r.name() == s))
+        .map(Record::path_buf)
+}
+
+/// Everything in and at `root`, read on the calling thread. For small
+/// folders: it doesn't have to wait for other walks to leave the pool.
+pub fn crawl_here(root: &Path, options: &CrawlOptions, cancel: &CancelToken) -> Vec<Record> {
+    let mut out: Vec<Record> = record_for(root).into_iter().collect();
+    let mut stack: Vec<PathBuf> = enterable(&out, &options.skip).collect();
+    while let Some(dir) = stack.pop() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let records = list(&dir).unwrap_or_default();
+        stack.extend(enterable(&records, &options.skip));
+        out.extend(records);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -196,6 +252,48 @@ pub(crate) mod tests {
         {
             std::os::unix::fs::symlink(target, link).is_ok()
         }
+    }
+
+    #[test]
+    fn both_walks_agree_and_parents_come_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in 0..30 {
+            let dir = tmp.path().join(format!("d{}/e{d}/f", d % 4));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("x"), "x").unwrap();
+        }
+        let options = CrawlOptions::new(vec![tmp.path().to_path_buf()]);
+        let mut records = Vec::new();
+        crawl(tmp.path(), &options, &CancelToken::new(), |b| {
+            records.extend(b)
+        });
+        let mut seen = std::collections::HashSet::new();
+        for r in &records {
+            assert!(seen.is_empty() || seen.contains(r.parent()), "{}", r.path);
+            seen.insert(r.path.to_string());
+        }
+        let mut here = crawl_here(tmp.path(), &options, &CancelToken::new());
+        here.sort_by(|a, b| a.path.cmp(&b.path));
+        records.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(records, here);
+        assert_eq!(records.len(), 1 + 4 + 30 + 30 + 30);
+    }
+
+    #[test]
+    fn unreadable_folders_are_counted() {
+        let denied = AtomicU64::new(0);
+        let options = CrawlOptions::new(Vec::new());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let cancel = CancelToken::new();
+        let walk = Walk {
+            skip: &options.skip,
+            cancel: &cancel,
+            denied: &denied,
+        };
+        let gone = tempfile::tempdir().unwrap().path().join("gone");
+        crate::pool::background().in_place_scope(|scope| walk.folder(scope, &gone, tx));
+        assert_eq!(denied.load(Ordering::Relaxed), 1);
+        assert!(rx.recv().is_err());
     }
 
     #[test]

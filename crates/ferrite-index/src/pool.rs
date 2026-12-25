@@ -88,6 +88,14 @@ mod bench {
         total.load(Ordering::Relaxed)
     }
 
+    fn visit<'a>(scope: &rayon::Scope<'a>, dir: std::path::PathBuf, stop: &'a AtomicBool) {
+        for r in crate::crawl::list(&dir).unwrap_or_default() {
+            if r.is_dir && !stop.load(Ordering::Relaxed) {
+                scope.spawn(move |scope| visit(scope, r.path_buf(), stop));
+            }
+        }
+    }
+
     /// Crawls `root` over and over until `stop`, like the first crawl.
     fn crawl_loop(root: &std::path::Path, stop: &AtomicBool, low: bool) {
         let options = crate::crawl::CrawlOptions::new(vec![root.to_path_buf()]);
@@ -98,21 +106,7 @@ mod bench {
             } else {
                 // The old way: a fresh normal-priority pool on every core.
                 let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
-                let mut n = 0usize;
-                for _ in jwalk::WalkDir::new(root)
-                    .parallelism(jwalk::Parallelism::RayonExistingPool {
-                        pool: std::sync::Arc::new(pool),
-                        busy_timeout: None,
-                    })
-                    .into_iter()
-                    .flatten()
-                {
-                    n += 1;
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-                std::hint::black_box(n);
+                pool.scope(|scope| visit(scope, root.to_path_buf(), stop));
             }
         }
     }

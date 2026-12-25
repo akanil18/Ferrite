@@ -463,6 +463,11 @@ pub fn map_merged() -> Color32 {
     panel().lerp_to_gamma(text(), 0.12)
 }
 
+/// Space on a drive that could not be read.
+pub fn map_locked() -> Color32 {
+    panel().lerp_to_gamma(git_ignored(), 0.55)
+}
+
 /// Folder frames in the disk map, lighter the deeper they are.
 pub fn map_folder(depth: u16) -> Color32 {
     panel().lerp_to_gamma(folder(), 0.10 + 0.04 * f32::from(depth.min(5)))

@@ -16,6 +16,8 @@ pub struct Node {
     pub children: Vec<Node>,
     /// Children merged because they are tiny: how many, and their bytes.
     pub merged: (usize, u64),
+    /// Not an item but space in this many folders that could not be read.
+    pub locked: usize,
 }
 
 impl Node {
@@ -35,7 +37,7 @@ impl Node {
             size: children.iter().map(|c| c.size).sum(),
             is_dir: true,
             children,
-            merged: (0, 0),
+            ..Self::default()
         }
     }
 

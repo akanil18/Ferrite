@@ -11,5 +11,6 @@ pub mod git;
 pub mod index;
 pub mod pool;
 pub mod save;
+pub mod scan;
 pub mod service;
 pub mod sizes;

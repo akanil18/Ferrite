@@ -9,7 +9,6 @@ license.workspace = true
 log.workspace = true
 ferrite-core.workspace = true
 crossbeam-channel.workspace = true
-jwalk.workspace = true
 notify.workspace = true
 nucleo.workspace = true
 rayon.workspace = true

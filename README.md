@@ -108,6 +108,9 @@ Runs on **Windows, Linux and macOS**.
   folders inside folders, that updates as files change. Files are colored by
   type, so one huge file deep down stands out. Point at a block for its path
   and size; click a folder to zoom in.
+- **Analyze drive** (command palette, or `A` in Drives): scans a whole drive,
+  system folders included, and shows its disk map as the scan goes. Space in
+  folders you can't read is a gray block. The result stays for the session.
 
 ### Built in
 - **Embedded terminal** (`Ctrl+T`): follows the explorer's folder, and `cd`
@@ -457,7 +460,7 @@ Design rules:
 
 **Built with:**
 - `eframe`/`egui` (GUI) and `crossbeam-channel` (messages between threads);
-- `jwalk` (directory walking) and `notify` (file watching);
+- `rayon` (parallel walks and searches) and `notify` (file watching);
 - `nucleo` (fuzzy matching) and `syntect` (syntax highlighting);
 - `image`, `pulldown-cmark`, `zip`/`tar` and `pdfium-render` (previews);
 - `gix` (git), `portable-pty` + `vt100` (terminal) and `mlua` (plugins);

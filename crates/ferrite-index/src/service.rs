@@ -17,6 +17,7 @@ use notify::{RecursiveMode, Watcher};
 use crate::crawl::{self, CrawlOptions};
 use crate::filter::Query;
 use crate::index::{Index, Record};
+use crate::scan::{self, Scan, ScanStatus};
 use crate::sizes::{self, DirSizes};
 
 /// Requests to the service.
@@ -47,6 +48,11 @@ pub enum Request {
         limit: usize,
         only: Option<Arc<HashSet<String>>>,
     },
+    /// Read everything on the drive at `root` (nothing skipped) and keep it
+    /// for this session. A finished scan of the same drive is kept.
+    Scan { root: PathBuf },
+    /// Stop a scan that has not finished.
+    CancelScan,
     /// Stop measuring and watching anything under `root` (a drive that is
     /// about to be ejected).
     Release { root: PathBuf },
@@ -96,6 +102,8 @@ pub enum Response {
         /// `dir` is inside the indexed roots (otherwise `types` is empty).
         covered: bool,
     },
+    /// A drive scan started, got further, finished, or (`None`) is gone.
+    Scan(Option<ScanStatus>),
     Tree {
         id: u64,
         dir: PathBuf,
@@ -115,6 +123,8 @@ pub enum Response {
 
 enum Internal {
     Crawled(Vec<Record>),
+    /// From the drive scan with this id.
+    Scan(u64, scan::Message),
     /// The crawl finished; where the journals stood when it began.
     CrawlDone(Vec<Mark>),
     /// What is now in each folder that changed since the index was saved
@@ -145,6 +155,11 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(600);
 /// Journal positions are noted this long before a save, so changes whose
 /// events were still on their way are read again next time.
 const SAVE_DELAY: Duration = Duration::from_secs(5);
+
+/// How often a running scan reports, and at most how often a finished one
+/// says that files changed.
+const SCAN_REPORT: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
+const SCAN_CHANGES: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
 
 /// Most walked folder totals kept to show at once next time.
 const MAX_CACHED_WALKS: usize = 20_000;
@@ -223,6 +238,11 @@ impl IndexHandle {
                 building: None,
                 missed: BTreeSet::new(),
                 saves: Saves::default(),
+                scan: None,
+                scan_reported: None,
+                scan_changed: false,
+                shown_sizes: None,
+                waiting_tree: None,
                 internal: None,
                 size_job: None,
                 next_job: 0,
@@ -273,6 +293,18 @@ impl IndexHandle {
             dir: dir.to_path_buf(),
         });
         id
+    }
+
+    /// Scans the whole drive at `root` (reported as [`Response::Scan`]).
+    pub fn scan(&mut self, root: &Path) {
+        let _ = self.tx.send(Request::Scan {
+            root: root.to_path_buf(),
+        });
+    }
+
+    /// Stops an unfinished scan; a finished one stays.
+    pub fn cancel_scan(&mut self) {
+        let _ = self.tx.send(Request::CancelScan);
     }
 
     /// Abandons a tree still being read (the disk map was closed).
@@ -423,6 +455,27 @@ struct Saves {
     noted: Option<(Instant, Vec<Mark>)>,
 }
 
+/// Logs what kept the service from answering for long.
+struct Busy {
+    since: Instant,
+}
+
+impl Busy {
+    fn since(since: Instant, what: &str) -> Self {
+        let mut busy = Self { since };
+        busy.next(what);
+        busy
+    }
+
+    fn next(&mut self, what: &str) {
+        let took = self.since.elapsed();
+        if took >= Duration::from_millis(250) {
+            log::debug!("the index was busy with {what} for {took:?}");
+        }
+        self.since = Instant::now();
+    }
+}
+
 struct Service {
     index: Index,
     options: CrawlOptions,
@@ -439,6 +492,15 @@ struct Service {
     /// Paths that changed since that crawl began.
     missed: BTreeSet<PathBuf>,
     saves: Saves,
+    /// A scanned drive (or one being scanned).
+    scan: Option<Scan>,
+    scan_reported: Option<Instant>,
+    /// Files changed since that report.
+    scan_changed: bool,
+    /// The last sizes answered from the scan, sent again as it goes on.
+    shown_sizes: Option<(u64, PathBuf)>,
+    /// A tree asked for while the scan is running.
+    waiting_tree: Option<(u64, PathBuf)>,
     /// Where size jobs report (set when the service runs).
     internal: Option<Sender<Internal>>,
     size_job: Option<SizeJob>,
@@ -488,6 +550,15 @@ impl Service {
             if self.stop.is_cancelled() {
                 return;
             }
+            // Wait first, so that only the work after it is timed.
+            let mut wait = crossbeam_channel::Select::new();
+            wait.recv(requests);
+            wait.recv(&internal);
+            wait.recv(&fs_events);
+            wait.recv(&size_events);
+            wait.recv(&tick);
+            wait.ready();
+            let woken = Instant::now();
             select! {
                 recv(requests) -> r => match r {
                     Ok(request) => self.answer(request),
@@ -502,9 +573,13 @@ impl Service {
                             self.send(Response::Progress { records: self.index.len(), done: false });
                         }
                     }
+                    Ok(Internal::Scan(id, message)) => self.scan_message(id, message),
                     Ok(Internal::CrawlDone(marks)) => self.crawl_done(marks),
                     Ok(Internal::CaughtUp { folders, marks }) => self.caught_up(folders, marks),
-                    Ok(Internal::CantCatchUp) => self.rebuild(),
+                    Ok(Internal::CantCatchUp) => {
+                        log::info!("the change journal can't tell what changed: indexing again");
+                        self.rebuild();
+                    }
                     Ok(Internal::Listed { job, files, walk }) => self.listed(job, files, walk),
                     Ok(Internal::Walked { job, name, size }) => self.walked(job, name, size),
                     Err(_) => {}
@@ -527,7 +602,10 @@ impl Service {
                 },
                 recv(tick) -> _ => {}
             }
+            let mut busy = Busy::since(woken, "a message");
             self.rewalk_if_due();
+            self.follow_scan();
+            busy.next("the scan");
             if flush_at.is_some_and(|t| Instant::now() >= t) && self.crawled {
                 flush_at = None;
                 if rescan && self.building.is_none() {
@@ -539,9 +617,11 @@ impl Service {
                 }
                 self.apply_changes(std::mem::take(&mut changed));
             }
+            busy.next("changed files");
             if changed.is_empty() {
                 self.save_if_due();
             }
+            busy.next("saving");
         }
     }
 
@@ -754,33 +834,108 @@ impl Service {
             self.missed.extend(changed.iter().cloned());
         }
         self.saves.dirty = true;
-        let mut gone = Vec::new();
-        let mut fresh = Vec::new();
-        // Sorted, so a new folder comes before its contents, which its
-        // crawl already covers.
-        let mut crawled: Vec<&Path> = Vec::new();
-        let paths: Vec<&Path> = changed.iter().map(PathBuf::as_path).collect();
-        let ids = self.index.find_all(&paths);
-        for (path, id) in changed.iter().zip(ids) {
-            if crawled.iter().any(|dir| path.starts_with(dir)) {
-                continue;
-            }
-            match crawl::record_for(path) {
-                None => gone.push(path.clone()),
-                Some(record) if record.is_dir && !id.is_some_and(|id| self.index.is_dir(id)) => {
-                    // A new (or moved-in) folder: index everything in it.
-                    gone.push(path.clone());
-                    crawled.push(path);
-                    crawl::crawl(path, &self.options, &self.stop, |batch| fresh.extend(batch));
-                }
-                Some(record) => fresh.push(record),
-            }
-        }
-        self.index.update(&gone, fresh);
+        scan::refresh(&mut self.index, &self.options, &self.stop, &changed);
         self.send(Response::Progress {
             records: self.index.len(),
             done: true,
         });
+    }
+
+    fn start_scan(&mut self, root: PathBuf) {
+        if let Some(scan) = self.scan.as_ref().filter(|s| s.status.root == root) {
+            self.send(Response::Scan(Some(scan.status.clone())));
+            return;
+        }
+        let Some(tx) = self.internal.clone() else {
+            return;
+        };
+        self.next_job += 1;
+        let id = self.next_job;
+        // The scan answers for these from now on.
+        self.release(&root);
+        self.scan = Some(Scan::start(id, root, tx, move |m| Internal::Scan(id, m)));
+        self.report_scan();
+    }
+
+    fn drop_scan(&mut self) {
+        self.scan = None;
+        self.shown_sizes = None;
+        self.send(Response::Scan(None));
+        self.answer_waiting_tree();
+    }
+
+    fn scan_message(&mut self, id: u64, message: scan::Message) {
+        let Some(scan) = self.scan.as_mut().filter(|s| s.id == id) else {
+            return;
+        };
+        let was_done = scan.status.done;
+        scan.receive(message);
+        if scan.status.done && !was_done {
+            log::info!(
+                "scanned {}: {} files, {} folders without access, in {:?}",
+                scan.status.root.display(),
+                scan.status.files,
+                scan.status.denied,
+                scan.status.elapsed
+            );
+            self.report_scan();
+            self.answer_waiting_tree();
+        }
+    }
+
+    fn answer_waiting_tree(&mut self) {
+        if let Some((id, dir)) = self.waiting_tree.take() {
+            self.tree(id, dir);
+        }
+    }
+
+    /// Reports a running scan from time to time, and changes to a finished
+    /// one.
+    fn follow_scan(&mut self) {
+        let Some(scan) = &mut self.scan else { return };
+        self.scan_changed |= scan.apply_changes();
+        let every = if scan.status.done {
+            SCAN_CHANGES
+        } else {
+            SCAN_REPORT
+        };
+        if (self.scan_changed || !scan.status.done)
+            && self.scan_reported.is_none_or(|at| at.elapsed() >= every)
+        {
+            self.report_scan();
+        }
+    }
+
+    /// Sends the scan's progress, and the sizes on screen as it knows them.
+    fn report_scan(&mut self) {
+        let Some(scan) = &self.scan else { return };
+        self.scan_reported = Some(Instant::now());
+        self.scan_changed = false;
+        self.send(Response::Scan(Some(scan.status.clone())));
+        if let Some((id, dir)) = &self.shown_sizes
+            && self.latest_sizes.load(Ordering::Relaxed) == *id
+        {
+            self.send_scanned_sizes(*id, dir);
+        }
+    }
+
+    fn send_scanned_sizes(&self, id: u64, dir: &Path) {
+        if let Some(scan) = &self.scan {
+            let mut sizes = sizes::aggregate(dir, &scan.index);
+            sizes.complete = scan.status.done;
+            self.send(Response::Sizes { id, sizes });
+        }
+    }
+
+    /// The scan, if it answers for `dir`.
+    fn scan_of(&self, dir: &Path) -> Option<&Scan> {
+        self.scan.as_ref().filter(|s| s.covers(dir))
+    }
+
+    /// The index that knows everything in `dir`, if one does.
+    fn index_of(&self, dir: &Path) -> Option<&Index> {
+        let scanned = self.scan_of(dir).map(|s| &s.index);
+        scanned.or_else(|| (!self.options.is_skipped(&dir.join("x"))).then_some(&self.index))
     }
 
     fn answer(&mut self, request: Request) {
@@ -843,12 +998,9 @@ impl Service {
             Request::Sizes { id, dir } => self.sizes(id, dir),
             Request::Release { root } => self.release(&root),
             Request::Types { id, dir } => {
-                let covered = !self.options.is_skipped(&dir.join("x"));
-                let types = if covered {
-                    sizes::by_extension(&dir, &self.index)
-                } else {
-                    Vec::new()
-                };
+                let index = self.index_of(&dir);
+                let covered = index.is_some();
+                let types = index.map_or_else(Vec::new, |i| sizes::by_extension(&dir, i));
                 self.send(Response::Types {
                     id,
                     dir,
@@ -857,6 +1009,12 @@ impl Service {
                 });
             }
             Request::Tree { id, dir } => self.tree(id, dir),
+            Request::Scan { root } => self.start_scan(root),
+            Request::CancelScan => {
+                if self.scan.as_ref().is_some_and(|s| !s.status.done) {
+                    self.drop_scan();
+                }
+            }
             Request::Largest {
                 id,
                 dir,
@@ -878,9 +1036,14 @@ impl Service {
         if self.latest_tree.load(Ordering::Relaxed) != id {
             return;
         }
+        if self.scan_of(&dir).is_some_and(|s| !s.status.done) {
+            self.waiting_tree = Some((id, dir));
+            return;
+        }
         let start = Instant::now();
-        let covered = !self.options.is_skipped(&dir.join("x"));
-        let known = covered.then(|| sizes::subtree(&dir, &self.index));
+        let scanned = self.scan_of(&dir).is_some();
+        let unread = self.scan_of(&dir).and_then(|s| s.unread(&dir));
+        let known = self.index_of(&dir).map(|index| sizes::subtree(&dir, index));
         let options = self.options.clone();
         let latest = Arc::clone(&self.latest_tree);
         let stop = self.stop.clone();
@@ -890,10 +1053,16 @@ impl Service {
             .spawn(move || {
                 ferrite_core::priority::lower_current_thread();
                 let cancelled = || latest.load(Ordering::Relaxed) != id || stop.is_cancelled();
-                let mut walked = !covered;
+                let mut walked = known.is_none();
                 let tree = if let Some(known) = known {
                     let mut children = known.into_nodes();
-                    for name in sizes::list_children(&dir).1 {
+                    children.extend(unread);
+                    let on_disk = if scanned {
+                        Vec::new() // the scan skipped nothing
+                    } else {
+                        sizes::list_children(&dir).1
+                    };
+                    for name in on_disk {
                         let path = dir.join(&name);
                         if !options.is_skipped(&path.join("x")) {
                             continue;
@@ -936,12 +1105,11 @@ impl Service {
             return;
         }
         let start = Instant::now();
-        if !self.options.is_skipped(&dir.join("x")) {
-            let files = self
-                .index
+        if let Some(index) = self.index_of(&dir) {
+            let files = index
                 .largest(&dir, &query, now_secs(), limit)
                 .into_iter()
-                .filter_map(|i| self.index.get(i).map(|r| found(&r, Vec::new())))
+                .filter_map(|i| index.get(i).map(|r| found(&r, Vec::new())))
                 .collect();
             let elapsed = start.elapsed();
             self.send(Response::Largest {
@@ -997,6 +1165,13 @@ impl Service {
             self.size_watch = None;
         }
         if self
+            .scan
+            .as_ref()
+            .is_some_and(|s| s.status.root.starts_with(root))
+        {
+            self.drop_scan();
+        }
+        if self
             .size_job
             .as_ref()
             .is_some_and(|j| j.sizes.dir.starts_with(root))
@@ -1007,6 +1182,14 @@ impl Service {
 
     fn sizes(&mut self, id: u64, dir: PathBuf) {
         if self.latest_sizes.load(Ordering::Relaxed) != id {
+            return;
+        }
+        self.shown_sizes = None;
+        if self.scan_of(&dir).is_some() {
+            self.size_job = None;
+            self.size_watch = None;
+            self.send_scanned_sizes(id, &dir);
+            self.shown_sizes = Some((id, dir));
             return;
         }
         let covered = !self.options.is_skipped(&dir.join("x"));
@@ -1511,6 +1694,60 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_scan_answers_for_everything_on_the_drive() {
+        let roots = tempfile::tempdir().unwrap();
+        let drive = tempfile::tempdir().unwrap();
+        // `target` is a folder the normal index would skip.
+        fs::create_dir_all(drive.path().join("target/deep")).unwrap();
+        fs::write(drive.path().join("target/deep/big.iso"), [0u8; 900]).unwrap();
+        fs::write(drive.path().join("small.txt"), [0u8; 10]).unwrap();
+        let options = CrawlOptions::new(vec![roots.path().to_path_buf()]);
+        let mut handle = IndexHandle::start(options, || {});
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        handle.scan(drive.path());
+        // Asked for while scanning: answered when the scan is done.
+        let tree_id = handle.tree(drive.path());
+        let mut status = None;
+        let tree = wait_for(&handle, |r| {
+            if let Response::Scan(Some(s)) = r {
+                status = Some(s.clone());
+            }
+            matches!(r, Response::Tree { id, .. } if *id == tree_id)
+        });
+        let status = status.unwrap();
+        assert!(status.done);
+        assert_eq!((status.files, status.bytes, status.denied), (2, 910, 0));
+        let Response::Tree { tree, walked, .. } = tree else {
+            unreachable!()
+        };
+        assert_eq!((tree.size, walked), (910, false));
+
+        let deep = drive.path().join("target");
+        let id = handle.largest(&deep, "", 5, None);
+        let Response::Largest { files, walked, .. } = wait_for(
+            &handle,
+            |r| matches!(r, Response::Largest { id: i, .. } if *i == id),
+        ) else {
+            unreachable!()
+        };
+        assert_eq!((files[0].name.as_str(), walked), ("big.iso", false));
+
+        let id = handle.sizes(&deep);
+        let has = |r: &Response, size| matches!(r, Response::Sizes { id: i, sizes } if *i == id && sizes.complete && sizes.get("deep") == Some(size));
+        wait_for(&handle, |r| has(r, 900));
+        if cfg!(not(target_os = "linux")) {
+            // It follows changes without being asked again.
+            fs::write(drive.path().join("target/deep/more"), [0u8; 50]).unwrap();
+            wait_for(&handle, |r| has(r, 950));
+        }
+        handle.cancel_scan(); // finished, so it stays
+        handle.release(drive.path());
+        wait_for(&handle, |r| matches!(r, Response::Scan(None)));
     }
 
     #[test]

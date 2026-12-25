@@ -136,6 +136,13 @@ impl NestedMap {
         self.walked = walked;
     }
 
+    /// Bytes in everything the map of this folder shows, hidden items too.
+    pub fn total(&self, ex: &Explorer) -> Option<u64> {
+        let tree = self.tree.as_ref().filter(|_| self.dir == ex.current.dir)?;
+        let unread = tree.children.iter().filter(|c| c.locked > 0);
+        Some(tree.size - unread.map(|c| c.size).sum::<u64>())
+    }
+
     /// Lays the tree out for `area` if needed; true when there are blocks
     /// to draw (perhaps of the previous layout, stretched).
     pub fn prepare(&mut self, ex: &Explorer, area: Rect) -> bool {
@@ -186,6 +193,7 @@ impl NestedMap {
                     format_count(n, "small item", "small items"),
                     folder().unwrap_or_else(|| dir.clone()),
                 ),
+                CellKind::Locked(n) => (no_access(n), dir.clone()),
                 _ => (cell.name.to_string(), path(i)),
             };
             let share = cell.size as f64 * 100.0 / tree.size.max(1) as f64;
@@ -203,6 +211,7 @@ impl NestedMap {
         match cell.kind {
             CellKind::File => Outcome::Reveal(path(i)),
             CellKind::Folder { .. } => Outcome::Open(path(i)),
+            CellKind::Locked(_) => Outcome::None,
             CellKind::Merged(_) => folder().map_or(Outcome::None, Outcome::Open),
         }
     }
@@ -263,8 +272,12 @@ impl Layout {
         for &i in &painted.labels {
             let cell = &self.cells[i as usize];
             let rect = scale.rect(cell);
+            let text = match cell.kind {
+                CellKind::Locked(n) => no_access(n),
+                _ => cell.name.to_string(),
+            };
             let job = single_line(
-                cell.name.to_string(),
+                text,
                 theme::ui_font(theme::BADGE_FONT_SIZE + 0.5),
                 theme::text(),
                 rect.width() - 10.0,
@@ -274,6 +287,11 @@ impl Layout {
             painter.galley(pos2(rect.left() + 5.0, y), galley, theme::text());
         }
     }
+}
+
+/// Label of the block for what a drive scan could not read.
+fn no_access(folders: usize) -> String {
+    format!("No access: {}", format_count(folders, "folder", "folders"))
 }
 
 /// From layout space (origin at zero) to the screen and back.
@@ -319,7 +337,9 @@ fn build_mesh(cells: &[Cell], scale: Scale, types: &Types) -> (Mesh, Vec<u32>) {
         quad(&mut mesh, rect.shrink(gap), light, dark);
         let labelled = match cell.kind {
             CellKind::Folder { header } => header,
-            CellKind::File => rect.width() >= LABEL_SIZE.x && rect.height() >= LABEL_SIZE.y,
+            CellKind::File | CellKind::Locked(_) => {
+                rect.width() >= LABEL_SIZE.x && rect.height() >= LABEL_SIZE.y
+            }
             CellKind::Merged(_) => false,
         };
         if labelled {
@@ -338,6 +358,10 @@ fn colors(cell: &Cell, types: &Types) -> (Color32, Color32) {
         }
         CellKind::Merged(_) => {
             let c = theme::map_merged();
+            (c, c)
+        }
+        CellKind::Locked(_) => {
+            let c = theme::map_locked();
             (c, c)
         }
         CellKind::File => {

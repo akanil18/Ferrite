@@ -12,6 +12,7 @@ use egui::{Rect, Sense, Stroke, Ui, pos2, vec2};
 use ferrite_core::format::{format_count, format_size};
 use ferrite_core::space_history::Snapshot;
 use ferrite_core::treemap::squarify;
+use ferrite_index::scan::ScanStatus;
 use ferrite_index::service::IndexHandle;
 use ferrite_index::sizes::{self, TypeTotal};
 
@@ -47,6 +48,8 @@ pub struct Types {
     pub stale: bool,
     /// Show what grew or shrank since the last snapshot instead of types.
     pub changes: bool,
+    /// The drive scan, while one runs or its results are kept.
+    pub scan: Option<ScanStatus>,
 }
 
 impl Types {
@@ -191,12 +194,24 @@ pub fn show(
     let blocks = blocks(ex);
     let total: u64 = blocks.iter().flatten().map(|b| b.size).sum();
 
+    let scan = types.scan.as_ref().filter(|s| {
+        ex.current
+            .dir
+            .as_ref()
+            .is_some_and(|d| d.starts_with(&s.root))
+    });
+    // The nested map includes hidden items, the plain blocks don't.
+    let shown = match nested.total(ex) {
+        Some(all) if !types.changes => all,
+        _ => total,
+    };
     let state = match (&blocks, pending) {
-        (Some(_), 0) if !measuring => format!(" · {}", format_size(total)),
-        (Some(_), 0) => format!(" · {} so far · measuring…", format_size(total)),
+        _ if scan.is_some_and(|s| !s.done) => scan.map(scanning).unwrap_or_default(),
+        (Some(_), 0) if !measuring => format!(" · {}", format_size(shown)),
+        (Some(_), 0) => format!(" · {} so far · measuring…", format_size(shown)),
         (Some(_), n) => format!(
             " · {} so far · measuring {}…",
-            format_size(total),
+            format_size(shown),
             format_count(n, "folder", "folders")
         ),
         (None, _) => String::new(),
@@ -290,6 +305,21 @@ pub fn show(
         }
     }
     outcome
+}
+
+/// " · 312 GB so far · 512,034 files · 14 s · 12 folders without access".
+fn scanning(s: &ScanStatus) -> String {
+    let mut text = format!(
+        " · scanning: {}, {}, {} s",
+        format_size(s.bytes),
+        format_count(s.files as usize, "file", "files"),
+        s.elapsed.as_secs()
+    );
+    if s.denied > 0 {
+        let folders = format_count(s.denied as usize, "folder", "folders");
+        text.push_str(&format!(", {folders} without access"));
+    }
+    text
 }
 
 /// The folders shown in the title, outermost first: `dir` and up to three
@@ -687,6 +717,19 @@ mod tests {
         assert_eq!(last.rest, 22);
         assert_eq!(last.size, 220);
         assert_eq!(blocks.iter().map(|b| b.size).sum::<u64>(), 6000);
+    }
+
+    #[test]
+    fn scan_progress_reads_well() {
+        let mut status = ScanStatus {
+            files: 1,
+            bytes: 2048,
+            elapsed: std::time::Duration::from_secs(14),
+            ..ScanStatus::default()
+        };
+        assert_eq!(scanning(&status), " · scanning: 2.0 KB, 1 file, 14 s");
+        status.denied = 3;
+        assert!(scanning(&status).ends_with(", 3 folders without access"));
     }
 
     #[test]

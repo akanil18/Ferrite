@@ -58,6 +58,7 @@ use ferrite_core::settings::Settings;
 use ferrite_core::tags::Tags;
 use ferrite_core::ui_state::UiState;
 use ferrite_core::workspace::{TabLayout, Workspace, Workspaces};
+use ferrite_index::scan::ScanStatus;
 use ferrite_index::service::{IndexHandle, Response};
 use ferrite_plugins::{CommandContext, FileRequest, HostEvent, PluginCommand, PluginHost, Reply};
 
@@ -1473,6 +1474,7 @@ impl FerriteApp {
         } else if self.nested_map.is_open() {
             // Closed: stop reading and free the tree.
             index.cancel_tree();
+            index.cancel_scan();
             self.nested_map = NestedMap::default();
         }
         while let Some(response) = index.try_recv() {
@@ -1514,6 +1516,18 @@ impl FerriteApp {
                     types,
                     covered,
                 } => self.disk_types.receive(id, dir, types, covered),
+                Response::Scan(status) => {
+                    let done = |s: &Option<ScanStatus>| s.as_ref().is_some_and(|s| s.done);
+                    if done(&status) || status.is_none() {
+                        // New totals, or none: what is shown is out of date.
+                        self.disk_types.stale = true;
+                        self.nested_map.index_changed();
+                    }
+                    if status.is_none() {
+                        self.sizes_for = None;
+                    }
+                    self.disk_types.scan = status;
+                }
                 Response::Tree {
                     id,
                     tree,
@@ -2218,6 +2232,9 @@ impl FerriteApp {
                 .toasts
                 .info("Open Clean up suggestions first (Shift+C)"),
             Action::Drives => self.drives = Some(DrivesView::default()),
+            Action::AnalyzeDrive => {
+                self.drives = Some(DrivesView::analyzing());
+            }
             Action::ContextMenu => self.context_menu_from_keys(),
             Action::RecycleBin => self.open_list(TimelineView::recycle_bin()),
             Action::EmptyRecycleBin => {
@@ -4069,6 +4086,20 @@ impl FerriteApp {
         }
     }
 
+    /// Scans the whole drive at `root` and shows its disk map.
+    fn analyze_drive(&mut self, root: PathBuf) {
+        self.drives = None;
+        self.close_timeline();
+        if let Some(index) = &mut self.index {
+            index.scan(&root);
+            // Ask again: the scan answers from here on.
+            self.sizes_for = None;
+            self.nested_map = NestedMap::default();
+        }
+        self.explorer.navigate_to(root, None);
+        self.disk_map_active = true;
+    }
+
     fn drives_ui(&mut self, ctx: &Context, screen: Rect) {
         let Some(view) = &mut self.drives else {
             return;
@@ -4082,12 +4113,7 @@ impl FerriteApp {
                 self.disk_map_active = false;
                 self.explorer.navigate_to(root, None);
             }
-            drives_view::Outcome::Analyze(root) => {
-                self.drives = None;
-                self.close_timeline();
-                self.explorer.navigate_to(root, None);
-                self.disk_map_active = true;
-            }
+            drives_view::Outcome::Analyze(root) => self.analyze_drive(root),
             drives_view::Outcome::Eject(root) => self.eject(root),
             drives_view::Outcome::Properties(root) => {
                 self.launch(Launch::Properties, vec![root]);
@@ -5315,6 +5341,29 @@ mod tests {
         assert!(tmp.path().join("alpha/photo copy.jpg").exists());
         app.dispatch(Action::FindDuplicates);
         assert!(!app.timeline_active, "the same key closes it");
+    }
+
+    #[test]
+    fn scanning_a_drive_fills_the_disk_map() {
+        let (_home, mut app) = indexed_app();
+        let drive = tree();
+        fs::create_dir_all(drive.path().join("target")).unwrap();
+        fs::write(drive.path().join("target/disc.iso"), [0u8; 5000]).unwrap();
+        app.dispatch(Action::AnalyzeDrive);
+        assert!(app.drives.as_ref().unwrap().analyze);
+        app.analyze_drive(drive.path().to_path_buf());
+        assert!(app.drives.is_none() && app.disk_map_active);
+        pump_until(&mut app, |a| {
+            a.disk_types.scan.as_ref().is_some_and(|s| s.done)
+                && a.explorer.current_sizes().is_some_and(|s| s.complete)
+        });
+        let sizes = app.explorer.current_sizes().unwrap();
+        assert_eq!(sizes.get("target"), Some(5000));
+        frames(&mut app, 2);
+        // A finished scan stays when the map is closed.
+        app.dispatch(Action::Cancel);
+        app.pump();
+        assert!(app.disk_types.scan.is_some());
     }
 
     #[test]

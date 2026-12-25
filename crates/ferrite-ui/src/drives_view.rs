@@ -36,6 +36,8 @@ pub enum Outcome {
 pub struct DrivesView {
     pub drives: Vec<Drive>,
     pub loaded: bool,
+    /// Opened to pick a drive to analyze: Enter opens its disk map.
+    pub analyze: bool,
     selected: usize,
     opened_at: Option<f64>,
     read_at: f64,
@@ -43,6 +45,14 @@ pub struct DrivesView {
 }
 
 impl DrivesView {
+    /// The popup for picking a drive to scan.
+    pub fn analyzing() -> Self {
+        Self {
+            analyze: true,
+            ..Self::default()
+        }
+    }
+
     /// Starts reading the drives (unless a read is running).
     pub fn refresh(&mut self, now: f64) {
         if self.rx.is_some() {
@@ -77,6 +87,15 @@ impl DrivesView {
 
     pub fn selected(&self) -> Option<&Drive> {
         self.drives.get(self.selected)
+    }
+
+    /// What Enter does with a drive.
+    fn open(&self, drive: &Drive) -> Outcome {
+        if self.analyze {
+            Outcome::Analyze(drive.root.clone())
+        } else {
+            Outcome::Browse(drive.root.clone())
+        }
     }
 
     pub fn ui(&mut self, ctx: &Context, screen: Rect) -> Outcome {
@@ -129,9 +148,13 @@ impl DrivesView {
             |ui| {
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("  Drives")
-                        .font(theme::ui_bold_font(theme::TITLE_FONT_SIZE))
-                        .color(theme::text()),
+                    egui::RichText::new(if self.analyze {
+                        "  Analyze which drive?"
+                    } else {
+                        "  Drives"
+                    })
+                    .font(theme::ui_bold_font(theme::TITLE_FONT_SIZE))
+                    .color(theme::text()),
                 );
                 finder::divider(ui);
                 ui.add_space(4.0);
@@ -157,13 +180,15 @@ impl DrivesView {
                         self.selected = i;
                     }
                     if response.double_clicked() {
-                        chosen = Some(Outcome::Browse(drive.root.clone()));
+                        chosen = Some(self.open(drive));
                     }
                 }
                 finder::divider(ui);
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(if ferrite_core::eject::SUPPORTED {
+                    egui::RichText::new(if self.analyze {
+                        "Enter scans the whole drive · Esc closes"
+                    } else if ferrite_core::eject::SUPPORTED {
                         "Enter opens · A disk map · E eject · P properties · F format · Esc"
                     } else {
                         "Enter opens · A disk map · Esc closes"
@@ -178,7 +203,7 @@ impl DrivesView {
             return outcome;
         }
         match (self.selected(), enter, analyze, eject) {
-            (Some(d), true, _, _) => Outcome::Browse(d.root.clone()),
+            (Some(d), true, _, _) => self.open(d),
             (Some(d), _, true, _) => Outcome::Analyze(d.root.clone()),
             (Some(d), _, _, true) => Outcome::Eject(d.root.clone()),
             (Some(d), ..) if props => Outcome::Properties(d.root.clone()),

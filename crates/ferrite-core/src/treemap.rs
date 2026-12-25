@@ -126,6 +126,8 @@ pub enum CellKind {
     },
     /// This many items too small to draw one by one.
     Merged(usize),
+    /// Space in this many folders that could not be read.
+    Locked(usize),
 }
 
 /// One block of the nested map. Parents come before their contents.
@@ -173,7 +175,9 @@ fn fill(node: &Node, area: Area, parent: Option<u32>, depth: u16, out: &mut Vec<
             name: child.name.clone(),
             size: child.size,
             depth,
-            kind: if child.is_dir {
+            kind: if child.locked > 0 {
+                CellKind::Locked(child.locked)
+            } else if child.is_dir {
                 CellKind::Folder { header }
             } else {
                 CellKind::File
