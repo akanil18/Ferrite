@@ -22,6 +22,7 @@ pub mod layout;
 pub mod listing;
 pub mod logging;
 pub mod name_filter;
+pub mod named_trash;
 pub mod netprobe;
 pub mod new_file;
 pub mod opener;

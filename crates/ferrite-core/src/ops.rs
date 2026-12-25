@@ -109,6 +109,13 @@ impl TrashBackend for SystemTrash {
         if crate::recycle_bin::recycle(path)? {
             return Ok(());
         }
+        // macOS: into ~/.Trash ourselves, so undo can put it back (#1).
+        #[cfg(target_os = "macos")]
+        if let Some(home) = crate::named_trash::home_trash()
+            && crate::named_trash::same_volume(path, home.dir())
+        {
+            return home.trash(path);
+        }
         trash::delete(path).map_err(io::Error::other)
     }
 
@@ -145,10 +152,18 @@ impl TrashBackend for SystemTrash {
             not(target_os = "android")
         )
     )))]
-    fn restore(&self, _path: &Path) -> io::Result<()> {
+    fn restore(&self, path: &Path) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(home) = crate::named_trash::home_trash()
+            && home.holds(path)
+        {
+            return home.restore(path);
+        }
+        let _ = path;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "restoring from the trash is not supported on this system",
+            "only items Ferrite moved to the trash in this session can be put back \
+             on this system (items on other volumes can't); use Finder's Put Back",
         ))
     }
 }

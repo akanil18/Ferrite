@@ -460,8 +460,9 @@ Open work is tracked in
 [GitHub issues](https://github.com/akanil18/Ferrite/issues).
 
 **Known limitations** ([`limitation`](https://github.com/akanil18/Ferrite/issues?q=is%3Aissue+is%3Aopen+label%3Alimitation)):
-- On macOS, undoing a delete can't restore from the trash
-  ([#1](https://github.com/akanil18/Ferrite/issues/1)).
+- On macOS, undo puts back items Ferrite moved to `~/.Trash` in the same
+  session; items deleted from other volumes (or in an earlier run) need
+  Finder's Put Back.
 - On Linux, folder sizes outside the indexed folders update live only for
   changes at the top level of the open folder.
 - `config.toml` changes need a restart
