@@ -105,14 +105,31 @@ Runs on **Windows, Linux and macOS**.
 
 ## Getting started
 
-### Requirements
+### Download
+
+Release packages are on the
+[Releases page](https://github.com/akanil18/Ferrite/releases), built by
+`.github/workflows/release.yml` when a `v*` tag is pushed. Each one includes
+the pdfium library for PDF previews; the fonts are built into the program.
+
+| Platform | Package | Install |
+|---|---|---|
+| Windows (x64) | `Ferrite-<version>-windows-x64.zip` | Unzip anywhere and run `ferrite.exe` |
+| Linux (x64) | `ferrite_<version>_amd64.deb` or `.tar.gz` | `sudo apt install ./ferrite_<version>_amd64.deb`, or unpack and run `ferrite` |
+| macOS (Apple silicon) | `Ferrite-<version>-macos-arm64.dmg` | Drag Ferrite to Applications. The app is not signed: the first time, right-click it and choose Open |
+
+Settings live in the config folder listed under [Configuration](#configuration).
+
+### Build from source
+
+#### Requirements
 - **Rust 1.92** or newer (`rustup update`).
 - A **C compiler**, to build the bundled Lua interpreter: MSVC Build Tools on
   Windows, Xcode Command Line Tools on macOS, `gcc` or `clang` on Linux.
 - **Linux only:** the usual libraries for an eframe/winit app, such as
   `libxkbcommon`, Wayland or X11 libraries, and OpenGL.
 
-### Build and run
+#### Build and run
 
 ```sh
 git clone https://github.com/akanil18/Ferrite.git

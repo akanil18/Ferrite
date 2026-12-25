@@ -1,0 +1,162 @@
+name: Release
+
+# Builds release packages when a version tag (v1.2.3) is pushed, or by hand
+# (then the packages are only kept as workflow artifacts).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # The pdfium build pdfium-render's `pdfium_latest` binds to.
+  PDFIUM: chromium/8179
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            pdfium: pdfium-win-x64.tgz
+          - name: linux-x64
+            os: ubuntu-latest
+            pdfium: pdfium-linux-x64.tgz
+          - name: macos-arm64
+            os: macos-latest
+            pdfium: pdfium-mac-arm64.tgz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+      - name: Build
+        run: cargo build --release -p ferrite --locked
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Download pdfium
+        shell: bash
+        run: |
+          mkdir -p pdfium
+          curl -fsSL -o pdfium.tgz \
+            "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM}/${{ matrix.pdfium }}"
+          tar -xzf pdfium.tgz -C pdfium
+
+      - name: Package (Windows zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "Ferrite-${{ steps.version.outputs.version }}-windows-x64"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/ferrite.exe $dir
+          Copy-Item pdfium/bin/pdfium.dll $dir
+          Copy-Item README.md, LICENSE* $dir -ErrorAction SilentlyContinue
+          Copy-Item pdfium/LICENSE $dir/pdfium-LICENSE -ErrorAction SilentlyContinue
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+
+      - name: Package (Linux tar.gz and .deb)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          v=${{ steps.version.outputs.version }}
+          dir=Ferrite-$v-linux-x64
+          mkdir -p "$dir"
+          cp target/release/ferrite pdfium/lib/libpdfium.so README.md "$dir"/
+          cp LICENSE* "$dir"/ 2>/dev/null || true
+          tar -czf "$dir.tar.gz" "$dir"
+          # .deb: the binary in /usr/bin, pdfium in /usr/lib/ferrite (found
+          # by Ferrite through ../lib/ferrite next to its executable).
+          deb=ferrite_${v}_amd64
+          mkdir -p "$deb/DEBIAN" "$deb/usr/bin" "$deb/usr/lib/ferrite" \
+            "$deb/usr/share/applications"
+          cp target/release/ferrite "$deb/usr/bin/"
+          cp pdfium/lib/libpdfium.so "$deb/usr/lib/ferrite/"
+          cat > "$deb/usr/share/applications/ferrite.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Ferrite
+          Comment=Fast, keyboard-first file explorer
+          Exec=ferrite %f
+          Terminal=false
+          Categories=Utility;FileManager;
+          MimeType=inode/directory;
+          EOF
+          cat > "$deb/DEBIAN/control" <<EOF
+          Package: ferrite
+          Version: $v
+          Architecture: amd64
+          Maintainer: Ferrite
+          Depends: libxkbcommon0, libgl1
+          Description: Fast, keyboard-first desktop file explorer
+          EOF
+          dpkg-deb --build --root-owner-group "$deb"
+
+      - name: Package (macOS app in a .dmg)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          v=${{ steps.version.outputs.version }}
+          app=dmg/Ferrite.app/Contents
+          mkdir -p "$app/MacOS" "$app/Frameworks"
+          cp target/release/ferrite "$app/MacOS/"
+          cp pdfium/lib/libpdfium.dylib "$app/Frameworks/"
+          cat > "$app/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Ferrite</string>
+            <key>CFBundleIdentifier</key><string>dev.ferrite.app</string>
+            <key>CFBundleExecutable</key><string>ferrite</string>
+            <key>CFBundleVersion</key><string>$v</string>
+            <key>CFBundleShortVersionString</key><string>$v</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname Ferrite -srcfolder dmg -ov -format UDZO \
+            "Ferrite-$v-macos-arm64.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-${{ matrix.name }}
+          path: |
+            Ferrite-*.zip
+            Ferrite-*.tar.gz
+            Ferrite-*.dmg
+            ferrite_*.deb
+
+  publish:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "Ferrite $GITHUB_REF_NAME" --generate-notes
