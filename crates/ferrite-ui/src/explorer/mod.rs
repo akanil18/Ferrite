@@ -490,8 +490,8 @@ impl Explorer {
         dir: PathBuf,
         select: Option<String>,
     ) -> (Column, Column) {
-        let parent = match dir.parent() {
-            Some(up) => Column::load(workers, up.to_path_buf(), Some(dir_name(&dir))),
+        let parent = match parent_of(&dir) {
+            Some(up) => Column::load(workers, up, Some(dir_name(&dir))),
             None => Column::default(),
         };
         (parent, Column::load(workers, dir, select))
@@ -1092,7 +1092,7 @@ impl Explorer {
         let Some(here) = self.current.dir.clone() else {
             return false;
         };
-        let Some(up) = here.parent().map(Path::to_path_buf) else {
+        let Some(up) = parent_of(&here) else {
             return false;
         };
         self.current.clear_filter();
@@ -1102,10 +1102,8 @@ impl Explorer {
             self.current = Column::load(&mut self.workers, up.clone(), None);
         }
         self.current.select_name(dir_name(&here));
-        self.parent = match up.parent() {
-            Some(grand) => {
-                Column::load(&mut self.workers, grand.to_path_buf(), Some(dir_name(&up)))
-            }
+        self.parent = match parent_of(&up) {
+            Some(grand) => Column::load(&mut self.workers, grand, Some(dir_name(&up))),
             None => Column::default(),
         };
         self.selection_changed();
@@ -1247,9 +1245,22 @@ impl Explorer {
 
 /// Last path component, or the whole path for roots like `C:\`.
 fn dir_name(path: &Path) -> String {
+    if let Some(server) = ferrite_core::shares::share_parent(path) {
+        // `\\server\share`: listed as `share` in `\\server`.
+        let text = path.to_string_lossy();
+        let share = text[server.as_os_str().len()..].trim_matches('\\');
+        return share.to_owned();
+    }
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// The folder above `path`; a share's top folder goes up to its server.
+fn parent_of(path: &Path) -> Option<PathBuf> {
+    path.parent()
+        .map(Path::to_path_buf)
+        .or_else(|| ferrite_core::shares::share_parent(path))
 }
 
 /// Scroll offset that brings row `index` into a viewport, or `None` if it is

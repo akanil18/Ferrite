@@ -59,6 +59,8 @@ Runs on **Windows, Linux and macOS**.
   and `shell:Downloads`, and a program such as `cmd`, `wt` or `code .`
   starts in the current folder (a file or folder with that name wins; turn
   it off with `run_commands = false` under `[path_bar]` in `config.toml`).
+  On Windows, `\\server` lists the server's shared folders, and going up
+  from a share leads back to its server.
 
 ### Finding things
 - **Search** (`/`): searches every indexed file as you type, with filter

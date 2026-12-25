@@ -35,6 +35,7 @@ pub mod properties;
 pub mod recycle_bin;
 pub mod rename;
 pub mod settings;
+pub mod shares;
 pub mod shell_menu;
 pub mod shortcut;
 pub mod size_tree;

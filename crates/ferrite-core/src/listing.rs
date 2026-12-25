@@ -116,6 +116,20 @@ pub fn list_dir_with(
 ) {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
+        // `\\server` alone: its shared folders.
+        Err(_) if let Some(shares) = crate::shares::list_server(dir) => {
+            if !cancel.is_cancelled() {
+                match shares {
+                    Ok(mut entries) => {
+                        sort_entries_by(&mut entries, opts.sort, &|_| None);
+                        sink(ListingMsg::Hidden(0));
+                        sink(ListingMsg::Done(entries));
+                    }
+                    Err(err) => sink(ListingMsg::Failed(err)),
+                }
+            }
+            return;
+        }
         Err(_) if let Some((archive, inner)) = crate::archive::split(dir) => {
             return list_archive(&archive, &inner, opts, keep, cancel, sink);
         }
@@ -248,6 +262,23 @@ fn file_attributes(_meta: &fs::Metadata) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_bare_server_lists_its_shares() {
+        let mut last = None;
+        list_dir(Path::new(r"\\localhost"), &CancelToken::new(), |m| {
+            last = Some(m)
+        });
+        match last {
+            Some(ListingMsg::Done(entries)) => {
+                assert!(entries.iter().all(|e| e.is_dir() && !e.name.ends_with('$')))
+            }
+            // No Server service: the message names the server.
+            Some(ListingMsg::Failed(text)) => assert!(text.contains("localhost"), "{text}"),
+            _ => panic!("no answer"),
+        }
+    }
 
     #[test]
     fn lists_folders_inside_archives() {
