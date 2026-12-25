@@ -10,6 +10,8 @@ pub struct Style {
     pub code: bool,
     pub link: bool,
     pub strike: bool,
+    /// Inline math, already turned into Unicode.
+    pub math: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +48,10 @@ pub enum Block {
         cells: Vec<String>,
     },
     Rule,
+    /// Display math (`$$...$$`), already turned into Unicode.
+    Math {
+        text: String,
+    },
 }
 
 /// What text is being collected into.
@@ -218,8 +224,10 @@ fn heading_level(level: HeadingLevel) -> u8 {
 
 /// Parses Markdown (CommonMark plus tables, strikethrough, task lists).
 pub fn parse(text: &str) -> Vec<Block> {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
     let mut b = Builder {
         blocks: Vec::new(),
         runs: Vec::new(),
@@ -253,10 +261,27 @@ pub fn parse(text: &str) -> Vec<Block> {
                     *marker = if done { "☑" } else { "☐" }.to_owned();
                 }
             }
-            Event::InlineMath(t)
-            | Event::DisplayMath(t)
-            | Event::Html(t)
-            | Event::InlineHtml(t) => b.text(&t),
+            Event::InlineMath(t) => {
+                let saved = b.style;
+                b.style.math = true;
+                b.text(&crate::math::to_unicode(&t));
+                b.style = saved;
+            }
+            Event::DisplayMath(t) => {
+                // A display formula on its own line ends the paragraph
+                // around it (which continues after it).
+                let reopen = match &b.open {
+                    Some(Open::Paragraph) => Some(Open::Paragraph),
+                    Some(Open::Item(depth, _)) => Some(Open::Item(*depth, String::new())),
+                    _ => None,
+                };
+                b.flush();
+                b.blocks.push(Block::Math {
+                    text: crate::math::to_unicode(&t),
+                });
+                b.open = reopen;
+            }
+            Event::Html(t) | Event::InlineHtml(t) => b.text(&t),
             _ => {}
         }
     }
@@ -272,6 +297,19 @@ pub fn plain(runs: &[Run]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn math_becomes_unicode() {
+        let blocks = parse("Area is $\\pi r^2$.\n\n$$\\sum_{i=1}^{n} i$$\n");
+        let Block::Paragraph { runs } = &blocks[0] else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(plain(runs), "Area is π r².");
+        assert!(runs.iter().any(|r| r.style.math && r.text == "π r²"));
+        assert!(blocks.contains(&Block::Math {
+            text: "∑_(i=1)^n i".to_owned()
+        }));
+    }
 
     #[test]
     fn parses_common_blocks() {

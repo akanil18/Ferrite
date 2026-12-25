@@ -35,7 +35,7 @@ Runs on **Windows, Linux and macOS**.
   scrolls at 60 fps.
 - **Rich previews:**
   - code with syntax highlighting;
-  - Markdown;
+  - Markdown, with `$…$` and `$$…$$` math shown as Unicode (∑, √, ℝ, x²);
   - images (with resolution and size);
   - zip/tar/tar.gz contents, without extracting;
   - the first page of PDFs (optional);
@@ -316,7 +316,7 @@ they can be tested headless.
 ferrite/
 ├── app/                     eframe binary that wires everything together
 ├── assets/
-│   ├── fonts/               Host Grotesk and DM Mono (SIL OFL)
+│   ├── fonts/               Host Grotesk, DM Mono, Noto Sans Math subset (SIL OFL)
 │   └── plugins/             the example plugin
 └── crates/
     ├── ferrite-core/        file ops + undo log, rename, config, frecency,
@@ -475,5 +475,5 @@ to match WizTree and go further:
 ## License
 
 Ferrite is dual-licensed under **MIT or Apache-2.0**, at your option. The
-bundled fonts, Host Grotesk and DM Mono, are under the SIL Open Font License
+bundled fonts, Host Grotesk, DM Mono and a Noto Sans Math subset, are under the SIL Open Font License
 (see [`assets/fonts`](assets/fonts)).

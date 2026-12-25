@@ -285,7 +285,10 @@ fn runs_job(runs: &[Run], size: f32, bold: bool, color: egui::Color32, width: f3
                 color
             },
         );
-        format.italics = run.style.italic;
+        format.italics = run.style.italic || run.style.math;
+        if run.style.math {
+            format.color = theme::text();
+        }
         if run.style.code {
             format.background = theme::with_opacity(theme::text(), 0.07);
             format.color = theme::peach();
@@ -420,6 +423,18 @@ fn markdown(ui: &mut Ui, rect: Rect, id: egui::Id, blocks: &[Block], truncated: 
                                 .hline(ui.max_rect().x_range(), y, theme::divider());
                             ui.add_space(3.0);
                         }
+                    }
+                    Block::Math { text } => {
+                        ui.add_space(4.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(text)
+                                    .font(theme::ui_font(body + 2.0))
+                                    .italics()
+                                    .color(theme::text()),
+                            );
+                        });
+                        ui.add_space(8.0);
                     }
                     Block::Rule => {
                         ui.add_space(6.0);

@@ -13,6 +13,7 @@ pub mod archive;
 pub mod code;
 pub mod image;
 pub mod markdown;
+pub mod math;
 pub mod pdf;
 pub mod text;
 
