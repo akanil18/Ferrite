@@ -180,7 +180,7 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
     let body = ui.max_rect();
     let layout = columns_layout(body, ex.show_preview, &ex.widths);
     let mut click = None;
-    let mut drag_start = None;
+    let mut gestures = Gestures::default();
     let mut columns = Vec::new();
     ex.visible.clear();
     let visual = ex.visual_range();
@@ -243,7 +243,7 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
             role,
             &info,
             &mut ex.visible,
-            &mut drag_start,
+            &mut gestures,
         ) {
             click = Some((role, index, double));
         }
@@ -253,11 +253,32 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
         .columns
         .iter()
         .find(|(r, _)| *r == ColumnRole::Current)
+        && let Some(pos) = selection_box(ui, ex, rect, mods)
     {
-        selection_box(ui, ex, rect, mods);
+        ex.menu_request = Some((pos, false));
+    }
+    if let Some((role, index, pos)) = gestures.menu {
+        // Right-clicking outside the selection selects that row first.
+        let name = match role {
+            ColumnRole::Parent => &ex.parent,
+            ColumnRole::Current => &ex.current,
+            ColumnRole::Child => &ex.child,
+        }
+        .entries
+        .get(index)
+        .map(|e| e.name.clone());
+        let kept = role == ColumnRole::Current
+            && (ex.visual_range().is_some_and(|r| r.contains(&index))
+                || name
+                    .as_ref()
+                    .is_some_and(|n| ex.picked.as_ref().is_some_and(|(_, p)| p.contains(n))));
+        if !kept {
+            ex.click_with(role, index, egui::Modifiers::NONE);
+        }
+        ex.menu_request = Some((pos, true));
     }
 
-    if let Some((role, index)) = drag_start {
+    if let Some((role, index)) = gestures.drag_start {
         let paths = ex.drag_paths(role, index);
         if !paths.is_empty() {
             ex.drag = Some(Drag {
@@ -291,7 +312,13 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
 
 /// Dragging in the empty space under the current column's rows draws a
 /// box that picks the rows it touches (Ctrl adds to the picks).
-fn selection_box(ui: &mut Ui, ex: &mut Explorer, column: Rect, mods: egui::Modifiers) {
+/// Returns where the empty space was right-clicked, for the folder menu.
+fn selection_box(
+    ui: &mut Ui,
+    ex: &mut Explorer,
+    column: Rect,
+    mods: egui::Modifiers,
+) -> Option<Pos2> {
     let rows_bottom = ex
         .visible
         .iter()
@@ -311,14 +338,13 @@ fn selection_box(ui: &mut Ui, ex: &mut Explorer, column: Rect, mods: egui::Modif
         if response.clicked() && !mods.command {
             ex.select_none();
         }
+        if response.secondary_clicked() {
+            return response.interact_pointer_pos();
+        }
     }
-    let Some(start) = ex.box_start else {
-        return;
-    };
+    let start = ex.box_start?;
     let (pointer, down) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
-    let Some(pointer) = pointer else {
-        return;
-    };
+    let pointer = pointer?;
     let area = Rect::from_two_pos(start, pointer).intersect(column);
     ex.pick_in_box(area, mods.command);
     ui.painter().rect(
@@ -331,6 +357,7 @@ fn selection_box(ui: &mut Ui, ex: &mut Explorer, column: Rect, mods: egui::Modif
     if !down {
         ex.box_start = None;
     }
+    None
 }
 
 /// Folder rows first (they win over the column behind them), then columns.
@@ -359,6 +386,15 @@ fn drop_zones(ex: &Explorer, columns: &[(Rect, Option<PathBuf>)]) -> Vec<DropZon
     rows.chain(cols).collect()
 }
 
+/// Pointer gestures that started on a row this frame.
+#[derive(Default)]
+struct Gestures {
+    /// A drag began on this row.
+    drag_start: Option<(ColumnRole, usize)>,
+    /// This row was right-clicked at this position.
+    menu: Option<(ColumnRole, usize, Pos2)>,
+}
+
 /// One column. Returns `(row, double_clicked)` when a row was clicked.
 fn column_view(
     ui: &mut Ui,
@@ -367,7 +403,7 @@ fn column_view(
     role: ColumnRole,
     info: &RowInfo,
     visible: &mut Vec<VisibleRow>,
-    drag_start: &mut Option<(ColumnRole, usize)>,
+    gestures: &mut Gestures,
 ) -> Option<(usize, bool)> {
     let mut ui = ui.new_child(UiBuilder::new().max_rect(rect));
     ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -445,9 +481,12 @@ fn column_view(
                     today,
                 }),
             };
-            let (rect, click, dragged) = row(ui, entry, style, role, extra);
+            let (rect, click, dragged, secondary) = row(ui, entry, style, role, extra);
             if dragged {
-                *drag_start = Some((role, i));
+                gestures.drag_start = Some((role, i));
+            }
+            if let Some(pos) = secondary {
+                gestures.menu = Some((role, i, pos));
             }
             if ui.clip_rect().contains(rect.center()) {
                 visible.push(VisibleRow {
@@ -610,7 +649,7 @@ fn row(
     style: RowStyle,
     role: ColumnRole,
     extra: RowExtra<'_>,
-) -> (Rect, Option<bool>, bool) {
+) -> (Rect, Option<bool>, bool, Option<Pos2>) {
     let selected = style == RowStyle::Selected;
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::ROW_HEIGHT),
@@ -730,11 +769,15 @@ fn row(
         None
     };
     let dragged = response.drag_started();
+    let secondary = response
+        .secondary_clicked()
+        .then(|| response.interact_pointer_pos())
+        .flatten();
     if elided {
         // The name is cut short: show all of it on hover.
         response.on_hover_text(&entry.name);
     }
-    (rect, click, dragged)
+    (rect, click, dragged, secondary)
 }
 
 /// `report.pdf` → `report`; dotfiles and names without a dot stay whole.

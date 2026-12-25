@@ -31,6 +31,7 @@ pub mod properties;
 pub mod recycle_bin;
 pub mod rename;
 pub mod settings;
+pub mod shell_menu;
 pub mod shortcut;
 pub mod space_history;
 pub mod sys_clipboard;

@@ -15,6 +15,7 @@ use crate::checksum_view::{self, ChecksumView};
 use crate::chrome::{self, Mode, Shell};
 use crate::confirm::{self, Confirm};
 use crate::conflict_view::{self, ConflictView};
+use crate::context_menu::{self, ContextMenu};
 use crate::disk_map;
 use crate::drives_view::{self, DrivesView};
 use crate::explorer::view::{self, ColumnWidths, DropZone};
@@ -150,6 +151,10 @@ pub struct FerriteApp {
     preset_picker: Option<Picker<Preset>>,
     drives: Option<DrivesView>,
     properties: Option<PropertiesView>,
+    context_menu: Option<ContextMenu>,
+    /// The Windows shell menu, open on its own thread.
+    shell_menu:
+        Option<crossbeam_channel::Receiver<Result<ferrite_core::shell_menu::Picked, String>>>,
     /// A yes/no question about Recycle Bin items to delete for good.
     confirm: Option<(Confirm, Vec<ferrite_core::bin::Item>)>,
     /// Ask to empty the Recycle Bin once its listing arrives.
@@ -284,6 +289,8 @@ impl FerriteApp {
             conflict_view: ConflictView::default(),
             drives: None,
             properties: None,
+            context_menu: None,
+            shell_menu: None,
             extract_to: None,
             cleanup_settings: Default::default(),
             space_history: Default::default(),
@@ -851,6 +858,7 @@ impl FerriteApp {
         self.conflict_ui(&ctx, ui.max_rect());
         self.drives_ui(&ctx, ui.max_rect());
         self.properties_ui(&ctx, ui.max_rect());
+        self.context_menu_ui(&ctx, ui.max_rect());
         self.confirm_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
@@ -1144,6 +1152,7 @@ impl FerriteApp {
             || self.file_ops.conflict().is_some()
             || self.drives.is_some()
             || self.properties.is_some()
+            || self.context_menu.is_some()
             || self.confirm.is_some()
         {
             return; // they read their own keys while drawing
@@ -1677,6 +1686,7 @@ impl FerriteApp {
                 .toasts
                 .info("Open Clean up suggestions first (Shift+C)"),
             Action::Drives => self.drives = Some(DrivesView::default()),
+            Action::ContextMenu => self.context_menu_from_keys(),
             Action::RecycleBin => self.open_list(TimelineView::recycle_bin()),
             Action::EmptyRecycleBin => {
                 self.empty_bin_when_loaded = true;
@@ -3291,6 +3301,109 @@ impl FerriteApp {
         }
         if ready && std::mem::take(&mut self.empty_bin_when_loaded) {
             self.confirm_purge(all);
+        }
+    }
+
+    /// Opens the right-click menu a pane asked for, draws it, and does
+    /// what was picked.
+    fn context_menu_ui(&mut self, ctx: &Context, screen: Rect) {
+        self.pump_shell_menu();
+        if let Some((pos, on_items)) = self.explorer.menu_request.take() {
+            self.open_context_menu(pos, on_items);
+        }
+        for pane in self.panes.values_mut() {
+            pane.menu_request = None;
+        }
+        let Some(menu) = &mut self.context_menu else {
+            return;
+        };
+        let on_items = menu.on_items;
+        match menu.ui(ctx, screen, &self.keymap) {
+            context_menu::Outcome::Open => {}
+            context_menu::Outcome::Close => self.context_menu = None,
+            context_menu::Outcome::Run(action) => {
+                self.context_menu = None;
+                if action == Action::Properties && !on_items {
+                    if let Some(dir) = self.explorer.current.dir.clone() {
+                        let waker = self.workers.waker();
+                        self.properties = Some(PropertiesView::new(vec![dir], waker));
+                    }
+                } else {
+                    self.dispatch(action);
+                }
+            }
+            context_menu::Outcome::More => {
+                self.context_menu = None;
+                let targets = if on_items {
+                    self.explorer.targets()
+                } else {
+                    self.explorer.current.dir.clone().into_iter().collect()
+                };
+                self.open_shell_menu(targets);
+            }
+        }
+    }
+
+    fn open_context_menu(&mut self, pos: egui::Pos2, on_items: bool) {
+        let archive = on_items
+            && self
+                .explorer
+                .current
+                .selected_entry()
+                .is_some_and(|e| ferrite_core::archive::format_of(&e.name).is_some());
+        self.context_menu = Some(ContextMenu::new(pos, on_items, archive));
+    }
+
+    /// Shift+F10: the menu under the selected row.
+    fn context_menu_from_keys(&mut self) {
+        let selected = self.explorer.current.selected;
+        let pos = self
+            .explorer
+            .visible
+            .iter()
+            .find(|r| r.role == ColumnRole::Current && Some(r.index) == selected)
+            .map(|r| egui::pos2(r.rect.left() + 48.0, r.rect.bottom() - 6.0));
+        match pos {
+            Some(pos) => self.open_context_menu(pos, true),
+            None => self.open_context_menu(egui::pos2(200.0, 200.0), false),
+        }
+    }
+
+    fn open_shell_menu(&mut self, targets: Vec<PathBuf>) {
+        if targets.is_empty() || self.shell_menu.is_some() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if cfg!(test) {
+            // Tests never pop up a real menu.
+            drop(tx);
+            self.shell_menu = Some(rx);
+            return;
+        }
+        let waker = self.workers.waker();
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-shell-menu".into())
+            .spawn(move || {
+                let _ = tx.send(ferrite_core::shell_menu::show(&targets));
+                waker();
+            });
+        match spawned {
+            Ok(_) => self.shell_menu = Some(rx),
+            Err(err) => self.toasts.error(format!("Could not show the menu: {err}")),
+        }
+    }
+
+    fn pump_shell_menu(&mut self) {
+        use ferrite_core::shell_menu::Picked;
+        let Some(result) = self.shell_menu.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.shell_menu = None;
+        match result {
+            Ok(Picked::Verb(verb)) if verb == "delete" => self.dispatch(Action::Trash),
+            Ok(Picked::Verb(verb)) if verb == "rename" => self.dispatch(Action::Rename),
+            Ok(_) => {}
+            Err(err) => self.toasts.error(format!("Windows menu: {err}")),
         }
     }
 
@@ -5177,6 +5290,46 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(press, |ui| app.ui(ui));
+    }
+
+    #[test]
+    fn the_context_menu_runs_actions_and_folder_properties() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.settle();
+        app.dispatch(Action::ContextMenu);
+        let menu = app.context_menu.as_ref().expect("menu");
+        assert!(menu.on_items || app.explorer.visible.is_empty());
+        // The folder menu's Properties shows the folder itself.
+        app.context_menu = Some(ContextMenu::new(egui::Pos2::ZERO, false, false));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.ui(ui));
+        let mut keys = input;
+        for key in [egui::Key::ArrowUp, egui::Key::Enter] {
+            keys.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run_ui(keys, |ui| app.ui(ui));
+        assert!(app.context_menu.is_none());
+        if ferrite_core::shell_menu::SUPPORTED {
+            // Up from the top wraps to "Show more options": the shell menu.
+            assert!(app.shell_menu.is_some());
+        } else {
+            assert!(app.properties.is_some(), "Folder properties");
+        }
     }
 
     #[test]

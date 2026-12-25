@@ -437,6 +437,9 @@ pub struct Explorer {
     pub hide_extensions: bool,
     /// Detail columns (size, %, items, modified) in the current column.
     pub details: bool,
+    /// A right-click asked for a menu here: on the selected items (`true`)
+    /// or on the folder's empty space.
+    pub menu_request: Option<(egui::Pos2, bool)>,
     /// Folders visited, for back and forward.
     history: History,
     /// What was selected in the current folder as of the last poll (the
@@ -478,6 +481,7 @@ impl Explorer {
             last_selected: None,
             hide_extensions: false,
             details: false,
+            menu_request: None,
         }
     }
 

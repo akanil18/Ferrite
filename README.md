@@ -216,6 +216,7 @@ command palette:
 | `Shift+C` | Clean up suggestions: build output, caches, temp files, old downloads (`Shift+X` trashes a whole group, with undo; add rules under `[cleanup]` in `config.toml`) |
 | `Ctrl+Alt+N` | New text file (palette: "New…" for other types and shortcuts) |
 | `Alt+Enter` | Properties: type, sizes (also on disk), contents, dates, opens with; R / H toggle read-only / hidden (undoable); W opens the Windows dialog |
+| Right-click, `Shift+F10` | Context menu with Ferrite actions; on Windows, "Show more options" opens the full shell menu (Open with, Send to, Share, extension entries) |
 | `F12` | Show frame times |
 
 ---
