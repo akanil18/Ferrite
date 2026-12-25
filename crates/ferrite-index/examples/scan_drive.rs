@@ -19,7 +19,7 @@ fn main() {
         .unwrap_or(600);
     let start = Instant::now();
     let mut index = IndexHandle::start(CrawlOptions::new(Vec::new()), || {});
-    index.scan(&root);
+    index.scan(&root, false);
     index.sizes(&root);
     index.tree(&root);
     while start.elapsed() < Duration::from_secs(limit) {

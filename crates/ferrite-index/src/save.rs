@@ -1,16 +1,17 @@
 //! The index on disk, so search works at once on the next start: a version
-//! tag, a checksum, then the arrays as they are in memory (little endian).
+//! tag, the arrays as they are in memory (little endian), then a checksum.
 //! Anything unexpected in the file means "no saved index".
 
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ferrite_core::change_journal::Mark;
 
 use crate::crawl::CrawlOptions;
 use crate::index::{Index, NONE, Names};
 
-const MAGIC: &[u8; 8] = b"FERRIDX1";
+const MAGIC: &[u8; 8] = b"FERRIDX2";
 const HASH: usize = blake3::OUT_LEN;
 
 /// Tells saved indexes of other roots or skip lists apart.
@@ -18,57 +19,59 @@ fn fingerprint(options: &CrawlOptions) -> [u8; HASH] {
     *blake3::hash(format!("{:?}{:?}", options.roots, options.skip).as_bytes()).as_bytes()
 }
 
-/// Writes `index` and its journal positions, replacing the file in one
-/// step. Names no entry uses any more are left out.
-pub fn save(
-    path: &Path,
-    options: &CrawlOptions,
-    index: &Index,
-    marks: &[Mark],
-) -> std::io::Result<()> {
-    let mut names = Names::default();
-    let ids: Vec<u32> = (0..index.len() as u32)
-        .map(|id| names.add(index.name(id)) | (index.name[id as usize] & (1 << 31)))
-        .collect();
+/// An index with what is needed to go on from it.
+#[derive(Clone, Debug, Default)]
+pub struct Saved {
+    pub index: Index,
+    /// Where the change journals stood; empty if they can't be used.
+    pub marks: Vec<Mark>,
+    /// Folders that could not be read.
+    pub denied: u64,
+}
 
+/// Writes `saved`, replacing the file in one step.
+pub fn save(path: &Path, options: &CrawlOptions, saved: &Saved) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     // Two windows of Ferrite may save at the same time.
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written =
-        write(&tmp, options, index, marks, &names, &ids).and_then(|()| std::fs::rename(&tmp, path));
+    let written = std::fs::File::create(&tmp)
+        .and_then(|file| {
+            write(&file, options, saved)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp); // our own half-written file
     }
     written
 }
 
-fn write(
-    tmp: &Path,
-    options: &CrawlOptions,
-    index: &Index,
-    marks: &[Mark],
-    names: &Names,
-    ids: &[u32],
-) -> std::io::Result<()> {
-    use std::io::Seek;
+/// Writes the bytes [`parse`] reads. Names no entry uses any more are left
+/// out.
+pub fn write(out: impl Write, options: &CrawlOptions, saved: &Saved) -> std::io::Result<()> {
+    let index = &saved.index;
+    let mut names = Names::default();
+    let ids: Vec<u32> = (0..index.len() as u32)
+        .map(|id| names.add(index.name(id)) | (index.name[id as usize] & (1 << 31)))
+        .collect();
     let mut out = Hashing {
-        file: BufWriter::with_capacity(1 << 18, std::fs::File::create(tmp)?),
+        out: BufWriter::with_capacity(1 << 18, out),
         hasher: blake3::Hasher::new(),
     };
-    out.file.write_all(MAGIC)?;
-    out.file.write_all(&[0; HASH])?; // filled in at the end
+    out.put(MAGIC)?;
     out.put(&fingerprint(options))?;
-    out.number(marks.len() as u64)?;
-    for m in marks {
+    out.number(saved.denied)?;
+    out.number(saved.marks.len() as u64)?;
+    for m in &saved.marks {
         out.number(m.drive.len() as u64)?;
         out.put(m.drive.as_bytes())?;
         out.number(m.journal)?;
         out.put(&m.next.to_le_bytes())?;
     }
     out.array(&index.parent)?;
-    out.array(ids)?;
+    out.array(&ids)?;
     out.array(&index.size)?;
     out.array(&index.modified)?;
     out.array(&names.ends)?;
@@ -80,22 +83,19 @@ fn write(
         out.number(*size)?;
     }
     let hash = out.hasher.finalize();
-    out.file
-        .seek(std::io::SeekFrom::Start(MAGIC.len() as u64))?;
-    out.file.write_all(hash.as_bytes())?;
-    out.file.flush()?;
-    out.file.get_ref().sync_all()
+    out.out.write_all(hash.as_bytes())?;
+    out.out.flush()
 }
 
-struct Hashing {
-    file: BufWriter<std::fs::File>,
+struct Hashing<W: Write> {
+    out: BufWriter<W>,
     hasher: blake3::Hasher,
 }
 
-impl Hashing {
+impl<W: Write> Hashing<W> {
     fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.hasher.update(bytes);
-        self.file.write_all(bytes)
+        self.out.write_all(bytes)
     }
 
     fn number(&mut self, n: u64) -> std::io::Result<()> {
@@ -114,8 +114,28 @@ impl Hashing {
     }
 }
 
-/// The index saved for these options, and where the journals stood.
-pub fn load(path: &Path, options: &CrawlOptions) -> Option<(Index, Vec<Mark>)> {
+/// Writes `saved` on a helper thread.
+pub(crate) fn save_in_background(file: PathBuf, options: CrawlOptions, saved: Saved) {
+    let spawned = std::thread::Builder::new()
+        .name("ferrite-save-index".into())
+        .spawn(move || {
+            ferrite_core::priority::lower_current_thread();
+            if let Err(err) = save(&file, &options, &saved) {
+                log::warn!("could not save {}: {err}", file.display());
+            }
+        });
+    if let Err(err) = spawned {
+        log::warn!("could not save the index: {err}");
+    }
+}
+
+/// How long ago the file was written.
+pub(crate) fn age(file: &Path) -> Option<Duration> {
+    file.metadata().ok()?.modified().ok()?.elapsed().ok()
+}
+
+/// The index saved for these options.
+pub fn load(path: &Path, options: &CrawlOptions) -> Option<Saved> {
     let bytes = std::fs::read(path).ok()?;
     let loaded = parse(&bytes, options);
     if loaded.is_none() {
@@ -124,16 +144,20 @@ pub fn load(path: &Path, options: &CrawlOptions) -> Option<(Index, Vec<Mark>)> {
     loaded
 }
 
-fn parse(bytes: &[u8], options: &CrawlOptions) -> Option<(Index, Vec<Mark>)> {
-    let bytes = bytes.strip_prefix(MAGIC)?;
-    let (hash, body) = bytes.split_at_checked(HASH)?;
+/// Reads what [`write`] wrote for the same options.
+pub fn parse(bytes: &[u8], options: &CrawlOptions) -> Option<Saved> {
+    if !bytes.starts_with(MAGIC) {
+        return None;
+    }
+    let (body, hash) = bytes.split_at_checked(bytes.len().checked_sub(HASH)?)?;
     if blake3::hash(body).as_bytes() != hash {
         return None;
     }
-    let mut r = Reader(body);
+    let mut r = Reader(body.strip_prefix(MAGIC)?);
     if r.take(HASH)? != fingerprint(options) {
         return None;
     }
+    let denied = r.number()?;
     let mut marks = Vec::new();
     for _ in 0..r.number()? {
         let len = r.length()?;
@@ -158,7 +182,11 @@ fn parse(bytes: &[u8], options: &CrawlOptions) -> Option<(Index, Vec<Mark>)> {
     }
     check(&index).then_some(())?;
     index.fill_path_len();
-    Some((index, marks))
+    Some(Saved {
+        index,
+        marks,
+        denied,
+    })
 }
 
 /// The checksum catches damage; this keeps a bug in an older version from
@@ -213,7 +241,6 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
     use crate::index::Record;
-    use std::path::PathBuf;
 
     fn sample() -> Index {
         let rec = |p: &str, size, dir| Record::new(Path::new(p), size, 77, dir);
@@ -248,10 +275,16 @@ mod tests {
         }];
         assert!(load(&file, &options).is_none());
         let index = sample();
-        save(&file, &options, &index, &marks).unwrap();
-        let (loaded, loaded_marks) = load(&file, &options).unwrap();
+        let saved = Saved {
+            index: index.clone(),
+            marks: marks.clone(),
+            denied: 3,
+        };
+        save(&file, &options, &saved).unwrap();
+        let back = load(&file, &options).unwrap();
+        let loaded = back.index;
         assert_eq!(all(&loaded), all(&index));
-        assert_eq!(loaded_marks, marks);
+        assert_eq!((back.marks, back.denied), (marks, 3));
         assert!(!loaded.names.text.contains("gone"), "unused names go");
         assert!(loaded.find(Path::new("/r/a/disk.img")).is_some());
         assert_eq!(
@@ -286,7 +319,12 @@ mod tests {
         let file = tmp.path().join("index.bin");
         let options = CrawlOptions::new(vec!["/r".into()]);
         let start = std::time::Instant::now();
-        save(&file, &options, &index, &[]).unwrap();
+        let saved = Saved {
+            index,
+            ..Saved::default()
+        };
+        save(&file, &options, &saved).unwrap();
+        let index = saved.index;
         println!(
             "{} entries in {} KB, saved in {:?} as {} KB",
             index.len(),
@@ -299,7 +337,7 @@ mod tests {
             let start = std::time::Instant::now();
             let bytes = std::fs::read(&file).unwrap();
             let read = start.elapsed();
-            let (loaded, _) = parse(&bytes, &options).unwrap();
+            let loaded = parse(&bytes, &options).unwrap().index;
             println!("loaded in {:?} (reading {read:?})", start.elapsed());
             assert_eq!(loaded.len(), index.len());
         }

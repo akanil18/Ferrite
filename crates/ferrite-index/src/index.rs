@@ -51,6 +51,22 @@ impl Record {
     pub fn path_buf(&self) -> PathBuf {
         PathBuf::from(&*self.path)
     }
+
+    fn stat(&self) -> Stat {
+        Stat {
+            size: self.size,
+            modified: self.modified,
+            is_dir: self.is_dir,
+        }
+    }
+}
+
+/// What the index keeps about an entry besides its name.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stat {
+    pub size: u64,
+    pub modified: i64,
+    pub is_dir: bool,
 }
 
 /// A search hit: a record and its match score (higher is better).
@@ -155,6 +171,16 @@ impl Index {
         self.parent.is_empty()
     }
 
+    /// Files and their bytes.
+    pub fn totals(&self) -> (u64, u64) {
+        (0..self.len() as u32)
+            .into_par_iter()
+            .with_min_len(CHUNK)
+            .filter(|&id| !self.is_dir(id))
+            .map(|id| (1, self.size(id)))
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
     pub fn name(&self, id: u32) -> &str {
         self.names.get(self.name[id as usize] & !DIR)
     }
@@ -249,23 +275,31 @@ impl Index {
                     .ancestors()
                     .any(|a| known.contains_key(trimmed(&a.to_string_lossy())));
                 if r.is_dir && !has_ancestor {
-                    return self.push(NONE, &r.path, r);
+                    return self.push(NONE, &r.path, r.stat());
                 }
                 let dir = Record::new(Path::new(folder), 0, 0, true);
                 let id = if has_ancestor {
                     self.place(known, &dir)
                 } else {
-                    self.push(NONE, folder, &dir)
+                    self.push(NONE, folder, dir.stat())
                 };
                 known.insert(folder.into(), id);
                 id
             }
         };
-        self.push(parent, r.name(), r)
+        self.push(parent, r.name(), r.stat())
     }
 
-    fn push(&mut self, parent: u32, name: &str, r: &Record) -> u32 {
+    /// Adds an entry inside `parent` (which has to be there already).
+    fn push(&mut self, parent: u32, name: &str, stat: Stat) -> u32 {
+        let name = self.names.add(name);
+        self.push_named(parent, name, stat)
+    }
+
+    /// Like [`Self::push`], for a name already in [`Self::names`].
+    pub(crate) fn push_named(&mut self, parent: u32, name: u32, stat: Stat) -> u32 {
         let id = self.len() as u32;
+        let name_len = self.names.get(name).len().min(usize::from(u16::MAX));
         let above = match parent {
             NONE => 0,
             p => self.path_len[p as usize].saturating_add(1),
@@ -274,15 +308,14 @@ impl Index {
         self.name.push(0);
         self.size.push(0);
         self.modified.push(0);
-        self.path_len
-            .push(above.saturating_add(name.len().min(usize::from(u16::MAX)) as u16));
-        self.set(id, name, r);
+        self.path_len.push(above.saturating_add(name_len as u16));
+        self.set(id, name, stat);
         id
     }
 
-    fn set(&mut self, id: u32, name: &str, r: &Record) {
+    fn set(&mut self, id: u32, name: u32, r: Stat) {
         let i = id as usize;
-        self.name[i] = self.names.add(name) | if r.is_dir { DIR } else { 0 };
+        self.name[i] = name | if r.is_dir { DIR } else { 0 };
         self.modified[i] = r.modified.clamp(0, i64::from(u32::MAX)) as u32;
         match u32::try_from(r.size) {
             Ok(size) if size != BIG => {
@@ -410,11 +443,11 @@ impl Index {
             let key = trimmed(&r.path);
             if let Some(&id) = known.get(key) {
                 let name = if self.parent[id as usize] == NONE {
-                    self.name(id).to_owned()
+                    self.name[id as usize] & !DIR
                 } else {
-                    r.name().to_owned()
+                    self.names.add(r.name())
                 };
-                self.set(id, &name, &r);
+                self.set(id, name, r.stat());
             } else {
                 let id = self.place(&mut known, &r);
                 known.insert(key.into(), id);

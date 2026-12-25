@@ -4331,7 +4331,7 @@ impl FerriteApp {
         self.drives = None;
         self.close_timeline();
         if let Some(index) = &mut self.index {
-            index.scan(&root);
+            index.scan(&root, false);
             // Ask again: the scan answers from here on.
             self.sizes_for = None;
             self.nested_map = NestedMap::default();
