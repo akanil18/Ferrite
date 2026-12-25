@@ -128,8 +128,112 @@ pub fn set_palette(palette: Palette) {
 
 #[derive(serde::Deserialize)]
 struct ThemeFile {
+    /// `"dark"` (the design), `"high-contrast"` or `"light"`.
+    preset: Option<String>,
     #[serde(default)]
     colors: std::collections::BTreeMap<String, String>,
+}
+
+impl Palette {
+    /// Black background, white text and brighter accents; every text color
+    /// meets WCAG AA (4.5:1) against every background.
+    pub const HIGH_CONTRAST: Palette = Palette {
+        bg_app: hex(0x000000),
+        panel: hex(0x000000),
+        bar: hex(0x101010),
+        status: hex(0x101010),
+        sunk: hex(0x060606),
+        popup: hex(0x161616),
+        text: hex(0xFFFFFF),
+        selection: hex(0x8A2C00),
+        ember: hex(0xFF9A5C),
+        teal: hex(0x155A5E),
+        folder: hex(0xFFD27F),
+        file: hex(0xA6E3DC),
+        success: hex(0xA6F5B5),
+        peach: hex(0xFFB07A),
+        git_modified: hex(0xFFD060),
+        git_ignored: hex(0xB4AAA0),
+        // Disk map fills keep the design's colors.
+        ..Palette::DEFAULT
+    };
+
+    /// Warm light theme in the same spirit as the dark design.
+    pub const LIGHT: Palette = Palette {
+        bg_app: hex(0xE6DFD5),
+        panel: hex(0xF8F4EE),
+        bar: hex(0xEFE8DE),
+        status: hex(0xECE5DA),
+        sunk: hex(0xFFFFFF),
+        popup: hex(0xFFFFFF),
+        text: hex(0x1E1814),
+        selection: hex(0xF3C6AA),
+        ember: hex(0x963B08),
+        teal: hex(0xA6D6D8),
+        folder: hex(0xA87420),
+        file: hex(0x3C7A73),
+        success: hex(0x236B32),
+        peach: hex(0x9A4012),
+        git_modified: hex(0x7A5400),
+        git_ignored: hex(0x7A7068),
+        ..Palette::DEFAULT
+    };
+
+    /// The palette a `preset` name stands for.
+    pub fn preset(name: &str) -> Option<Palette> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "dark" | "default" => Some(Palette::DEFAULT),
+            "high-contrast" | "high_contrast" | "contrast" => Some(Palette::HIGH_CONTRAST),
+            "light" => Some(Palette::LIGHT),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a light palette (dark text on light panels).
+    pub fn is_light(&self) -> bool {
+        luminance(self.panel) > 0.5
+    }
+}
+
+/// WCAG relative luminance of an opaque color.
+pub fn luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG contrast ratio of `fg` (alpha blended over `bg`) against `bg`.
+/// `bg` must be opaque.
+pub fn contrast(fg: Color32, bg: Color32) -> f32 {
+    let a = f32::from(fg.a()) / 255.0;
+    // Color32 channels are premultiplied by alpha already.
+    let mix = |f: u8, b: u8| (f32::from(f) + f32::from(b) * (1.0 - a)).round().min(255.0) as u8;
+    let blended = Color32::from_rgb(
+        mix(fg.r(), bg.r()),
+        mix(fg.g(), bg.g()),
+        mix(fg.b(), bg.b()),
+    );
+    let (x, y) = (luminance(blended), luminance(bg));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+thread_local! {
+    static REDUCE_MOTION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Turns popup animations off (the OS asked for reduced motion).
+pub fn set_reduce_motion(on: bool) {
+    REDUCE_MOTION.with(|r| r.set(on));
+}
+
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.with(Cell::get)
 }
 
 /// A file tag: the key that toggles it (after `t`), its name and color.
@@ -224,6 +328,14 @@ impl Palette {
             Err(err) => return (palette, vec![err.to_string()]),
         };
         let mut errors = Vec::new();
+        if let Some(name) = &file.preset {
+            match Palette::preset(name) {
+                Some(p) => palette = p,
+                None => errors.push(format!(
+                    "unknown preset `{name}` (use \"dark\", \"high-contrast\" or \"light\")"
+                )),
+            }
+        }
         for (name, value) in &file.colors {
             match (palette.slot(name), parse_color(value)) {
                 (Some(slot), Some(color)) => *slot = color,
@@ -240,7 +352,11 @@ impl Palette {
     pub fn default_toml() -> String {
         let mut out = String::from(
             "# Ferrite theme. Colors are \"#RRGGBB\"; saved changes apply at once.\n\
-             # Delete a line to go back to its default.\n\n[colors]\n",
+             # Delete a line to go back to its default.\n\
+             # For the high-contrast or light theme, uncomment one preset line and\n\
+             # delete the [colors] lines (any left override the preset):\n\
+             # preset = \"high-contrast\"\n\
+             # preset = \"light\"\n\n[colors]\n",
         );
         let d = Palette::DEFAULT;
         let mut tags = String::from(
@@ -550,6 +666,8 @@ pub fn mono_medium_font(size: f32) -> FontId {
 pub fn apply(ctx: &egui::Context) {
     fonts::install(ctx);
     apply_visuals(ctx);
+    // Ctrl+= / Ctrl+- / Ctrl+0 are Ferrite actions (remembered zoom).
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.global_style_mut(|style| {
         use egui::TextStyle;
         style.text_styles = [
@@ -570,7 +688,11 @@ pub fn apply_visuals(ctx: &egui::Context) {
 
 /// egui visuals derived from the color tokens.
 pub fn visuals() -> Visuals {
-    let mut v = Visuals::dark();
+    let mut v = if palette().is_light() {
+        Visuals::light()
+    } else {
+        Visuals::dark()
+    };
     v.override_text_color = Some(text());
     v.weak_text_color = Some(text_dim());
     v.hyperlink_color = ember();
@@ -669,6 +791,47 @@ mod tests {
         set_palette(Palette::from_toml("[colors]\ntext = \"#FFFFFF\"").0);
         assert_eq!(text(), Color32::WHITE);
         set_palette(Palette::DEFAULT);
+    }
+
+    #[test]
+    fn accessible_presets_meet_wcag_aa() {
+        for (name, p, body_min) in [
+            ("high-contrast", Palette::HIGH_CONTRAST, 7.0),
+            ("light", Palette::LIGHT, 4.5),
+        ] {
+            let backgrounds = [p.panel, p.bar, p.status, p.sunk, p.popup];
+            let dim = with_opacity(p.text, TEXT_DIM_OPACITY);
+            for bg in backgrounds {
+                assert!(contrast(p.text, bg) >= body_min, "{name}: text");
+                assert!(contrast(dim, bg) >= 4.5, "{name}: dim text {bg:?}");
+                for (token, c) in [
+                    ("ember", p.ember),
+                    ("success", p.success),
+                    ("peach", p.peach),
+                    ("git_modified", p.git_modified),
+                ] {
+                    let ratio = contrast(c, bg);
+                    assert!(ratio >= 4.5, "{name}: {token} on {bg:?} is {ratio:.2}");
+                }
+            }
+            // Text drawn on the selection pill and on the teal badge.
+            assert!(contrast(p.text, p.selection) >= 4.5, "{name}: selection");
+            assert!(contrast(p.text, p.teal) >= 4.5, "{name}: teal badge");
+        }
+        assert!(Palette::LIGHT.is_light() && !Palette::HIGH_CONTRAST.is_light());
+    }
+
+    #[test]
+    fn presets_come_from_theme_toml() {
+        let (p, errors) = Palette::from_toml("preset = \"light\"\n");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(p, Palette::LIGHT);
+        let (p, _) =
+            Palette::from_toml("preset = \"high-contrast\"\n[colors]\nember = \"#112233\"\n");
+        assert_eq!(p.text, Palette::HIGH_CONTRAST.text);
+        assert_eq!(p.ember, hex(0x112233));
+        let (p, errors) = Palette::from_toml("preset = \"neon\"\n");
+        assert_eq!((p, errors.len()), (Palette::DEFAULT, 1));
     }
 
     #[test]

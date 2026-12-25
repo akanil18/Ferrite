@@ -252,6 +252,7 @@ command palette:
 | `Alt+Enter` | Properties: type, sizes (also on disk), contents, dates, opens with; R / H toggle read-only / hidden (undoable); W opens the Windows dialog |
 | Right-click, `Shift+F10` | Context menu with Ferrite actions; on Windows, "Show more options" opens the full shell menu (Open with, Send to, Share, extension entries) |
 | `F12` | Show frame times |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the whole interface in, out, back to 100% (remembered) |
 
 ---
 
@@ -267,7 +268,7 @@ On first run, Ferrite writes default config files to its config folder:
 
 | File | What it does | Reloads |
 |---|---|---|
-| `theme.toml` | Every color token, as `"#RRGGBB"` | As soon as you save it |
+| `theme.toml` | Every color token, as `"#RRGGBB"`; `preset = "high-contrast"` or `"light"` picks a built-in theme (WCAG AA contrast) | As soon as you save it |
 | `keys.toml` | Every action and its key chords | As soon as you save it |
 | `config.toml` | The folders to index (`[index] roots`) | On restart |
 | `plugins/*.lua` | Lua plugins | When any plugin file changes |
@@ -286,6 +287,20 @@ teal = "#2F6F73"       # mode badge, chips, terminal border
 ```
 
 Delete a line to go back to its default.
+
+For the high-contrast or light theme, add `preset = "high-contrast"` (or
+`"light"`) at the top and delete the `[colors]` lines; any that stay override
+the preset. Both presets pass WCAG AA (4.5:1) for all text.
+
+### Accessibility
+
+- `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom the whole interface (50% to 300%),
+  remembered in `ui.toml`.
+- Screen readers (through AccessKit) hear rows as name, type and git status
+  ("notes.md, MD file, modified"), and the path bar, window buttons and
+  toolbar buttons by name.
+- When Windows' "Animation effects" setting is off, popups open without
+  animating. `FERRITE_REDUCE_MOTION=1` forces this on any system.
 
 ### `keys.toml`
 

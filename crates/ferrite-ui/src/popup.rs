@@ -19,6 +19,9 @@ pub fn frame() -> Frame {
 
 /// Progress of the open animation (0 → 1, eased), given when it opened.
 pub fn open_progress(ctx: &Context, opened_at: f64) -> f32 {
+    if theme::reduce_motion() {
+        return 1.0;
+    }
     let now = ctx.input(|i| i.time);
     let t = ((now - opened_at) as f32 / theme::POPUP_ANIM_SECS).clamp(0.0, 1.0);
     if t < 1.0 {

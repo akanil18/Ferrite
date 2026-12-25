@@ -301,6 +301,14 @@ fn window_buttons(ui: &mut Ui, bar: Rect, maximized: bool) -> f32 {
 fn window_button(ui: &mut Ui, rect: Rect, kind: WindowButton) -> bool {
     let id = Id::new(("ferrite_window_button", kind as u8));
     let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| {
+        let name = match kind {
+            WindowButton::Minimize => "Minimize",
+            WindowButton::Maximize => "Maximize",
+            WindowButton::Close => "Close",
+        };
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name)
+    });
     // Over maximize, Windows reports the pointer as non-client (Snap Layouts).
     let hovered = response.hovered()
         || (kind == WindowButton::Maximize && ferrite_core::window_frame::max_button_hovered());
@@ -375,10 +383,14 @@ fn path_bar(ui: &mut Ui, shell: &Shell) -> (Rect, bool) {
     if shell.path_editing {
         return (bar, false);
     }
-    let clicked = ui
+    let response = ui
         .interact(bar, Id::new("ferrite_breadcrumb"), Sense::click())
-        .on_hover_cursor(CursorIcon::Text)
-        .clicked();
+        .on_hover_cursor(CursorIcon::Text);
+    response.widget_info(|| {
+        let path = shell.breadcrumb.join(" / ");
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Path: {path}"))
+    });
+    let clicked = response.clicked();
     paint_breadcrumb(ui, bar, &shell.breadcrumb);
     (bar, clicked)
 }

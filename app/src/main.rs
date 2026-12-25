@@ -48,6 +48,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
+            theme::set_reduce_motion(ferrite_core::accessibility::reduce_motion());
             install_window_frame(cc);
             let ctx = cc.egui_ctx.clone();
             let waker = ctx.clone();

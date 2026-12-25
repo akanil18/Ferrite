@@ -31,6 +31,8 @@ pub struct UiState {
     pub sidebar: bool,
     /// The command bar for mouse users is shown.
     pub toolbar: bool,
+    /// Whole-UI zoom (Ctrl+= / Ctrl+- / Ctrl+0), 1.0 is 100%.
+    pub zoom: f32,
     /// Folders pinned to the sidebar, in the user's order.
     pub pinned: Vec<PathBuf>,
     /// Marks (`m<letter>`), by letter.
@@ -48,6 +50,7 @@ impl Default for UiState {
             details: false,
             sidebar: false,
             toolbar: false,
+            zoom: 1.0,
             pinned: Vec::new(),
             marks: BTreeMap::new(),
         }
@@ -65,7 +68,29 @@ impl UiState {
     }
 }
 
+/// Zoom limits and step for Ctrl+= / Ctrl+-.
+pub const ZOOM_MIN: f32 = 0.5;
+pub const ZOOM_MAX: f32 = 3.0;
+pub const ZOOM_STEP: f32 = 0.1;
+
 impl UiState {
+    /// Changes the zoom by `steps` (±1), within the limits, rounded to the
+    /// step so repeated presses land on round percentages.
+    pub fn zoom_by(&mut self, steps: f32) -> f32 {
+        let z = (self.zoom + steps * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
+        self.zoom = (z / ZOOM_STEP).round() * ZOOM_STEP;
+        self.zoom
+    }
+
+    /// The zoom to apply: a broken value from `ui.toml` falls back to 100%.
+    pub fn zoom_factor(&self) -> f32 {
+        if self.zoom.is_finite() {
+            self.zoom.clamp(ZOOM_MIN, ZOOM_MAX)
+        } else {
+            1.0
+        }
+    }
+
     /// Pins `dir` to the sidebar, or unpins it when it is pinned already.
     /// Returns true when it is pinned now.
     pub fn toggle_pin(&mut self, dir: &std::path::Path) -> bool {
@@ -121,12 +146,29 @@ mod tests {
             details: true,
             sidebar: true,
             toolbar: true,
+            zoom: 1.25,
             pinned: vec![PathBuf::from("/home/me/work")],
             marks: [("a".to_owned(), PathBuf::from("/home/me/notes.md"))].into(),
         };
         assert_eq!(UiState::from_toml(&state.to_toml()).unwrap(), state);
         assert_eq!(UiState::from_toml("").unwrap(), UiState::default());
         assert!(UiState::from_toml("columns = \"wide\"").is_err());
+    }
+
+    #[test]
+    fn zoom_steps_stay_round_and_within_limits() {
+        let mut state = UiState::default();
+        assert!((state.zoom_by(1.0) - 1.1).abs() < 1e-6);
+        for _ in 0..40 {
+            state.zoom_by(1.0);
+        }
+        assert!((state.zoom - ZOOM_MAX).abs() < 1e-6);
+        for _ in 0..40 {
+            state.zoom_by(-1.0);
+        }
+        assert!((state.zoom - ZOOM_MIN).abs() < 1e-6);
+        state.zoom = f32::NAN;
+        assert_eq!(state.zoom_factor(), 1.0);
     }
 
     #[test]

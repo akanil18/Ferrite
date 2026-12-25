@@ -641,6 +641,25 @@ enum RowStyle {
     Plain,
 }
 
+/// What a screen reader says for a row: "notes.md, MD file, modified".
+fn row_label(name: &str, is_dir: bool, badge: Option<Badge>) -> String {
+    let kind = if is_dir {
+        "folder".to_owned()
+    } else {
+        match std::path::Path::new(name).extension() {
+            Some(ext) => format!("{} file", ext.to_string_lossy().to_uppercase()),
+            None => "file".to_owned(),
+        }
+    };
+    let git = match badge {
+        Some(Badge::Added) => ", added",
+        Some(Badge::Modified) => ", modified",
+        Some(Badge::Ignored) => ", ignored by git",
+        None => "",
+    };
+    format!("{name}, {kind}{git}")
+}
+
 /// One 52 px row. Returns its rect, `Some(double_clicked)` when clicked, and
 /// whether a drag started on it.
 fn row(
@@ -655,6 +674,15 @@ fn row(
         vec2(ui.available_width(), theme::ROW_HEIGHT),
         Sense::click_and_drag(),
     );
+    // Screen readers hear the name, the type and the git status.
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            row_label(&entry.name, entry.is_dir(), extra.badge),
+        )
+    });
     let pill = rect.shrink2(vec2(theme::ROW_PILL_INSET_X, theme::ROW_PILL_INSET_Y));
     let mut painter = ui.painter().clone();
 
@@ -1000,6 +1028,19 @@ fn paint_chevron(painter: &Painter, center: egui::Pos2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_announced_with_name_type_and_git_status() {
+        assert_eq!(row_label("src", true, None), "src, folder");
+        assert_eq!(
+            row_label("notes.md", false, Some(Badge::Modified)),
+            "notes.md, MD file, modified"
+        );
+        assert_eq!(
+            row_label("Makefile", false, Some(Badge::Added)),
+            "Makefile, file, added"
+        );
+    }
     use crate::keymap::Action;
     use crate::workers::Workers;
     use std::path::PathBuf;

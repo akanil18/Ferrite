@@ -810,6 +810,10 @@ impl FerriteApp {
         if std::mem::take(&mut self.visuals_dirty) {
             theme::apply_visuals(&ctx);
         }
+        let zoom = self.ui_state.zoom_factor();
+        if (ctx.zoom_factor() - zoom).abs() > 1e-3 {
+            ctx.set_zoom_factor(zoom);
+        }
         for action in std::mem::take(&mut self.queued) {
             self.dispatch(action);
         }
@@ -1697,6 +1701,19 @@ impl FerriteApp {
                 "Showing detail columns",
                 "Hiding detail columns",
             ),
+            Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
+                match action {
+                    Action::ZoomIn => self.ui_state.zoom_by(1.0),
+                    Action::ZoomOut => self.ui_state.zoom_by(-1.0),
+                    _ => {
+                        self.ui_state.zoom = 1.0;
+                        1.0
+                    }
+                };
+                self.ui_state_dirty = true;
+                let percent = (self.ui_state.zoom_factor() * 100.0).round();
+                self.toasts.info(format!("Zoom {percent}%"));
+            }
             Action::ToggleToolbar => {
                 self.ui_state.toolbar = !self.ui_state.toolbar;
                 self.ui_state_dirty = true;

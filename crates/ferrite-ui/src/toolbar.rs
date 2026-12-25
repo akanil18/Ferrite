@@ -141,6 +141,7 @@ fn button(
     let response = ui
         .interact(rect, Id::new(("ferrite_toolbar", label)), Sense::click())
         .on_hover_text(tip);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let painter = ui.painter();
     if response.hovered() {
         painter.rect_filled(rect, theme::ROW_RADIUS, theme::hover_fill());
