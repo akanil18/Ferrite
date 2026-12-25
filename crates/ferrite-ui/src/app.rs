@@ -149,6 +149,8 @@ pub struct FerriteApp {
     terminal: Option<Terminal>,
     /// Hears Windows asking to remove a drive (Safely Remove, Eject).
     drive_listener: Option<ferrite_core::eject::Listener>,
+    /// "Always keep on this device" / "Free up space" running on a thread.
+    cloud_job: Option<crossbeam_channel::Receiver<(bool, usize, Vec<String>)>>,
     /// Ejects running on a helper thread: the drive and how it went.
     ejects: Option<crossbeam_channel::Receiver<(PathBuf, Result<(), String>)>>,
     terminal_open: bool,
@@ -352,6 +354,7 @@ impl FerriteApp {
                 ferrite_core::eject::Listener::start(workers.waker())
             },
             ejects: None,
+            cloud_job: None,
             launcher: Launcher::new(workers.waker()),
             sys_clip: SysClip::new(workers.waker()),
             config_texts: BTreeMap::new(),
@@ -1037,6 +1040,7 @@ impl FerriteApp {
         self.pump_bin();
         self.pump_drives();
         self.pump_elevate();
+        self.pump_cloud();
     }
 
     /// Results of running a batch as administrator.
@@ -1065,6 +1069,52 @@ impl FerriteApp {
             Some(crate::elevate_view::Event::Holders(text)) => self.toasts.error(text),
             None => {}
         }
+    }
+
+    /// Pins (`keep`) or frees up the selected cloud files on a thread.
+    fn set_cloud_pinned(&mut self, keep: bool) {
+        let paths = self.explorer.targets();
+        if paths.is_empty() || self.cloud_job.is_some() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let waker = self.workers.waker();
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-cloud".into())
+            .spawn(move || {
+                let mut errors = Vec::new();
+                for path in &paths {
+                    if let Err(e) = ferrite_core::cloud::set_pinned(path, keep) {
+                        let name = path.file_name().unwrap_or(path.as_os_str());
+                        errors.push(format!("{}: {e}", name.to_string_lossy()));
+                    }
+                }
+                let _ = tx.send((keep, paths.len(), errors));
+                waker();
+            });
+        if spawned.is_ok() {
+            self.cloud_job = Some(rx);
+        }
+    }
+
+    fn pump_cloud(&mut self) {
+        let Some((keep, n, errors)) = self.cloud_job.as_ref().and_then(|rx| rx.try_recv().ok())
+        else {
+            return;
+        };
+        self.cloud_job = None;
+        match errors.first() {
+            Some(first) => self.toasts.error(format!("Couldn't change {first}")),
+            None if keep => self.toasts.info(format!(
+                "Keeping {} on this device",
+                format_count(n, "item", "items")
+            )),
+            None => self.toasts.info(format!(
+                "Freeing up space for {}",
+                format_count(n, "item", "items")
+            )),
+        }
+        self.explorer.refresh(None);
     }
 
     /// Lets go of drives Windows wants to remove, and reports ejects.
@@ -1826,6 +1876,8 @@ impl FerriteApp {
                 let percent = (self.ui_state.zoom_factor() * 100.0).round();
                 self.toasts.info(format!("Zoom {percent}%"));
             }
+            Action::KeepOnDevice => self.set_cloud_pinned(true),
+            Action::FreeUpSpace => self.set_cloud_pinned(false),
             Action::ToggleToolbar => {
                 self.ui_state.toolbar = !self.ui_state.toolbar;
                 self.ui_state_dirty = true;
@@ -3749,7 +3801,23 @@ impl FerriteApp {
         } else {
             Vec::new()
         };
-        self.context_menu = Some(ContextMenu::new(pos, on_items, archive).with_plugins(plugins));
+        let mut menu = ContextMenu::new(pos, on_items, archive).with_plugins(plugins);
+        // Cloud actions only for cloud files.
+        let cloud = on_items
+            && self
+                .explorer
+                .current
+                .selected_entry()
+                .is_some_and(|e| e.cloud != ferrite_core::cloud::Cloud::None);
+        if !cloud {
+            menu.entries.retain(|e| {
+                !matches!(
+                    e,
+                    context_menu::Entry::Action(Action::KeepOnDevice | Action::FreeUpSpace)
+                )
+            });
+        }
+        self.context_menu = Some(menu);
     }
 
     /// Shift+F10: the menu under the selected row.

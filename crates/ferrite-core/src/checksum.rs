@@ -74,6 +74,11 @@ pub fn hash_file(
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<Option<String>> {
+    if crate::cloud::is_online_only(path) {
+        return Err(io::Error::other(
+            "this file is online-only; open it to download it first",
+        ));
+    }
     let mut file = File::open(path)?;
     hash_reader(&mut file, algo, cancelled, progress)
 }

@@ -5,6 +5,7 @@ pub mod archive;
 pub mod bin;
 pub mod checksum;
 pub mod cleanup;
+pub mod cloud;
 pub mod compare;
 pub mod config;
 pub mod config_watch;

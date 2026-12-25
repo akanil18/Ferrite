@@ -180,6 +180,7 @@ pub fn list(items: &[Item], inner: &str) -> Option<Vec<Entry>> {
                 hidden: name.starts_with('.'),
                 system: false,
                 is_symlink: false,
+                cloud: Default::default(),
             }
         } else {
             entry(name, item)
@@ -197,6 +198,7 @@ fn entry(name: &str, item: &Item) -> Entry {
         hidden: name.starts_with('.'),
         system: false,
         is_symlink: false,
+        cloud: Default::default(),
     }
 }
 

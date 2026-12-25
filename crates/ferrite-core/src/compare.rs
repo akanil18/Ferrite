@@ -90,6 +90,7 @@ mod tests {
             hidden: false,
             system: false,
             is_symlink: false,
+            cloud: Default::default(),
         }
     }
 

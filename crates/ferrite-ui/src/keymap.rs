@@ -233,6 +233,8 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ZoomReset, &["ctrl+0"]),
     (Action::ZoomOut, &["ctrl+-"]),
     (Action::ZoomIn, &["ctrl+=", "ctrl++"]),
+    (Action::FreeUpSpace, &[]),
+    (Action::KeepOnDevice, &[]),
     (Action::ToggleToolbar, &[]),
     (Action::Eject, &[]),
     (Action::PinFolder, &["ctrl+shift+b"]),

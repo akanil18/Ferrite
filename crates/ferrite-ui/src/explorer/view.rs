@@ -959,6 +959,44 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry) {
     if entry.is_symlink {
         paint_link_badge(painter, rect);
     }
+    paint_cloud_badge(painter, rect, entry.cloud);
+}
+
+/// Lower-right corner: a cloud for online-only files, a check for files
+/// kept on this device (OneDrive and other cloud providers).
+fn paint_cloud_badge(painter: &Painter, rect: Rect, cloud: ferrite_core::cloud::Cloud) {
+    use ferrite_core::cloud::Cloud;
+    let r = rect.width() * 0.3;
+    let center = pos2(rect.right() - r * 0.4, rect.bottom() - r * 0.5);
+    match cloud {
+        Cloud::None => {}
+        Cloud::OnlineOnly => {
+            painter.circle_filled(center, r, theme::panel());
+            let color = theme::text();
+            let s = r * 0.32;
+            painter.circle_filled(center + vec2(-s, s * 0.4), s * 0.9, color);
+            painter.circle_filled(center + vec2(s * 0.2, -s * 0.2), s * 1.15, color);
+            painter.circle_filled(center + vec2(s * 1.1, s * 0.5), s * 0.75, color);
+            painter.rect_filled(
+                Rect::from_min_max(center + vec2(-s, s * 0.4), center + vec2(s * 1.1, s * 1.25)),
+                0.0,
+                color,
+            );
+        }
+        Cloud::Pinned => {
+            painter.circle_filled(center, r, theme::success());
+            let stroke = Stroke::new((r * 0.25).max(1.0), theme::panel());
+            let a = r * 0.45;
+            painter.line(
+                vec![
+                    center + vec2(-a, 0.0),
+                    center + vec2(-a * 0.2, a * 0.7),
+                    center + vec2(a, -a * 0.6),
+                ],
+                stroke,
+            );
+        }
+    }
 }
 
 /// A small arrow in the icon's lower-left corner: a link or junction.
@@ -1060,6 +1098,7 @@ mod tests {
                 hidden: false,
                 system: false,
                 is_symlink: false,
+                cloud: Default::default(),
             })
             .collect()
     }

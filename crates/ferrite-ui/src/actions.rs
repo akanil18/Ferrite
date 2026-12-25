@@ -56,6 +56,8 @@ pub enum Action {
     ZoomReset,
     ZoomOut,
     ZoomIn,
+    FreeUpSpace,
+    KeepOnDevice,
     ToggleToolbar,
     Eject,
     PinFolder,
@@ -139,6 +141,8 @@ impl Action {
         Action::ZoomReset,
         Action::ZoomOut,
         Action::ZoomIn,
+        Action::FreeUpSpace,
+        Action::KeepOnDevice,
         Action::ToggleToolbar,
         Action::Eject,
         Action::PinFolder,
@@ -281,6 +285,8 @@ impl Action {
             Action::ZoomReset => "zoom_reset",
             Action::ZoomOut => "zoom_out",
             Action::ZoomIn => "zoom_in",
+            Action::FreeUpSpace => "free_up_space",
+            Action::KeepOnDevice => "keep_on_device",
             Action::ToggleToolbar => "toggle_toolbar",
             Action::Eject => "eject",
             Action::PinFolder => "pin_folder",
@@ -401,6 +407,8 @@ impl Action {
             Action::ZoomReset => "Reset zoom",
             Action::ZoomOut => "Zoom out",
             Action::ZoomIn => "Zoom in",
+            Action::FreeUpSpace => "Free up space (cloud files)",
+            Action::KeepOnDevice => "Always keep on this device",
             Action::ToggleToolbar => "Toggle toolbar",
             Action::Eject => "Eject drive",
             Action::PinFolder => "Pin / unpin folder in sidebar",
@@ -478,7 +486,12 @@ impl Action {
         cfg!(windows)
             || !matches!(
                 self,
-                Action::OpenWith | Action::RunAsAdmin | Action::Eject | Action::MountImage
+                Action::OpenWith
+                    | Action::RunAsAdmin
+                    | Action::Eject
+                    | Action::MountImage
+                    | Action::KeepOnDevice
+                    | Action::FreeUpSpace
             )
     }
 

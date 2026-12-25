@@ -114,6 +114,14 @@ pub fn load(path: &Path, cancel: &CancelToken) -> Option<Preview> {
     {
         return load_archived(path, &archive, &inner, cancel);
     }
+    // Reading an online-only cloud file would download it.
+    if ferrite_core::cloud::is_online_only(path) {
+        return Some(Preview::Unavailable(
+            "Online-only file: open it to download it. Ferrite doesn't download \
+             files just to preview them."
+                .to_owned(),
+        ));
+    }
     match kind_for(path) {
         Kind::Image => image::load(path, cancel),
         Kind::Archive(format) => archive::load(path, format, cancel),

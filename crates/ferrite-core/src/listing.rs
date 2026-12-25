@@ -241,6 +241,7 @@ fn read_entry(item: &fs::DirEntry) -> Entry {
         kind,
         size,
         is_symlink,
+        cloud: crate::cloud::Cloud::from_attributes(attributes),
     }
 }
 
@@ -388,6 +389,7 @@ mod tests {
             hidden: true,
             system: true,
             is_symlink: false,
+            cloud: Default::default(),
         };
         let hidden_only = ListOptions {
             show_hidden: true,

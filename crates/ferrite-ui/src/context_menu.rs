@@ -57,6 +57,8 @@ impl ContextMenu {
             }
             e.extend([
                 a(Action::Tag),
+                a(Action::KeepOnDevice),
+                a(Action::FreeUpSpace),
                 a(Action::PinFolder),
                 a(Action::ShowInSystem),
                 a(Action::Properties),

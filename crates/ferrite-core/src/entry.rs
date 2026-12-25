@@ -26,6 +26,8 @@ pub struct Entry {
     /// A protected operating system file (hidden and system on Windows).
     pub system: bool,
     pub is_symlink: bool,
+    /// Cloud file state (OneDrive and other providers on Windows).
+    pub cloud: crate::cloud::Cloud,
 }
 
 impl Entry {
@@ -230,6 +232,7 @@ mod tests {
             hidden: false,
             system: false,
             is_symlink: false,
+            cloud: Default::default(),
         }
     }
 
