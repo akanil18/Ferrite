@@ -2,6 +2,8 @@
 //! input by mode, and draws a frame. The `ferrite` binary only wraps this in
 //! an `eframe::App`.
 
+mod os_drag;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -147,6 +149,8 @@ pub struct FerriteApp {
     /// The navigation sidebar and its drop targets from the last frame.
     sidebar: Sidebar,
     sidebar_zones: Vec<DropZone>,
+    /// Dragging files to and from other apps.
+    os_drag: os_drag::OsDrag,
     /// Desktop, Downloads and friends under home, for the sidebar.
     special_folders: Vec<(&'static str, PathBuf)>,
     /// App-level jobs: file operations, path completion, saving state.
@@ -313,6 +317,7 @@ impl FerriteApp {
             zones: Vec::new(),
             sidebar: Sidebar::default(),
             sidebar_zones: Vec::new(),
+            os_drag: os_drag::OsDrag::default(),
             special_folders: home
                 .as_deref()
                 .map(ferrite_core::places::special_folders)
@@ -1034,6 +1039,7 @@ impl FerriteApp {
             let mut area = body.new_child(UiBuilder::new().max_rect(rect));
             term.ui(&mut area, rect);
         }
+        self.os_drag_ui(&ctx);
         self.paint_hints(&ctx);
         chrome::end(ui, &layout);
 

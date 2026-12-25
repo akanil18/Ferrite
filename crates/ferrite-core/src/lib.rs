@@ -37,6 +37,7 @@ pub mod netprobe;
 pub mod new_file;
 pub mod opener;
 pub mod ops;
+pub mod os_drag;
 pub mod paths;
 pub mod places;
 pub mod priority;

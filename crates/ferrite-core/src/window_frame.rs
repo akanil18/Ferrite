@@ -55,6 +55,12 @@ pub fn install(hwnd: isize, repaint: Arc<dyn Fn() + Send + Sync>) -> bool {
     imp::install(hwnd, repaint)
 }
 
+/// The window given to [`install`], once it was (Windows).
+#[cfg(windows)]
+pub(crate) fn window() -> Option<isize> {
+    imp::window()
+}
+
 /// Opens the system menu at the pointer (or the window's corner for
 /// `None`) and runs the chosen command. Call on the window's thread.
 pub fn show_system_menu(at_pointer: bool) {
@@ -99,6 +105,10 @@ mod imp {
 
     static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
     static REPAINT: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+    pub fn window() -> Option<isize> {
+        Some(HWND_VALUE.load(Ordering::Relaxed)).filter(|h| *h != 0)
+    }
 
     fn set_hovered(on: bool) {
         if HOVERED.swap(on, Ordering::Relaxed) != on

@@ -1250,7 +1250,7 @@ fn badge_style(badge: Badge) -> Option<(&'static str, egui::Color32)> {
 }
 
 /// Drop target under `pointer`: rows come before columns in `zones`.
-fn drop_target(zones: &[DropZone], pointer: Pos2) -> Option<&DropZone> {
+pub(crate) fn drop_target(zones: &[DropZone], pointer: Pos2) -> Option<&DropZone> {
     let rows = zones.iter().filter(|z| z.row);
     let cols = zones.iter().filter(|z| !z.row);
     rows.chain(cols).find(|z| z.rect.contains(pointer))
@@ -1265,11 +1265,38 @@ fn drag_and_drop(ui: &Ui, ex: &mut Explorer, zones: &[DropZone]) {
     };
     let target = drop_target(zones, pointer);
     let copy = ctx.input(|i| i.modifiers.command);
+    let Some(drag) = &mut ex.drag else { return };
+    drag.hover_dir = target.map(|z| z.dir.clone());
+    paint_drag(&ctx, pointer, &drag.paths, target, copy);
+
+    if ctx.input(|i| i.pointer.any_released()) {
+        let paths = std::mem::take(&mut drag.paths);
+        ex.drag = None;
+        if let Some(zone) = target {
+            ex.drop = Some(DropRequest {
+                paths,
+                dest: zone.dir.clone(),
+                copy,
+            });
+        }
+    } else {
+        ctx.request_repaint();
+    }
+}
+
+/// Outlines the folder row the files would land in and says by the pointer
+/// what dropping them does.
+pub(crate) fn paint_drag(
+    ctx: &egui::Context,
+    pointer: Pos2,
+    paths: &[PathBuf],
+    target: Option<&DropZone>,
+    copy: bool,
+) {
     let layer = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
         egui::Id::new("ferrite_drag"),
     ));
-
     if let Some(zone) = target.filter(|z| z.row) {
         let pill = zone
             .rect
@@ -1281,9 +1308,7 @@ fn drag_and_drop(ui: &Ui, ex: &mut Explorer, zones: &[DropZone]) {
             egui::StrokeKind::Inside,
         );
     }
-    let Some(drag) = &mut ex.drag else { return };
-    drag.hover_dir = target.map(|z| z.dir.clone());
-    let what = match drag.paths.as_slice() {
+    let what = match paths {
         [one] => one
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1291,7 +1316,7 @@ fn drag_and_drop(ui: &Ui, ex: &mut Explorer, zones: &[DropZone]) {
         many => format_count(many.len(), "item", "items"),
     };
     let verb = if copy { "Copy" } else { "Move" };
-    let label = match &drag.hover_dir {
+    let label = match target.map(|z| &z.dir) {
         Some(dir) => format!(
             "{verb} {what} to {}",
             dir.file_name()
@@ -1314,20 +1339,6 @@ fn drag_and_drop(ui: &Ui, ex: &mut Explorer, zones: &[DropZone]) {
         egui::StrokeKind::Inside,
     );
     layer.galley(rect.min + vec2(10.0, 6.0), galley, theme::text());
-
-    if ctx.input(|i| i.pointer.any_released()) {
-        let paths = std::mem::take(&mut drag.paths);
-        ex.drag = None;
-        if let Some(zone) = target {
-            ex.drop = Some(DropRequest {
-                paths,
-                dest: zone.dir.clone(),
-                copy,
-            });
-        }
-    } else {
-        ctx.request_repaint();
-    }
 }
 
 /// A one-line layout that ends in `…` when it does not fit.

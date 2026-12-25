@@ -243,6 +243,8 @@ command palette:
 | `Shift+T` | Timeline |
 | `Ctrl+L` | Edit path bar |
 | `v` | Visual (range) mode |
+| Drag files in from another app | Copies them into the folder under the pointer (outlined); `Shift` moves them. Undoable. On macOS and Linux they go to the current folder |
+| Drag rows out of the window (Windows) | Drops them into other apps: a browser, an email, an editor, the desktop |
 | `Ctrl+A`, Ctrl+click, Shift+click | Select all / toggle one / select a range; drag in empty space for a selection box (palette: "Select none", "Invert selection") |
 | `m<x>` / `'<x>` | Set / jump to mark |
 | `o` then `n` / `s` / `m` / `t` | Sort by name / size / date modified / type (again reverses, `r` reverses) |
