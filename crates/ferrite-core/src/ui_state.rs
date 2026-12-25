@@ -29,6 +29,8 @@ pub struct UiState {
     pub details: bool,
     /// The navigation sidebar (Ctrl+B) is shown.
     pub sidebar: bool,
+    /// The command bar for mouse users is shown.
+    pub toolbar: bool,
     /// Folders pinned to the sidebar, in the user's order.
     pub pinned: Vec<PathBuf>,
     /// Marks (`m<letter>`), by letter.
@@ -45,6 +47,7 @@ impl Default for UiState {
             hide_extensions: false,
             details: false,
             sidebar: false,
+            toolbar: false,
             pinned: Vec::new(),
             marks: BTreeMap::new(),
         }
@@ -117,6 +120,7 @@ mod tests {
             hide_extensions: true,
             details: true,
             sidebar: true,
+            toolbar: true,
             pinned: vec![PathBuf::from("/home/me/work")],
             marks: [("a".to_owned(), PathBuf::from("/home/me/notes.md"))].into(),
         };

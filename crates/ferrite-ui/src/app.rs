@@ -41,6 +41,7 @@ use crate::terminal::Terminal;
 use crate::theme;
 use crate::timeline_view::{Keep, TimelineView};
 use crate::toast::Toasts;
+use crate::toolbar;
 use crate::workers::{Command, Workers};
 use ferrite_core::checksum::Algo;
 use ferrite_core::config_watch::{ConfigEvent, ConfigWatcher};
@@ -828,6 +829,7 @@ impl FerriteApp {
             None => {}
         }
         self.path_bar(ui, layout.path_bar);
+        self.toolbar_ui(ui, &layout);
 
         let main = self.sidebar_ui(ui, layout.body);
         let (panes_rect, terminal_rect) = self.split_body(main);
@@ -1665,6 +1667,10 @@ impl FerriteApp {
                 "Showing detail columns",
                 "Hiding detail columns",
             ),
+            Action::ToggleToolbar => {
+                self.ui_state.toolbar = !self.ui_state.toolbar;
+                self.ui_state_dirty = true;
+            }
             Action::ToggleSidebar => {
                 self.ui_state.sidebar = !self.ui_state.sidebar;
                 self.ui_state_dirty = true;
@@ -2747,6 +2753,30 @@ impl FerriteApp {
     // -- Tabs and panes ------------------------------------------------------
 
     /// The panes' area and, when the terminal is open, the terminal's.
+    /// The command bar, and back / forward / up in the path bar.
+    fn toolbar_ui(&mut self, ui: &mut Ui, layout: &chrome::Layout) {
+        let Some(strip) = layout.toolbar else {
+            return;
+        };
+        let bar = layout.path_bar;
+        let left = bar.left() - theme::NAV_WIDTH + theme::BAR_PADDING_X - 6.0;
+        let (_, nav) = toolbar::nav_buttons(ui, left, bar.center().y, &self.keymap);
+        let view = toolbar::ViewState {
+            hidden: self.ui_state.show_hidden,
+            extensions: !self.ui_state.hide_extensions,
+            system: self.ui_state.show_system,
+            details: self.ui_state.details,
+            size_bars: self.explorer.size_bars,
+            preview: self.explorer.show_preview,
+            sidebar: self.ui_state.sidebar,
+            terminal: self.terminal_open,
+        };
+        let clicked = toolbar::show(ui, strip, &self.keymap, &view);
+        if let Some(action) = nav.or(clicked) {
+            self.queued.push(action);
+        }
+    }
+
     /// Draws the sidebar at the left of `body` when it is on and there is
     /// room, and returns the rest of the body.
     fn sidebar_ui(&mut self, ui: &mut Ui, body: Rect) -> Rect {
@@ -3831,6 +3861,7 @@ impl FerriteApp {
             Mode::Normal
         };
         self.shell.path_editing = self.path_edit.is_some();
+        self.shell.toolbar = self.ui_state.toolbar;
         self.shell.path_extra = self.explorer.git.as_ref().and_then(|g| g.summary());
         self.shell.path_extra_dim = self.explorer.git.as_ref().and_then(|g| g.guessed());
         self.shell.busy = self.explorer.is_busy() || self.file_ops.is_busy();
@@ -5544,6 +5575,41 @@ mod tests {
             app.pump_drives();
         }
         assert!(app.ejects.is_none());
+    }
+
+    #[test]
+    fn the_toolbar_runs_actions_from_clicks() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::ToggleToolbar);
+        assert!(app.ui_state.toolbar);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 800.0));
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(frame(Vec::new()), |ui| app.ui(ui));
+        // Click the first toolbar button ("New"), which opens the New menu.
+        let at = egui::pos2(
+            theme::BAR_PADDING_X + 10.0,
+            theme::TITLE_BAR_HEIGHT + theme::PATH_BAR_HEIGHT + theme::TOOLBAR_HEIGHT / 2.0,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run_ui(
+            frame(vec![egui::Event::PointerMoved(at), button(true)]),
+            |ui| app.ui(ui),
+        );
+        let _ = ctx.run_ui(frame(vec![button(false)]), |ui| app.ui(ui));
+        let _ = ctx.run_ui(frame(Vec::new()), |ui| app.ui(ui));
+        assert!(app.new_menu.is_some(), "New opened its menu");
     }
 
     #[test]

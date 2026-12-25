@@ -427,6 +427,10 @@ pub const DIVIDER_GRAB: f32 = 8.0;
 pub const PANE_HEADER_HEIGHT: f32 = 30.0;
 /// Space between split panes.
 pub const PANE_GAP: f32 = 6.0;
+/// The command bar (toolbar) under the path bar, and the room back,
+/// forward and up take in the path bar while it is on.
+pub const TOOLBAR_HEIGHT: f32 = 44.0;
+pub const NAV_WIDTH: f32 = 104.0;
 /// Navigation sidebar (Ctrl+B).
 pub const SIDEBAR_WIDTH: f32 = 230.0;
 pub const SIDEBAR_ROW_HEIGHT: f32 = 34.0;
@@ -479,6 +483,7 @@ pub const BADGE_FONT_SIZE: f32 = 11.5;
 /// Detail columns (size, %, items, modified) in rows.
 pub const DETAIL_FONT_SIZE: f32 = 12.5;
 pub const SIDEBAR_FONT_SIZE: f32 = 14.0;
+pub const TOOLBAR_FONT_SIZE: f32 = 13.5;
 pub const CODE_FONT_SIZE: f32 = 13.0;
 pub const PREVIEW_TITLE_FONT_SIZE: f32 = 16.0;
 

@@ -48,6 +48,9 @@ pub struct Shell {
     pub busy: bool,
     /// The path editor is open, so the breadcrumb is not drawn.
     pub path_editing: bool,
+    /// The command bar is on: it gets its own strip under the path bar,
+    /// and the path bar leaves room for back, forward and up.
+    pub toolbar: bool,
     /// Right side of the path bar (git branch, ahead/behind).
     pub path_extra: Option<String>,
     /// Dimmed text after `path_extra`: counts against a guessed base.
@@ -67,6 +70,8 @@ pub struct Layout {
     pub breadcrumb_clicked: bool,
     /// A tab pill was clicked this frame.
     pub tab_clicked: Option<usize>,
+    /// The command bar's strip, when it is on.
+    pub toolbar: Option<Rect>,
     window: Rect,
     radius: u8,
     maximized: bool,
@@ -92,6 +97,14 @@ pub fn begin(ui: &mut Ui, shell: &Shell) -> Layout {
         .frame(Frame::new().fill(theme::bar()))
         .show(ui, |ui| path_bar(ui, shell));
 
+    let toolbar = shell.toolbar.then(|| {
+        Panel::top("ferrite_toolbar")
+            .exact_size(theme::TOOLBAR_HEIGHT)
+            .frame(Frame::new().fill(theme::bar()))
+            .show(ui, |ui| ui.max_rect())
+            .inner
+    });
+
     let status = Panel::bottom("ferrite_status_bar")
         .exact_size(theme::STATUS_BAR_HEIGHT)
         .frame(
@@ -109,6 +122,7 @@ pub fn begin(ui: &mut Ui, shell: &Shell) -> Layout {
         path_bar: path.inner.0,
         breadcrumb_clicked: path.inner.1,
         tab_clicked,
+        toolbar,
         body,
         status_bar: status.inner,
         window,
@@ -319,7 +333,13 @@ fn window_button(ui: &mut Ui, rect: Rect, kind: WindowButton) -> bool {
 /// Breadcrumb (unless editing) and the right-aligned extra text. Returns the
 /// bar rect and whether it was clicked.
 fn path_bar(ui: &mut Ui, shell: &Shell) -> (Rect, bool) {
-    let bar = ui.max_rect();
+    let full = ui.max_rect();
+    // Back, forward and up sit at the left while the toolbar is on.
+    let bar = if shell.toolbar {
+        full.with_min_x(full.left() + theme::NAV_WIDTH)
+    } else {
+        full
+    };
     let mut right = bar.right() - theme::BAR_PADDING_X;
     let font = theme::mono_font(theme::STATUS_FONT_SIZE);
     if let Some(dim) = &shell.path_extra_dim {

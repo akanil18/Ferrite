@@ -34,4 +34,5 @@ pub mod terminal;
 pub mod theme;
 pub mod timeline_view;
 pub mod toast;
+pub mod toolbar;
 pub mod workers;

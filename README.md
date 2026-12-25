@@ -235,6 +235,7 @@ command palette:
 | `Shift+S` | Toggle size bars |
 | `Ctrl+D` | Toggle detail columns (size, % of parent, items, modified; they drop out as the column narrows) |
 | `Ctrl+B` | Toggle the sidebar: pinned folders, Home and its usual folders, drives with usage bars, Recycle Bin. Drop rows on an entry to move or copy there |
+| Palette: "Toggle toolbar" | Command bar for the mouse (New, Cut, Copy, Paste, Rename, Delete, Sort, View, Filter, More) plus back / forward / up in the path bar; tooltips show each shortcut. Bind it in `keys.toml` as `toggle_toolbar` |
 | `Ctrl+Shift+B` | Pin or unpin the selected folder (or the current one) in the sidebar; right-click a pin to unpin it |
 | Palette: "Eject drive" (Windows) | Moves panes and the terminal off the drive, then asks Windows to eject it, naming what refused if it fails. Also the eject button by removable drives in the sidebar, and `E` in the Drives popup. Ferrite also lets go of a drive when Windows' Safely Remove asks |
 | `Shift+L` | Largest files under this folder |
