@@ -38,7 +38,7 @@ Runs on **Windows, Linux and macOS**.
   - Markdown, with `$…$` and `$$…$$` math shown as Unicode (∑, √, ℝ, x²);
   - images (with resolution and size);
   - zip/tar/tar.gz contents, without extracting; `l`/`Enter` browses into an archive like a folder (files preview from inside it), `Shift+E` extracts here, "Extract to…" asks where (unsafe `..` paths are refused);
-  - the first page of PDFs (optional);
+  - the first page of PDFs;
   - plain text.
 - **Tabs and tiling panes:** split vertically or horizontally, each pane with
   its own folder. Drag files between panes, or copy/move to the other pane
@@ -121,15 +121,23 @@ cargo run -p ferrite --release              # opens the current folder
 cargo run -p ferrite --release -- ~/Projects # or a folder of your choice
 ```
 
-### PDF previews (optional)
+### PDF previews
 
-```sh
-cargo run -p ferrite --release --features pdf
-```
+PDF support is built in by default (`--no-default-features` leaves it out).
+It loads the [pdfium](https://github.com/bblanchon/pdfium-binaries) library
+at run time; release packages include it. For a source build, download the
+`chromium/8179` build for your platform and put `pdfium.dll`,
+`libpdfium.so` or `libpdfium.dylib` in one of these places (searched in
+order):
 
-PDF previews need the [pdfium](https://github.com/bblanchon/pdfium-binaries)
-library next to the executable or installed system-wide. Without it, the
-preview pane explains what is missing.
+1. the folder or file named by the `FERRITE_PDFIUM` environment variable;
+2. next to the Ferrite executable (e.g. `target/release`);
+3. `../lib/ferrite` next to the executable (the Linux package) or
+   `../Frameworks` (the macOS app);
+4. `pdfium` in the config folder;
+5. the system library path.
+
+Without it, the preview pane says what is missing and lists those folders.
 
 ---
 
@@ -416,8 +424,6 @@ Open work is tracked in
 **Known limitations** ([`limitation`](https://github.com/akanil18/Ferrite/issues?q=is%3Aissue+is%3Aopen+label%3Alimitation)):
 - On macOS, undoing a delete can't restore from the trash
   ([#1](https://github.com/akanil18/Ferrite/issues/1)).
-- PDF previews need the pdfium library
-  ([#2](https://github.com/akanil18/Ferrite/issues/2)).
 - On Linux, folder sizes outside the indexed folders update live only for
   changes at the top level of the open folder.
 - `config.toml` changes need a restart

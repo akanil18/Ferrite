@@ -6,7 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-# First-page PDF previews (needs the pdfium library at run time).
+default = ["pdf"]
+# First-page PDF previews (loads the pdfium library at run time; without it
+# the preview pane says where to put it).
 pdf = ["ferrite-preview/pdf"]
 
 [dependencies]
