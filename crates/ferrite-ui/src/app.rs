@@ -1460,6 +1460,7 @@ impl FerriteApp {
                 if self.index.is_some() {
                     let mut search = SearchView::default();
                     search.tags = Arc::clone(&self.tags);
+                    search.root = self.explorer.current.dir.clone();
                     self.search = Some(search);
                 } else {
                     self.toasts
@@ -3651,6 +3652,39 @@ mod tests {
         ));
         pump_until(&mut app, |a| a.index_status.done);
         (tmp, app)
+    }
+
+    #[test]
+    fn content_search_finds_text_under_the_folder() {
+        let (tmp, mut app) = indexed_app();
+        fs::write(
+            tmp.path().join("beta/notes.txt"),
+            "eggs\nremember the Milk\n",
+        )
+        .unwrap();
+        app.dispatch(Action::Search);
+        let search = app.search.as_mut().unwrap();
+        assert_eq!(search.root.as_deref(), Some(tmp.path()));
+        search.query = "content:milk".into();
+        search.refresh(app.index.as_mut().unwrap(), false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let search = app.search.as_mut().unwrap();
+            search.drain_content();
+            if !search.content_running() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let search = app.search.as_ref().unwrap();
+        assert_eq!(search.total, 1);
+        assert_eq!(
+            search.results[0].path,
+            tmp.path().join("beta").join("notes.txt")
+        );
+        assert_eq!(search.lines[0], (2, "remember the Milk".to_owned()));
+        frames(&mut app, 1);
     }
 
     #[test]

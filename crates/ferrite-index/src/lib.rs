@@ -3,6 +3,7 @@
 //! [`service::IndexHandle`] runs everything on background threads; the UI
 //! sends requests and polls responses.
 
+pub mod content;
 pub mod crawl;
 pub mod filter;
 pub mod git;

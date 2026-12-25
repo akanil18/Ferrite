@@ -1,13 +1,20 @@
 //! Search (`/`): fuzzy search over the whole index as you type, with filter
 //! chips (`ext:pdf size:>1mb modified:<7d`) and a live result count. The
 //! index answers on its own thread; this view only sends queries and draws
-//! the latest answer.
+//! the latest answer. A `content:` filter searches inside the files under
+//! the current folder instead, on a worker thread that a new keystroke
+//! cancels; hits stream in with their matching line.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crossbeam_channel::Receiver;
 use egui::{Align2, Context, Id, Rect, ScrollArea, Sense, Ui, pos2, vec2};
 use ferrite_core::format::{format_count, format_size, group_thousands};
+use ferrite_index::content::{self, ContentHit, Scanned};
 use ferrite_index::filter::Query;
 use ferrite_index::service::{Found, IndexHandle};
 
@@ -47,6 +54,31 @@ pub struct SearchView {
     scroll_offset: f32,
     /// For `tag:` filters.
     pub tags: std::sync::Arc<ferrite_core::tags::Tags>,
+    /// Where `content:` searches look (the current folder).
+    pub root: Option<PathBuf>,
+    /// The running content search.
+    job: Option<ContentJob>,
+    /// Matching line (number, text) per result, for content searches.
+    pub(crate) lines: Vec<(usize, String)>,
+    /// The last content search finished (with how much it read).
+    scanned: Option<Scanned>,
+    ctx: Option<Context>,
+}
+
+enum ContentMsg {
+    Hit(ContentHit),
+    Done(Scanned),
+}
+
+struct ContentJob {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<ContentMsg>,
+}
+
+impl Drop for ContentJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl SearchView {
@@ -64,11 +96,20 @@ impl SearchView {
 
     /// Sends the query to the index if it changed (or the index grew).
     pub fn refresh(&mut self, index: &mut IndexHandle, force: bool) {
-        if !force && self.sent.as_deref() == Some(self.query.as_str()) {
+        let content = Query::parse(&self.query).content.is_some();
+        let same = self.sent.as_deref() == Some(self.query.as_str());
+        if same && (!force || content) {
             return;
         }
         self.sent = Some(self.query.clone());
+        self.job = None; // cancels a running content search
+        self.lines.clear();
+        self.scanned = None;
         let query = Query::parse(&self.query);
+        if query.content.is_some() {
+            self.start_content(query);
+            return;
+        }
         if query.is_empty() {
             self.waiting = None;
             self.results.clear();
@@ -88,6 +129,92 @@ impl SearchView {
         self.waiting = Some(index.search_within(&self.query, LIMIT, only));
     }
 
+    /// Starts reading files under `root` for `query.content`.
+    fn start_content(&mut self, query: Query) {
+        self.waiting = None;
+        self.results.clear();
+        self.total = 0;
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let ctx = self.ctx.clone();
+        let stop = Arc::clone(&cancel);
+        let started = std::time::Instant::now();
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-content".into())
+            .spawn(move || {
+                ferrite_core::priority::lower_current_thread();
+                let wake = || {
+                    if let Some(ctx) = &ctx {
+                        ctx.request_repaint();
+                    }
+                };
+                let send = |msg| {
+                    let _ = tx.send(msg);
+                    wake();
+                };
+                let now = ferrite_index::service::now_secs();
+                let cancelled = || stop.load(Ordering::Relaxed);
+                let scanned = ferrite_index::pool::for_path(&root).install(|| {
+                    content::search(&root, &query, now, LIMIT, &cancelled, &|hit| {
+                        send(ContentMsg::Hit(hit));
+                    })
+                });
+                if !cancelled() {
+                    log::debug!("content search: {scanned:?} in {:?}", started.elapsed());
+                    send(ContentMsg::Done(scanned));
+                }
+            });
+        if spawned.is_ok() {
+            self.job = Some(ContentJob { cancel, rx });
+        }
+    }
+
+    /// Takes the content hits found since the last frame.
+    pub(crate) fn drain_content(&mut self) {
+        let Some(job) = &self.job else { return };
+        let mut done = None;
+        for msg in job.rx.try_iter() {
+            match msg {
+                ContentMsg::Hit(hit) => {
+                    let name = hit
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let parent = hit
+                        .path
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.results.push(Found {
+                        path: hit.path,
+                        name,
+                        parent,
+                        is_dir: false,
+                        size: hit.size,
+                        modified: hit.modified,
+                        matched: Vec::new(),
+                    });
+                    self.lines.push((hit.line, hit.text));
+                }
+                ContentMsg::Done(scanned) => done = Some(scanned),
+            }
+        }
+        self.total = self.results.len();
+        if let Some(scanned) = done {
+            self.scanned = Some(scanned);
+            self.job = None;
+        }
+    }
+
+    /// A content search is still reading files.
+    pub fn content_running(&self) -> bool {
+        self.job.is_some()
+    }
+
     pub fn ui(
         &mut self,
         ctx: &Context,
@@ -96,6 +223,10 @@ impl SearchView {
         status: IndexStatus,
         home: Option<&Path>,
     ) -> Outcome {
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
+        self.drain_content();
         let opened_at = *self.opened_at.get_or_insert_with(|| ctx.input(|i| i.time));
         let nav = Nav::read(ctx);
         if nav.close {
@@ -121,7 +252,7 @@ impl SearchView {
                 ui,
                 id.with("query"),
                 &mut self.query,
-                "Search files…  ext:pdf  size:>1mb  modified:<7d  tag:review",
+                "Search files…  ext:pdf  size:>1mb  modified:<7d  tag:review  content:\"text\"",
             ) {
                 self.selected = 0;
             }
@@ -144,8 +275,19 @@ impl SearchView {
         for chip in Query::parse(&self.query).chips() {
             x = finder::chip(painter, x, rect.center().y, &chip) + 6.0;
         }
+        let content = Query::parse(&self.query).content.is_some();
         let count = if self.query.trim().is_empty() {
             String::new()
+        } else if content {
+            let files = format_count(self.total, "file contains it", "files contain it");
+            match self.scanned {
+                None if self.job.is_some() => format!("reading files…  {files}"),
+                Some(s) if s.truncated => {
+                    format!("first {files}  ·  {} read", group_thousands(s.files))
+                }
+                Some(s) => format!("{files}  ·  {} read", group_thousands(s.files)),
+                None => files,
+            }
         } else {
             let mut text = format_count(self.total, "result", "results");
             if cfg!(debug_assertions) || self.elapsed > Duration::from_millis(16) {
@@ -156,7 +298,7 @@ impl SearchView {
             }
             text
         };
-        let indexing = if status.done {
+        let indexing = if status.done || content {
             String::new()
         } else {
             format!("indexing… {}   ", group_thousands(status.records))
@@ -175,7 +317,7 @@ impl SearchView {
         if self.results.is_empty() {
             let text = if self.query.trim().is_empty() {
                 "Type to search every indexed file and folder"
-            } else if self.waiting.is_some() {
+            } else if self.waiting.is_some() || self.job.is_some() {
                 "Searching…"
             } else {
                 "No matches"
@@ -211,6 +353,7 @@ impl SearchView {
                     ui,
                     rect,
                     found,
+                    self.lines.get(i),
                     i == self.selected,
                     response.hovered(),
                     home,
@@ -229,6 +372,7 @@ fn paint_row(
     ui: &Ui,
     rect: Rect,
     found: &Found,
+    line: Option<&(usize, String)>,
     selected: bool,
     hovered: bool,
     home: Option<&Path>,
@@ -257,8 +401,12 @@ fn paint_row(
         selected,
     ));
     painter.galley(pos2(text_left, rect.top() + 5.0), name, theme::text());
+    let below = match line {
+        Some((n, text)) => format!("{n}: {text}"),
+        None => finder::tilde(&found.parent, home),
+    };
     let parent = painter.layout_job(finder::dim_line(
-        &finder::tilde(&found.parent, home),
+        &below,
         theme::mono_font(theme::STATUS_FONT_SIZE - 1.5),
         max_w,
     ));

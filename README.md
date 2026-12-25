@@ -60,7 +60,10 @@ Runs on **Windows, Linux and macOS**.
 ### Finding things
 - **Search** (`/`): searches every indexed file as you type, with filter
   chips such as `ext:pdf`, `size:>1mb` and `modified:<7d`, and a live result
-  count.
+  count. `content:word` (or `content:"two words"`) searches inside the files
+  under the current folder instead, showing each file's first matching line;
+  binary files, files over 32 MB and `.git`/`node_modules`/`target` are
+  skipped. Lowercase text ignores case.
 - **Frecency jump** (`z` or `Ctrl+P`): jump to folders ranked by how often
   and how recently you visit them.
 - **Timeline** (`Shift+T`): recently changed files from all indexed folders,

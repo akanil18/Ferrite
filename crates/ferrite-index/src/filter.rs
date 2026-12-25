@@ -4,6 +4,34 @@
 //! three filters. Tokens that look like filters but don't parse stay text,
 //! so typing never errors.
 
+/// Splits a `content:` filter off `input`: `content:word` runs to the next
+/// space, `content:"two words"` to the closing quote (or the end).
+fn take_content(input: &str) -> (Option<String>, String) {
+    let lower = input.to_ascii_lowercase();
+    let at_start = |i: usize| i == 0 || input[..i].ends_with(char::is_whitespace);
+    let Some(start) = lower
+        .match_indices("content:")
+        .map(|(i, _)| i)
+        .find(|&i| at_start(i))
+    else {
+        return (None, input.to_owned());
+    };
+    let value_at = start + "content:".len();
+    let value = &input[value_at..];
+    let (text, end) = if let Some(quoted) = value.strip_prefix('"') {
+        match quoted.find('"') {
+            Some(close) => (&quoted[..close], value_at + close + 2),
+            None => (quoted, input.len()),
+        }
+    } else {
+        let len = value.find(char::is_whitespace).unwrap_or(value.len());
+        (&value[..len], value_at + len)
+    };
+    let rest = format!("{} {}", &input[..start], &input[end..]);
+    let text = (!text.is_empty()).then(|| text.to_owned());
+    (text, rest)
+}
+
 /// Seconds in the units `modified:` accepts.
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
@@ -29,13 +57,18 @@ pub struct Query {
     pub tags: Vec<String>,
     /// Full paths a result must be one of (the tagged ones).
     pub only: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    /// Text to find inside files (`content:word` or `content:"two words"`):
+    /// searched under the current folder rather than in the index.
+    pub content: Option<String>,
 }
 
 impl Query {
     pub fn parse(input: &str) -> Self {
         let mut q = Query::default();
+        let (content, rest) = take_content(input);
+        q.content = content;
         let mut text = Vec::new();
-        for token in input.split_whitespace() {
+        for token in rest.split_whitespace() {
             if !q.apply_filter(token) {
                 text.push(token);
             }
@@ -46,7 +79,7 @@ impl Query {
 
     /// True when there is nothing to search for.
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && !self.has_filters()
+        self.text.is_empty() && !self.has_filters() && self.content.is_none()
     }
 
     pub fn has_filters(&self) -> bool {
@@ -123,6 +156,9 @@ impl Query {
     /// Chip labels for the active filters, in a stable order.
     pub fn chips(&self) -> Vec<String> {
         let mut chips = Vec::new();
+        if let Some(text) = &self.content {
+            chips.push(format!("contains \u{201c}{text}\u{201d}"));
+        }
         if !self.ext.is_empty() {
             chips.push(format!("ext:{}", self.ext.join(",")));
         }
@@ -243,6 +279,28 @@ fn format_age(secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn content_filters_take_a_word_or_a_quoted_phrase() {
+        let q = Query::parse("ext:rs content:todo main");
+        assert_eq!(q.content.as_deref(), Some("todo"));
+        assert_eq!(q.text, "main");
+        assert_eq!(q.ext, ["rs"]);
+        let q = Query::parse("content:\"fn main\" size:>1kb");
+        assert_eq!(q.content.as_deref(), Some("fn main"));
+        assert!(q.min_size.is_some() && q.text.is_empty());
+        assert_eq!(
+            Query::parse("content:\"open end").content.as_deref(),
+            Some("open end")
+        );
+        assert!(Query::parse("content:").content.is_none());
+        assert!(Query::parse("mycontent:x").content.is_none());
+        assert!(!Query::parse("content:x").is_empty());
+        assert_eq!(
+            Query::parse("content:x").chips()[0],
+            "contains \u{201c}x\u{201d}"
+        );
+    }
+
     use super::*;
 
     #[test]
