@@ -365,7 +365,9 @@ mod imp {
                         } else {
                             r.size
                         };
-                        (r.path.to_string(), (r.is_dir, size, r.modified))
+                        // NTFS updates a folder's time in listings late.
+                        let modified = if r.is_dir { 0 } else { r.modified };
+                        (r.path.to_string(), (r.is_dir, size, modified))
                     })
                     .collect()
             };
