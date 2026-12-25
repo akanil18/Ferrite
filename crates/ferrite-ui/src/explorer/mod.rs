@@ -452,6 +452,8 @@ pub struct Explorer {
     pub header_sort: Option<SortKey>,
     /// Cells per row in the grid view (written by the view).
     pub grid_cols: usize,
+    /// Thumbnails for the grid view.
+    pub thumbs: crate::thumbs::Thumbs,
     /// Folders visited, for back and forward.
     history: History,
     /// What was selected in the current folder as of the last poll (the
@@ -462,6 +464,7 @@ pub struct Explorer {
 impl Explorer {
     pub fn new(mut workers: Workers, start: PathBuf) -> Self {
         let (parent, current) = Self::columns_for(&mut workers, start, None);
+        let thumbs = crate::thumbs::Thumbs::new(workers.waker());
         Self {
             parent,
             current,
@@ -499,6 +502,7 @@ impl Explorer {
             groups: None,
             header_sort: None,
             grid_cols: 1,
+            thumbs,
         }
     }
 
@@ -785,10 +789,17 @@ impl Explorer {
 
     /// Runs a navigation action; other actions are ignored here.
     pub fn perform(&mut self, action: Action) {
-        let page = self.page_rows.max(1) as isize;
+        let (step, page) = if self.view == ViewMode::Grid {
+            let cols = self.grid_cols.max(1);
+            (cols as isize, (cols * self.page_rows.max(1)) as isize)
+        } else {
+            (1, self.page_rows.max(1) as isize)
+        };
         let moved = match action {
-            Action::MoveDown => self.current.move_by(1),
-            Action::MoveUp => self.current.move_by(-1),
+            Action::MoveDown => self.current.move_by(step),
+            Action::MoveUp => self.current.move_by(-step),
+            Action::MoveLeft => self.current.move_by(-1),
+            Action::MoveRight => self.current.move_by(1),
             Action::PageDown => self.current.move_by(page),
             Action::PageUp => self.current.move_by(-page),
             Action::First => self.current.move_by(isize::MIN),

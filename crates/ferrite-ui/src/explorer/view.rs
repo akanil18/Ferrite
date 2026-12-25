@@ -180,8 +180,9 @@ fn column_dividers(ui: &mut Ui, ex: &mut Explorer, layout: &ColumnsLayout, body:
 pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone> {
     let full = ui.max_rect();
     let list = ex.view == ViewMode::List;
-    let layout = if list {
-        list_layout(full, ex.show_preview)
+    let grid = ex.view == ViewMode::Grid;
+    let layout = if list || grid {
+        list_layout(full, ex.show_preview, list)
     } else {
         columns_layout(full, ex.show_preview, &ex.widths)
     };
@@ -249,15 +250,32 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
             hide_extensions: ex.hide_extensions,
             groups: groups.as_ref().filter(|_| role == ColumnRole::Current),
         };
-        if let Some((index, double)) = column_view(
-            ui,
-            rect,
-            column,
-            role,
-            &info,
-            &mut ex.visible,
-            &mut gestures,
-        ) {
+        let clicked = if grid && role == ColumnRole::Current {
+            let cells = Cells {
+                thumbs: &mut ex.thumbs,
+                cols: &mut ex.grid_cols,
+            };
+            grid_view(
+                ui,
+                rect,
+                column,
+                &info,
+                cells,
+                &mut ex.visible,
+                &mut gestures,
+            )
+        } else {
+            column_view(
+                ui,
+                rect,
+                column,
+                role,
+                &info,
+                &mut ex.visible,
+                &mut gestures,
+            )
+        };
+        if let Some((index, double)) = clicked {
             click = Some((role, index, double));
         }
     }
@@ -311,7 +329,15 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
         super::preview_view::show(ui, preview, ex);
     }
 
-    ex.page_rows = ((body.height() / theme::ROW_HEIGHT) as usize)
+    if grid {
+        ex.thumbs.end_frame();
+    }
+    let row_height = if grid {
+        theme::GRID_CELL_HEIGHT
+    } else {
+        theme::ROW_HEIGHT
+    };
+    ex.page_rows = ((body.height() / row_height) as usize)
         .saturating_sub(1)
         .max(1);
     if let Some((role, index, double)) = click {
@@ -325,14 +351,22 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
 
 /// The list view: the current folder in one wide column under a header
 /// strip, with the preview at the right when there is room.
-fn list_layout(body: Rect, show_preview: bool) -> ColumnsLayout {
+fn list_layout(body: Rect, show_preview: bool, header: bool) -> ColumnsLayout {
     let list_min = 2.0 * theme::MIN_COLUMN_WIDTH;
     let preview_width = (body.width() * 0.34).max(theme::MIN_PREVIEW_WIDTH);
     let preview = (show_preview && body.width() - preview_width >= list_min)
         .then(|| Rect::from_min_max(pos2(body.right() - preview_width, body.top()), body.max));
     let right = preview.map_or(body.right(), |p| p.left());
     let rows = Rect::from_min_max(
-        pos2(body.left(), body.top() + theme::LIST_HEADER_HEIGHT),
+        pos2(
+            body.left(),
+            body.top()
+                + if header {
+                    theme::LIST_HEADER_HEIGHT
+                } else {
+                    0.0
+                },
+        ),
         pos2(right, body.bottom()),
     );
     ColumnsLayout {
@@ -658,6 +692,217 @@ fn column_view(
     });
     column.scroll_offset = output.state.offset.y;
     output.inner
+}
+
+/// What the grid writes back besides clicks: its thumbnails and how many
+/// cells fit in a row (for Up and Down).
+struct Cells<'a> {
+    thumbs: &'a mut crate::thumbs::Thumbs,
+    cols: &'a mut usize,
+}
+
+/// The current folder as a grid of thumbnails, virtualized by rows of cells.
+fn grid_view(
+    ui: &mut Ui,
+    rect: Rect,
+    column: &mut Column,
+    info: &RowInfo,
+    cells: Cells,
+    visible: &mut Vec<VisibleRow>,
+    gestures: &mut Gestures,
+) -> Option<(usize, bool)> {
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(rect));
+    ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    if column.entries.is_empty() {
+        column_placeholder(&ui, rect, &column.status);
+        return None;
+    }
+    // Room for the scroll bar on the right.
+    let width = rect.width() - 8.0;
+    let cols = ((width / theme::GRID_CELL_MIN_WIDTH) as usize).max(1);
+    *cells.cols = cols;
+    let cell_width = width / cols as f32;
+    let rows = column.entries.len().div_ceil(cols);
+
+    let mut area = ScrollArea::vertical()
+        .id_salt(("ferrite_grid", column.dir.as_deref()))
+        .auto_shrink(false);
+    if std::mem::take(&mut column.scroll_to_selected)
+        && let Some(sel) = column.selected
+        && let Some(offset) = scroll_into_view(
+            sel / cols,
+            theme::GRID_CELL_HEIGHT,
+            column.scroll_offset,
+            rect.height(),
+        )
+    {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let selected = column.selected;
+    let entries = &column.entries;
+    let dir = column.dir.as_deref();
+    let thumbs = cells.thumbs;
+    let output = area.show_rows(&mut ui, theme::GRID_CELL_HEIGHT, rows, |ui, range| {
+        let mut clicked = None;
+        for r in range {
+            let (line, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), theme::GRID_CELL_HEIGHT),
+                Sense::hover(),
+            );
+            for c in 0..cols {
+                let i = r * cols + c;
+                let Some(entry) = entries.get(i) else {
+                    break;
+                };
+                let cell = Rect::from_min_size(
+                    pos2(line.left() + c as f32 * cell_width, line.top()),
+                    vec2(cell_width, theme::GRID_CELL_HEIGHT),
+                );
+                let style = if selected == Some(i) {
+                    RowStyle::Selected
+                } else if info.visual.as_ref().is_some_and(|v| v.contains(&i))
+                    || info.picked.is_some_and(|p| p.contains(&entry.name))
+                {
+                    RowStyle::InRange
+                } else {
+                    RowStyle::Plain
+                };
+                let texture = match dir {
+                    Some(dir)
+                        if !entry.is_dir() && crate::thumbs::is_thumbnailable(&entry.name) =>
+                    {
+                        thumbs
+                            .get(ui.ctx(), &dir.join(&entry.name), entry.modified, entry.size)
+                            .map(|t| (t.id(), t.size_vec2()))
+                    }
+                    _ => None,
+                };
+                let badge = match (info.git, dir) {
+                    (Some(git), Some(dir)) => git.badge(&dir.join(&entry.name)),
+                    _ => None,
+                };
+                let response = grid_cell(ui, cell, i, entry, style, texture, badge);
+                if response.drag_started() {
+                    gestures.drag_start = Some((ColumnRole::Current, i));
+                }
+                if response.secondary_clicked()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    gestures.menu = Some((ColumnRole::Current, i, pos));
+                }
+                if ui.clip_rect().contains(cell.center()) {
+                    visible.push(VisibleRow {
+                        role: ColumnRole::Current,
+                        index: i,
+                        rect: cell,
+                        is_dir: entry.is_dir(),
+                    });
+                }
+                if response.double_clicked() {
+                    clicked = Some((i, true));
+                } else if response.clicked() {
+                    clicked = Some((i, false));
+                }
+            }
+        }
+        clicked
+    });
+    column.scroll_offset = output.state.offset.y;
+    output.inner
+}
+
+/// One grid cell: the thumbnail (or a large icon) above the name.
+fn grid_cell(
+    ui: &mut Ui,
+    cell: Rect,
+    index: usize,
+    entry: &Entry,
+    style: RowStyle,
+    texture: Option<(egui::TextureId, Vec2)>,
+    badge: Option<Badge>,
+) -> egui::Response {
+    let response = ui.interact(
+        cell,
+        ui.id().with(("grid_cell", index)),
+        Sense::click_and_drag(),
+    );
+    let selected = style == RowStyle::Selected;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            row_label(&entry.name, entry.is_dir(), badge),
+        )
+    });
+    let pill = cell.shrink(6.0);
+    let mut painter = ui.painter().clone();
+    let fill = match style {
+        RowStyle::Selected => Some(theme::selection()),
+        RowStyle::InRange => Some(theme::visual_range_fill()),
+        RowStyle::Plain if response.hovered() => Some(theme::hover_fill()),
+        RowStyle::Plain => None,
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(pill, theme::ROW_RADIUS, fill);
+    }
+    if badge == Some(Badge::Ignored) && !selected {
+        painter.multiply_opacity(theme::GIT_IGNORED_OPACITY);
+    }
+    let picture = Rect::from_min_max(
+        pill.min + vec2(8.0, 8.0),
+        pos2(pill.right() - 8.0, pill.bottom() - theme::GRID_NAME_HEIGHT),
+    );
+    match texture {
+        Some((id, size)) => {
+            let scale = (picture.width() / size.x).min(picture.height() / size.y);
+            let shown = Rect::from_center_size(picture.center(), size * scale);
+            painter.rect_filled(picture, theme::ROW_RADIUS, theme::sunk());
+            painter.image(
+                id,
+                shown,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        None => {
+            let icon = Rect::from_center_size(picture.center(), Vec2::splat(theme::GRID_ICON_SIZE));
+            paint_icon(&painter, icon, entry);
+        }
+    }
+    let color = if entry.hidden && !selected {
+        theme::text_dim()
+    } else {
+        theme::text()
+    };
+    let job = single_line(
+        entry.name.clone(),
+        theme::ui_font(theme::DETAIL_FONT_SIZE),
+        color,
+        pill.width() - 12.0,
+    );
+    let galley = painter.layout_job(job);
+    let name_y = pill.bottom() - theme::GRID_NAME_HEIGHT / 2.0;
+    let pos = pos2(
+        pill.center().x - galley.size().x / 2.0,
+        name_y - galley.size().y / 2.0,
+    );
+    let elided = galley.elided;
+    painter.galley(pos, galley, color);
+    if let Some((letter, color)) = badge.and_then(badge_style) {
+        let galley = painter.layout_no_wrap(
+            letter.to_owned(),
+            theme::mono_medium_font(theme::BADGE_FONT_SIZE),
+            color,
+        );
+        painter.galley(pill.min + vec2(10.0, 8.0), galley, color);
+    }
+    if elided {
+        response.on_hover_text(&entry.name)
+    } else {
+        response
+    }
 }
 
 fn column_placeholder(ui: &Ui, rect: Rect, status: &ColumnStatus) {

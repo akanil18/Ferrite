@@ -106,6 +106,7 @@ fn main() -> eframe::Result {
             }
             if let Some(dir) = debug_env("CONFIG_DIR").or_else(config::data_dir) {
                 app.set_journal_dir(dir.join("journal"));
+                ferrite_ui::thumbs::set_cache_dir(dir.join("thumbs"));
             }
             if let Some(report) = &crash {
                 app.toasts.error(format!(

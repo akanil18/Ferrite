@@ -584,6 +584,12 @@ pub const TOOLBAR_HEIGHT: f32 = 44.0;
 pub const NAV_WIDTH: f32 = 104.0;
 /// Column titles over the list view.
 pub const LIST_HEADER_HEIGHT: f32 = 30.0;
+/// Thumbnail grid: narrowest cell, cell height, the icon drawn for files
+/// without a thumbnail, and the room under the picture for the name.
+pub const GRID_CELL_MIN_WIDTH: f32 = 156.0;
+pub const GRID_CELL_HEIGHT: f32 = 176.0;
+pub const GRID_ICON_SIZE: f32 = 56.0;
+pub const GRID_NAME_HEIGHT: f32 = 34.0;
 /// Navigation sidebar (Ctrl+B).
 pub const SIDEBAR_WIDTH: f32 = 230.0;
 pub const SIDEBAR_ROW_HEIGHT: f32 = 34.0;

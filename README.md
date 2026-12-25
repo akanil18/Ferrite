@@ -268,6 +268,7 @@ command palette:
 | Right-click, `Shift+F10` | Context menu with Ferrite actions; on Windows, "Show more options" opens the full shell menu (Open with, Send to, Share, extension entries) |
 | `F12` | Show frame times |
 | `Ctrl+Shift+1` / `Ctrl+Shift+2` | Miller columns / details list (column headers sort on click). Each folder remembers its view; subfolders inherit it |
+| `g` / `Ctrl+Shift+3` | Thumbnail grid (press again for columns). Thumbnails are decoded in the background and cached on disk; `hjkl` and hint labels work in the grid |
 | `Ctrl+Shift+G` | Group the list by type, date modified, size or kind (palette: "Group by: …") |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the whole interface in, out, back to 100% (remembered) |
 

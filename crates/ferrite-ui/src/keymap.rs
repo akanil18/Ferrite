@@ -196,6 +196,7 @@ pub const WINDOWS_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ToggleSizeBars, &[]),
     (Action::Tag, &[]),
     (Action::SortMenu, &[]),
+    (Action::ViewGrid, &["ctrl+shift+3"]),
 ];
 
 /// Default bindings, as `(action, chords)`. CLAUDE.md section 5.
@@ -233,6 +234,9 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::ToggleTerminal, &["ctrl+t"]),
     (Action::DiskMap, &["shift+m"]),
     (Action::FrameStats, &["f12"]),
+    (Action::ViewGrid, &["g", "ctrl+shift+3"]),
+    (Action::MoveLeft, &[]),
+    (Action::MoveRight, &[]),
     (Action::GroupByKind, &[]),
     (Action::GroupBySize, &[]),
     (Action::GroupByModified, &[]),

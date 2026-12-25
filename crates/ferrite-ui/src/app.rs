@@ -1654,6 +1654,12 @@ impl FerriteApp {
         for id in &commands {
             self.run_plugin(id);
         }
+        if self.explorer.view == ViewMode::Grid && !self.timeline_active {
+            let letters = !self.keymap.type_ahead();
+            for action in ctx.input_mut(|i| grid_arrows(i, letters)) {
+                self.dispatch(action);
+            }
+        }
         let actions = ctx.input_mut(|i| self.keymap.take_actions(i));
         if self.keymap.type_ahead() {
             self.type_ahead_input(ctx);
@@ -2028,6 +2034,10 @@ impl FerriteApp {
             Action::FreeUpSpace => self.set_cloud_pinned(false),
             Action::ViewColumns => self.set_view(ViewMode::Columns, GroupBy::None),
             Action::ViewList => self.set_view(ViewMode::List, self.explorer.group),
+            Action::ViewGrid if self.explorer.view == ViewMode::Grid => {
+                self.set_view(ViewMode::Columns, GroupBy::None)
+            }
+            Action::ViewGrid => self.set_view(ViewMode::Grid, self.explorer.group),
             Action::GroupNext => self.group_by(self.explorer.group.next()),
             Action::GroupByNone => self.group_by(GroupBy::None),
             Action::GroupByType => self.group_by(GroupBy::Type),
@@ -4470,6 +4480,27 @@ fn pane_header(ui: &Ui, rect: Rect, label: &str, focused: bool) {
     painter.galley(pos, galley, color);
 }
 
+/// In the grid view, Left / Right (and `h` / `l` unless letters type
+/// ahead) move between cells instead of leaving or opening the folder.
+fn grid_arrows(input: &mut egui::InputState, letters: bool) -> Vec<Action> {
+    let mut keys = vec![
+        (egui::Key::ArrowLeft, Action::MoveLeft),
+        (egui::Key::ArrowRight, Action::MoveRight),
+    ];
+    if letters {
+        keys.extend([
+            (egui::Key::H, Action::MoveLeft),
+            (egui::Key::L, Action::MoveRight),
+        ]);
+    }
+    let mut actions = Vec::new();
+    for (key, action) in keys {
+        let presses = input.count_and_consume_key(egui::Modifiers::NONE, key);
+        actions.extend(std::iter::repeat_n(action, presses));
+    }
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4565,6 +4596,49 @@ mod tests {
             fs::read_dir(home.path().join("Desktop")).unwrap().count(),
             0
         );
+    }
+
+    #[test]
+    fn grid_view_moves_by_rows_and_cells_and_shows_every_cell() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in 0..9 {
+            fs::write(tmp.path().join(format!("f{n}.txt")), "x").unwrap();
+        }
+        let mut app = app_at(tmp.path());
+        app.dispatch(Action::ViewGrid);
+        assert_eq!(app.explorer.view, ViewMode::Grid);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut FerriteApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        };
+        frame(&mut app, vec![]);
+        let cols = app.explorer.grid_cols;
+        assert!(cols >= 3, "{cols} cells a row");
+        assert_eq!(app.explorer.visible.len(), 9, "hint labels for every cell");
+        app.explorer.perform(Action::First);
+        app.dispatch(Action::MoveDown);
+        assert_eq!(app.explorer.current.selected, Some(cols));
+        let right = egui::Event::Key {
+            key: Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![right]);
+        assert_eq!(app.explorer.current.selected, Some(cols + 1));
+        assert_eq!(app.explorer.current.dir.as_deref(), Some(tmp.path()));
+        app.dispatch(Action::ViewGrid);
+        assert_eq!(app.explorer.view, ViewMode::Columns);
     }
 
     #[test]

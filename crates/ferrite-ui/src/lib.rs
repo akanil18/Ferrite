@@ -37,6 +37,7 @@ pub mod sidebar;
 pub mod sys_clip;
 pub mod terminal;
 pub mod theme;
+pub mod thumbs;
 pub mod timeline_view;
 pub mod toast;
 pub mod toolbar;
