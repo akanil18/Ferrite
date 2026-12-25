@@ -116,7 +116,17 @@ Runs on **Windows, Linux and macOS**.
   and size; click a folder to zoom in.
 - **Analyze drive** (command palette, or `A` in Drives): scans a whole drive,
   system folders included, and shows its disk map as the scan goes. Space in
-  folders you can't read is a gray block. The result stays for the session.
+  folders you can't read is a gray block. The scan is saved: next time it
+  opens at once and only folders that changed are read again (NTFS drives).
+  - **As administrator** (`Shift+Enter`, Windows, NTFS): reads the drive's
+    file table instead of its folders, after the Windows prompt. That is much
+    faster and leaves no folder out. Ferrite itself stays a normal program:
+    a helper reads the table, only ever for reading, and exits.
+  - Sizes are the length of the files, as "Size" in Explorer. The file table
+    scan counts a file with several hard links once; a folder scan counts it
+    at every link. Alternate data streams are not counted.
+  - After a scan of the drive that holds your indexed folders, search (`/`)
+    covers the whole drive for the session.
 
 ### Built in
 - **Embedded terminal** (`Ctrl+T`): follows the explorer's folder, and `cd`
