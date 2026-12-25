@@ -4,11 +4,16 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::Instant;
 
+use ferrite_core::copy::Control;
 use ferrite_core::jobs::JobHandle;
+use ferrite_core::journal::Interrupted;
 use ferrite_core::ops::{self, OnClash, Op};
 use ferrite_core::undo::{Batch, UndoLog};
 
+use crate::op_status::{self, Meter};
+use crate::recovery_view::Choice;
 use crate::workers::{Command, Event, Workers};
 
 /// Something the user asked for.
@@ -70,11 +75,17 @@ enum Kind {
     Transfer(Transfer),
     Undo(Batch),
     Redo(Batch),
+    /// Finishing (or else undoing) a job a crash cut off.
+    Recover {
+        resume: bool,
+    },
 }
 
 struct Running {
     job: JobHandle,
     kind: Kind,
+    control: Control,
+    meter: Meter,
 }
 
 /// What a finished batch means for the UI.
@@ -100,8 +111,10 @@ pub struct FileOps {
     conflict: Option<Conflict>,
     /// Transfers whose clashes were decided, run before the queue.
     resolved: Option<(Transfer, Vec<(String, OnClash)>)>,
-    /// `(done, total)` of the running batch, once it reports.
-    progress: Option<(usize, usize)>,
+    /// Jobs a crash cut off, waiting for the user's choice.
+    interrupted: VecDeque<Interrupted>,
+    /// The choice for the first of them.
+    recover: Option<bool>,
 }
 
 impl FileOps {
@@ -118,9 +131,49 @@ impl FileOps {
         self.conflict.as_ref()
     }
 
-    /// `(done, total)` ops of the batch running now, for a status line.
-    pub fn progress(&self) -> Option<(usize, usize)> {
-        self.running.as_ref().and(self.progress)
+    /// Status line for the batch running now: counts, speed, time left.
+    pub fn status(&self) -> Option<String> {
+        let running = self.running.as_ref()?;
+        let progress = running.control.progress();
+        Some(op_status::text(&progress, running.meter.speed()))
+    }
+
+    /// Pauses the running batch, or lets it go on. `None` if there is none.
+    pub fn toggle_pause(&mut self) -> Option<bool> {
+        let control = &self.running.as_ref()?.control;
+        let paused = !control.is_paused();
+        control.set_paused(paused);
+        Some(paused)
+    }
+
+    /// Cancels the running batch, which rolls back what it did. False if
+    /// nothing is running.
+    pub fn cancel_running(&mut self) -> bool {
+        let Some(running) = &self.running else {
+            return false;
+        };
+        running.control.cancel();
+        true
+    }
+
+    /// What the job waiting for a choice about its recovery was doing.
+    pub fn interrupted(&self) -> Option<String> {
+        let waiting = self.recover.is_none() && self.running.is_none();
+        let job = self.interrupted.front().filter(|_| waiting)?;
+        Some(job.describe())
+    }
+
+    /// Answers [`FileOps::interrupted`].
+    pub fn recover(&mut self, choice: Choice) {
+        match choice {
+            Choice::Resume => self.recover = Some(true),
+            Choice::RollBack => self.recover = Some(false),
+            Choice::Leave => {
+                if let Some(job) = self.interrupted.pop_front() {
+                    job.dismiss();
+                }
+            }
+        }
     }
 
     /// Answers the current clash; `all` applies the choice to the rest.
@@ -150,23 +203,43 @@ impl FileOps {
     /// Starts the next queued request if nothing is running. Returns a
     /// message for requests that had nothing to do ("Nothing to undo").
     pub fn pump(&mut self, workers: &mut Workers) -> Option<Finished> {
+        if let Some(running) = &mut self.running {
+            let progress = running.control.progress();
+            running.meter.sample(Instant::now(), &progress);
+        }
         while self.running.is_none() && self.conflict.is_none() {
+            let waker = workers.waker();
+            let control = Control::with_waker(waker);
+            if let Some(resume) = self.recover.take()
+                && let Some(job) = self.interrupted.pop_front()
+            {
+                let command = Command::Recover {
+                    job,
+                    resume,
+                    control: control.clone(),
+                };
+                self.start(workers, command, Kind::Recover { resume }, control);
+                continue;
+            }
             if let Some((transfer, choices)) = self.resolved.take() {
                 let command = Command::Transfer {
                     sources: transfer.sources.clone(),
                     dest: transfer.dest.clone(),
                     copy: transfer.copy,
                     choices: Some(choices),
+                    control: control.clone(),
                 };
-                self.start(workers, command, Kind::Transfer(transfer));
+                self.start(workers, command, Kind::Transfer(transfer), control);
                 continue;
             }
             let request = self.queue.pop_front()?;
+            let run = |ops| Command::RunOps {
+                ops,
+                control: control.clone(),
+            };
             let (command, kind) = match request {
                 Request::Run { ops, .. } if ops.is_empty() => continue,
-                Request::Run { ops, label, select } => {
-                    (Command::RunOps(ops), Kind::New { label, select })
-                }
+                Request::Run { ops, label, select } => (run(ops), Kind::New { label, select }),
                 Request::Transfer {
                     sources,
                     dest,
@@ -177,6 +250,7 @@ impl FileOps {
                         dest: dest.clone(),
                         copy,
                         choices: None,
+                        control: control.clone(),
                     },
                     Kind::Transfer(Transfer {
                         sources,
@@ -185,36 +259,37 @@ impl FileOps {
                     }),
                 ),
                 Request::Undo => match self.log.start_undo() {
-                    Some((batch, undo)) => (Command::RunOps(undo), Kind::Undo(batch)),
+                    Some((batch, undo)) => (run(undo), Kind::Undo(batch)),
                     None => return Some(info("Nothing to undo")),
                 },
                 Request::Redo => match self.log.start_redo() {
-                    Some((batch, redo)) => (Command::RunOps(redo), Kind::Redo(batch)),
+                    Some((batch, redo)) => (run(redo), Kind::Redo(batch)),
                     None => return Some(info("Nothing to redo")),
                 },
             };
-            self.start(workers, command, kind);
+            self.start(workers, command, kind, control);
         }
         None
     }
 
-    fn start(&mut self, workers: &mut Workers, command: Command, kind: Kind) {
-        self.progress = None;
+    fn start(&mut self, workers: &mut Workers, command: Command, kind: Kind, control: Control) {
         self.running = Some(Running {
             job: workers.submit(command),
             kind,
+            control,
+            meter: Meter::default(),
         });
     }
 
-    /// Handles `OpsDone`, `OpsProgress` and `Clashes` events for the running
-    /// batch (`Ok(None)` when there is nothing to show yet); other events
-    /// come back untouched.
+    /// Handles `OpsDone` and `Clashes` events for the running batch, and
+    /// `Interrupted` (`Ok(None)` when there is nothing to show yet); other
+    /// events come back untouched.
     pub fn handle(&mut self, event: Event) -> Result<Option<Finished>, Event> {
         let ours = |job| self.running.as_ref().map(|r| r.job.id()) == Some(job);
         let (job, ops, result) = match event {
             Event::OpsDone { job, ops, result } => (job, ops, result),
-            Event::OpsProgress { job, done, total } if ours(job) => {
-                self.progress = Some((done, total));
+            Event::Interrupted(jobs) => {
+                self.interrupted.extend(jobs);
                 return Ok(None);
             }
             Event::Clashes { job, names } if ours(job) => {
@@ -243,6 +318,11 @@ impl FileOps {
         let finished = match running.kind {
             Kind::New { label, select } => self.finish_new(label, select, ops, result),
             Kind::Transfer(_) => self.finish_new(None, None, ops, result),
+            Kind::Recover { resume: true } => self.finish_new(None, None, ops, result),
+            Kind::Recover { resume: false } => match result {
+                Ok(()) => info("Undone: the unfinished files are in the trash"),
+                Err(e) => error(format!("Could not undo everything: {e}")),
+            },
             Kind::Undo(batch) => {
                 self.log.finish(ok);
                 match result {
@@ -508,6 +588,65 @@ mod tests {
         assert!(ops.handle(event).unwrap().is_none());
         ops.cancel_conflict();
         assert!(!ops.is_busy());
+    }
+
+    #[test]
+    fn a_job_cut_off_by_a_crash_is_offered_and_resumed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journals = tmp.path().join("journal");
+        fs::write(tmp.path().join("a.txt"), "all of it").unwrap();
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        let copy = Op::Copy {
+            from: tmp.path().join("a.txt"),
+            to: tmp.path().join("dest/a.txt"),
+        };
+        // Dropping the journal without finishing is what a crash looks like.
+        drop(ferrite_core::journal::Journal::create(&journals, &[copy]).unwrap());
+        let mut workers = Workers::new(|| {});
+        workers.journal_dir = Some(journals.clone());
+        let mut ops = FileOps::default();
+        let _job = workers.submit(Command::FindInterrupted);
+        let event = workers.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(ops.handle(event).unwrap().is_none());
+        assert_eq!(ops.interrupted().unwrap(), "Copied a.txt to dest");
+        ops.recover(Choice::Resume);
+        assert!(ops.interrupted().is_none());
+        let done = run(&mut ops, &mut workers);
+        assert_eq!(done.message.unwrap(), "Copied a.txt to dest");
+        assert_eq!(
+            fs::read(tmp.path().join("dest/a.txt")).unwrap(),
+            b"all of it"
+        );
+        assert_eq!(ops.log.undo_len(), 1, "it can be undone");
+        assert_eq!(fs::read_dir(&journals).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_paused_transfer_waits_and_cancelling_leaves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut workers = Workers::new(|| {});
+        let mut ops = FileOps::default();
+        assert!(ops.toggle_pause().is_none() && !ops.cancel_running());
+        fs::File::create(tmp.path().join("big"))
+            .unwrap()
+            .set_len(512 << 20)
+            .unwrap();
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        ops.request(Request::Transfer {
+            sources: vec![tmp.path().join("big")],
+            dest: tmp.path().join("dest"),
+            copy: true,
+        });
+        assert!(ops.pump(&mut workers).is_none());
+        assert_eq!(ops.toggle_pause(), Some(true));
+        assert!(ops.status().unwrap().starts_with("Paused"));
+        assert!(workers.recv_timeout(Duration::from_millis(100)).is_none());
+        assert!(ops.cancel_running());
+        let event = workers.recv_timeout(Duration::from_secs(10)).unwrap();
+        let done = ops.handle(event).unwrap().unwrap();
+        assert_eq!(done.message.unwrap_err(), "Cancelled");
+        assert_eq!(fs::read_dir(tmp.path().join("dest")).unwrap().count(), 0);
+        assert_eq!(ops.log.undo_len(), 0);
     }
 
     #[test]

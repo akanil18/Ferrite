@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
+use ferrite_core::copy::Control;
 use ferrite_core::jobs::{CancelToken, JobHandle};
+use ferrite_core::journal::{self, Interrupted};
 use ferrite_core::listing::{self, ListOptions, ListingMsg};
 use ferrite_core::ops::{self, OnClash, Op, SystemTrash, TrashBackend};
 use ferrite_index::git::RepoStatus;
@@ -46,7 +48,7 @@ fn unreachable(path: &std::path::Path) -> Option<String> {
 }
 
 /// Work the UI asks for.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Command {
     /// List a folder, sorted on the worker.
     ListDir {
@@ -58,7 +60,15 @@ pub enum Command {
     /// Load the preview for a file (text, code, image, archive, ...).
     Preview(PathBuf),
     /// Run file operations as one transaction.
-    RunOps(Vec<Op>),
+    RunOps { ops: Vec<Op>, control: Control },
+    /// Look for jobs a crash cut off (`Event::Interrupted`).
+    FindInterrupted,
+    /// Finish such a job, or undo what it did.
+    Recover {
+        job: Interrupted,
+        resume: bool,
+        control: Control,
+    },
     /// Save app state (frecency, workspaces): an atomic write, errors logged.
     WriteFile { path: PathBuf, bytes: Vec<u8> },
     /// Git status of the repository containing a folder.
@@ -71,6 +81,7 @@ pub enum Command {
         dest: PathBuf,
         copy: bool,
         choices: Option<Vec<(String, OnClash)>>,
+        control: Control,
     },
     /// Lay out the nested disk map of a size tree for a space this big.
     LayOutMap {
@@ -98,9 +109,11 @@ impl Failure {
             Command::ListDir { .. } => Self::Listing,
             Command::Preview(_) => Self::Preview,
             Command::GitStatus(_) => Self::Git,
-            Command::RunOps(ops) => Self::Ops(ops.clone()),
-            Command::Transfer { .. } => Self::Ops(Vec::new()),
-            Command::WriteFile { .. } | Command::LayOutMap { .. } => Self::Nothing,
+            Command::RunOps { ops, .. } => Self::Ops(ops.clone()),
+            Command::Transfer { .. } | Command::Recover { .. } => Self::Ops(Vec::new()),
+            Command::WriteFile { .. } | Command::FindInterrupted | Command::LayOutMap { .. } => {
+                Self::Nothing
+            }
             #[cfg(test)]
             Command::CrashPreview => Self::Preview,
         }
@@ -126,6 +139,13 @@ impl Failure {
             Self::Nothing => return None,
         })
     }
+}
+
+fn ops_message(error: ops::OpError) -> String {
+    if error.error.kind() == std::io::ErrorKind::Interrupted && error.rollback_error.is_none() {
+        return "Cancelled".to_owned();
+    }
+    error.to_string()
 }
 
 /// Results coming back to the UI.
@@ -162,12 +182,8 @@ pub enum Event {
         job: JobId,
         cells: Vec<ferrite_core::treemap::Cell>,
     },
-    /// `done` of `total` ops of a running batch have finished.
-    OpsProgress {
-        job: JobId,
-        done: usize,
-        total: usize,
-    },
+    /// Copies and moves an earlier run did not finish.
+    Interrupted(Vec<Interrupted>),
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -182,6 +198,10 @@ pub struct Workers {
     plugins: Option<Previewer>,
     /// What listings from [`Workers::list`] include, and their order.
     pub options: ListOptions,
+    /// Compare copied files with their originals.
+    pub verify_copies: bool,
+    /// Where file operations keep their crash journals.
+    pub journal_dir: Option<PathBuf>,
 }
 
 /// Saves go through one thread, in the order they were asked for, so an
@@ -227,6 +247,8 @@ impl Workers {
             trash: Arc::new(SystemTrash),
             plugins: None,
             options: ListOptions::default(),
+            verify_copies: false,
+            journal_dir: None,
         }
     }
 
@@ -253,6 +275,8 @@ impl Workers {
             trash: Arc::clone(&self.trash),
             plugins: self.plugins.clone(),
             options: self.options,
+            verify_copies: self.verify_copies,
+            journal_dir: self.journal_dir.clone(),
         }
     }
 
@@ -283,6 +307,8 @@ impl Workers {
             waker: Arc::clone(&self.waker),
             trash: Arc::clone(&self.trash),
             plugins: self.plugins.clone(),
+            verify_copies: self.verify_copies,
+            journal_dir: self.journal_dir.clone(),
         };
         if let Some(lane) = lane_of(&command) {
             lane.submit(token.clone(), move || ctx.run(command));
@@ -315,6 +341,8 @@ struct JobContext {
     waker: Waker,
     trash: Arc<dyn TrashBackend>,
     plugins: Option<Previewer>,
+    verify_copies: bool,
+    journal_dir: Option<PathBuf>,
 }
 
 impl JobContext {
@@ -370,7 +398,20 @@ impl JobContext {
                     cells,
                 });
             }
-            Command::RunOps(batch) => self.run_ops(batch),
+            Command::RunOps { ops, control } => self.run_ops(ops, &control),
+            Command::FindInterrupted => {
+                let dir = self.journal_dir.as_deref();
+                let found = dir.map(journal::find_interrupted).unwrap_or_default();
+                if !found.is_empty() {
+                    let _ = self.tx.send(Event::Interrupted(found));
+                    (self.waker)();
+                }
+            }
+            Command::Recover {
+                job,
+                resume,
+                control,
+            } => self.recover(job, resume, &control),
             #[cfg(test)]
             Command::CrashPreview => panic!("a preview decoder bug"),
             Command::WriteFile { path, bytes } => save_in_order(path, bytes),
@@ -379,11 +420,12 @@ impl JobContext {
                 dest,
                 copy,
                 choices,
+                control,
             } => {
                 let Some(choices) = choices else {
                     let names = ops::transfer_clashes(&sources, &dest, copy);
                     if names.is_empty() {
-                        self.run_ops(ops::plan_transfer(&sources, &dest, copy));
+                        self.run_ops(ops::plan_transfer(&sources, &dest, copy), &control);
                     } else {
                         let _ = self.tx.send(Event::Clashes {
                             job: self.job,
@@ -399,7 +441,8 @@ impl JobContext {
                         .find(|(n, _)| n == name)
                         .map_or(OnClash::KeepBoth, |(_, c)| *c)
                 };
-                self.run_ops(ops::plan_transfer_with(&sources, &dest, copy, choose));
+                let batch = ops::plan_transfer_with(&sources, &dest, copy, choose);
+                self.run_ops(batch, &control);
             }
             Command::GitStatus(dir) => {
                 let status =
@@ -450,28 +493,40 @@ impl JobContext {
         })
     }
 
-    /// Not cancellable once started: a half-done batch is worse. Always
-    /// reports back, even if the handle was dropped.
-    fn run_ops(&self, batch: Vec<Op>) {
-        let total = batch.len();
-        let mut last = std::time::Instant::now();
-        let step = |done: usize| {
-            // A few updates a second are plenty for the status bar.
-            if total > 1 && done < total && last.elapsed() >= Duration::from_millis(100) {
-                last = std::time::Instant::now();
-                let _ = self.tx.send(Event::OpsProgress {
-                    job: self.job,
-                    done,
-                    total,
-                });
-                (self.waker)();
-            }
-        };
-        let result =
-            ops::execute_with(&batch, self.trash.as_ref(), step).map_err(|e| e.to_string());
+    /// Dropping the handle does not stop this (a half-done batch is worse);
+    /// `control` does, rolling back. Always reports back.
+    fn run_ops(&self, batch: Vec<Op>, control: &Control) {
+        let result = self.runner(control).run(&batch).map_err(ops_message);
+        self.ops_done(batch, result);
+    }
+
+    fn recover(&self, job: Interrupted, resume: bool, control: &Control) {
+        let runner = self.runner(control);
+        let ops = job.ops.clone();
+        if resume {
+            let result = runner.resume(job).map_err(|e| {
+                let why = ops_message(e);
+                format!("{why}. It can be resumed the next time Ferrite starts")
+            });
+            self.ops_done(ops, result);
+        } else {
+            // Nothing is left of the batch, so there is nothing to record.
+            let result = runner.roll_back(job).map_err(|e| e.to_string());
+            self.ops_done(Vec::new(), result);
+        }
+    }
+
+    fn runner<'a>(&'a self, control: &'a Control) -> ops::Runner<'a> {
+        let mut runner = ops::Runner::new(self.trash.as_ref(), control);
+        runner.verify = self.verify_copies;
+        runner.journal_dir = self.journal_dir.as_deref();
+        runner
+    }
+
+    fn ops_done(&self, ops: Vec<Op>, result: Result<(), String>) {
         let _ = self.tx.send(Event::OpsDone {
             job: self.job,
-            ops: batch,
+            ops,
             result,
         });
         (self.waker)();

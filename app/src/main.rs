@@ -98,6 +98,9 @@ fn main() -> eframe::Result {
                     gone.join(", ")
                 ));
             }
+            if let Some(dir) = debug_env("CONFIG_DIR").or_else(config::data_dir) {
+                app.set_journal_dir(dir.join("journal"));
+            }
             if let Some(report) = &crash {
                 app.toasts.error(format!(
                     "Ferrite closed unexpectedly last time. Details: {}",

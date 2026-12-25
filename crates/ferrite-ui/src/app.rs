@@ -34,6 +34,7 @@ use crate::path_edit::{self, PathEdit};
 use crate::perf::FrameStats;
 use crate::prompt::{self, Prompt};
 use crate::properties_view::{self, PropertiesView};
+use crate::recovery_view::RecoveryView;
 use crate::rename_view::{self, RenameSession};
 use crate::search_view::{self, IndexStatus, SearchView};
 use crate::sidebar::{self, Sidebar};
@@ -177,6 +178,7 @@ pub struct FerriteApp {
     empty_bin_when_loaded: bool,
     /// The copy/move clash dialog, while `file_ops` has a conflict.
     conflict_view: ConflictView,
+    recovery_view: RecoveryView,
     /// Compare panes is on; recomputed when `compared_at` is old.
     compare_panes: bool,
     compared_at: f64,
@@ -312,6 +314,7 @@ impl FerriteApp {
             checksum: None,
             new_menu: None,
             conflict_view: ConflictView::default(),
+            recovery_view: RecoveryView::default(),
             drives: None,
             properties: None,
             context_menu: None,
@@ -433,6 +436,7 @@ impl FerriteApp {
         if let Some(host) = &self.plugins {
             host.set_settings(self.plugin_settings.clone());
         }
+        self.workers.verify_copies = settings.copy.verify;
         let Some(start) = &self.index_starter else {
             return Vec::new();
         };
@@ -974,6 +978,7 @@ impl FerriteApp {
         self.new_menu_ui(&ctx, ui.max_rect());
         self.preset_ui(&ctx, ui.max_rect());
         self.conflict_ui(&ctx, ui.max_rect());
+        self.recovery_ui(&ctx, ui.max_rect());
         self.drives_ui(&ctx, ui.max_rect());
         self.properties_ui(&ctx, ui.max_rect());
         self.context_menu_ui(&ctx, ui.max_rect());
@@ -1446,6 +1451,7 @@ impl FerriteApp {
             || self.new_menu.is_some()
             || self.preset_picker.is_some()
             || self.file_ops.conflict().is_some()
+            || self.file_ops.interrupted().is_some()
             || self.drives.is_some()
             || self.properties.is_some()
             || self.context_menu.is_some()
@@ -1978,6 +1984,16 @@ impl FerriteApp {
             }
             Action::Undo => self.file_ops.request(Request::Undo),
             Action::Redo => self.file_ops.request(Request::Redo),
+            Action::PauseOps => match self.file_ops.toggle_pause() {
+                Some(true) => self.toasts.info("Paused"),
+                Some(false) => {}
+                None => self.toasts.info("No copy or move is running"),
+            },
+            Action::CancelOps => {
+                if !self.file_ops.cancel_running() {
+                    self.toasts.info("No copy or move is running");
+                }
+            }
             Action::Copy | Action::Cut => self.copy(action == Action::Cut),
             Action::CopyPath => self.copy_paths(true),
             Action::CopyName => self.copy_paths(false),
@@ -3943,6 +3959,28 @@ impl FerriteApp {
         ctx.request_repaint();
     }
 
+    /// Asks what to do with a copy or move the last run did not finish.
+    fn recovery_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some(job) = self.file_ops.interrupted() else {
+            return;
+        };
+        if let Some(choice) = self.recovery_view.ui(ctx, screen, &job) {
+            self.file_ops.recover(choice);
+            self.recovery_view = RecoveryView::default();
+            ctx.request_repaint();
+        }
+    }
+
+    /// Keeps crash journals of copies and moves in `dir`, and looks for
+    /// ones an earlier run left there.
+    pub fn set_journal_dir(&mut self, dir: PathBuf) {
+        self.workers.journal_dir = Some(dir);
+        drop(
+            self.workers
+                .submit(crate::workers::Command::FindInterrupted),
+        );
+    }
+
     fn checksum_ui(&mut self, ctx: &Context, screen: Rect) {
         if let Some(view) = &mut self.checksum
             && let checksum_view::Outcome::Close = view.ui(ctx, screen)
@@ -4155,9 +4193,8 @@ impl FerriteApp {
         } else if self.file_ops.conflict().is_some() {
             "Name clash   ·   O overwrite   ·   S skip   ·   K keep both   ·   A all   ·   Esc cancels"
                 .to_owned()
-        } else if let Some((done, total)) = self.file_ops.progress() {
-            let pct = done * 100 / total.max(1);
-            format!("Working… {done} of {total} steps ({pct}%)")
+        } else if let Some(status) = self.file_ops.status() {
+            status
         } else if self.file_ops.is_busy() {
             "Working…".to_owned()
         } else if self.inline_rename.is_some() {
@@ -5257,6 +5294,33 @@ mod tests {
         );
         app.dispatch(Action::CloseTab);
         assert_eq!(app.tabs.len(), 1, "last tab stays");
+    }
+
+    #[test]
+    fn an_unfinished_copy_is_offered_at_the_next_start() {
+        use ferrite_core::journal::Journal;
+        for (key, finished) in [(egui::Key::R, true), (egui::Key::U, false)] {
+            let (tmp, _trash, mut app) = app_with_trash();
+            let journals = tmp.path().join("journals");
+            let copy = Op::Copy {
+                from: tmp.path().join("readme.md"),
+                to: tmp.path().join("beta").join("readme.md"),
+            };
+            drop(Journal::create(&journals, &[copy]).unwrap());
+            app.set_journal_dir(journals.clone());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.file_ops.interrupted().is_none() {
+                assert!(std::time::Instant::now() < deadline);
+                app.pump();
+            }
+            frames(&mut app, 2);
+            key_frame(&mut app, key);
+            assert!(app.file_ops.interrupted().is_none());
+            app.settle();
+            let copied = tmp.path().join("beta").join("readme.md").exists();
+            assert_eq!(copied, finished);
+            assert_eq!(fs::read_dir(&journals).unwrap().count(), 0);
+        }
     }
 
     #[test]
