@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci-ntfs-trial]
   pull_request:
 
 env:
@@ -45,5 +45,7 @@ jobs:
         env:
           FERRITE_NTFS_DRIVE: V
         run: |
-          ./.github/ntfs-test-drive.ps1
-          cargo test -p ferrite-index --features mft --lib -- --ignored --nocapture matches_a_walk
+          try { ./.github/ntfs-test-drive.ps1 *>&1 | Tee-Object out.txt } catch { "THROWN $_ $($_.InvocationInfo.PositionMessage)" >> out.txt; $bad = 1 }
+          if (-not $bad) { cargo test -p ferrite-index --features mft --lib -- --ignored --nocapture matches_a_walk 2>&1 | Tee-Object -Append out.txt; $bad = $LASTEXITCODE }
+          "::warning::" + ((Get-Content out.txt -Tail 25) -join '%0A')
+          exit $bad
