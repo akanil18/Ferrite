@@ -1,7 +1,7 @@
 //! Timeline tab: recently modified files from every indexed folder, grouped
 //! into Today / Yesterday / This week. The same list shows the largest
 //! files under a folder (`Shift+L`), and groups of duplicate files
-//! (`Shift+U`), and what is in the Recycle Bin.
+//! (`Shift+U`), what is in the Recycle Bin, and cleanup suggestions.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crossbeam_channel::Receiver;
 use ferrite_core::bin;
+use ferrite_core::cleanup;
 use ferrite_index::dupes::{self, Group, Progress};
 
 use egui::{Align2, Rect, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
@@ -42,6 +43,8 @@ pub enum Mode {
     Duplicates { dir: PathBuf },
     /// The system trash.
     RecycleBin,
+    /// Safe-to-delete data under `dir`, grouped by rule.
+    Cleanup { dir: PathBuf },
 }
 
 /// A Recycle Bin job's outcome: toast text, `Err` for errors.
@@ -64,6 +67,18 @@ struct DupesJob {
 }
 
 impl Drop for DupesJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+/// A cleanup scan on its own thread; dropping it cancels it.
+struct CleanupJob {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Vec<cleanup::Group>>,
+}
+
+impl Drop for CleanupJob {
     fn drop(&mut self) {
         self.cancel.store(true, Relaxed);
     }
@@ -119,6 +134,11 @@ pub struct TimelineView {
     bin_list: Option<Receiver<Result<Vec<bin::Item>, String>>>,
     bin_error: Option<String>,
     bin_job: Option<Receiver<BinDone>>,
+    /// Cleanup mode: the rules, the running scan and each group's
+    /// `(title, why)`.
+    cleanup_rules: Vec<cleanup::Rule>,
+    cleanup_job: Option<CleanupJob>,
+    group_titles: Vec<(String, String)>,
 }
 
 impl TimelineView {
@@ -150,6 +170,55 @@ impl TimelineView {
         }
     }
 
+    /// Cleanup suggestions under `dir`, found with `rules`.
+    pub fn cleanup(dir: PathBuf, rules: Vec<cleanup::Rule>) -> Self {
+        Self {
+            mode: Mode::Cleanup { dir },
+            cleanup_rules: rules,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_cleanup(&self) -> bool {
+        matches!(self.mode, Mode::Cleanup { .. })
+    }
+
+    /// Starts (once) the cleanup scan on a thread.
+    fn start_cleanup(&mut self) {
+        let Mode::Cleanup { dir } = &self.mode else {
+            return;
+        };
+        if self.cleanup_job.is_some() || self.loaded {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (dir, c, rules) = (dir.clone(), Arc::clone(&cancel), self.cleanup_rules.clone());
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-cleanup".into())
+            .spawn(move || {
+                let now = std::time::SystemTime::now();
+                let _ = tx.send(cleanup::scan(&dir, &rules, now, &|| c.load(Relaxed)));
+            });
+        if spawned.is_ok() {
+            self.cleanup_job = Some(CleanupJob { cancel, rx });
+        }
+    }
+
+    /// Every item in the selected item's group (cleanup and duplicates).
+    pub fn group_paths(&self) -> Vec<PathBuf> {
+        let Some(Line::File(i)) = self.lines.get(self.selected) else {
+            return Vec::new();
+        };
+        let g = self.group_of.get(*i).copied();
+        self.files
+            .iter()
+            .zip(&self.group_of)
+            .filter(|(_, x)| Some(**x) == g)
+            .map(|(f, _)| f.path.clone())
+            .collect()
+    }
+
     /// The tab's title.
     pub fn title(&self) -> &'static str {
         match self.mode {
@@ -157,6 +226,7 @@ impl TimelineView {
             Mode::Largest { .. } => "Largest files",
             Mode::Duplicates { .. } => "Duplicates",
             Mode::RecycleBin => "Recycle Bin",
+            Mode::Cleanup { .. } => "Clean up",
         }
     }
 
@@ -302,8 +372,17 @@ impl TimelineView {
         }
     }
 
-    /// Takes the duplicate groups once found; true while still searching.
+    /// Takes the duplicate groups (or cleanup suggestions) once found;
+    /// true while still searching.
     pub fn pump_dupes(&mut self) -> bool {
+        if let Some(job) = &self.cleanup_job {
+            let Ok(found) = job.rx.try_recv() else {
+                return true;
+            };
+            self.cleanup_job = None;
+            self.receive_cleanup(found);
+            return false;
+        }
         let Some(job) = &self.dupes else {
             return false;
         };
@@ -326,6 +405,27 @@ impl TimelineView {
         self.lines = self.make_lines();
         self.selected = self.first_file().unwrap_or(0);
         false
+    }
+
+    /// Shows cleanup suggestions.
+    pub fn receive_cleanup(&mut self, found: Vec<cleanup::Group>) {
+        self.loaded = true;
+        self.files.clear();
+        self.groups.clear();
+        self.group_of.clear();
+        self.group_titles.clear();
+        for (g, group) in found.into_iter().enumerate() {
+            self.groups.push(group.size());
+            self.group_titles.push((group.title, group.why));
+            for item in group.items {
+                let mut f = found_file(item.path, item.size, item.modified);
+                f.is_dir = item.is_dir;
+                self.files.push(f);
+                self.group_of.push(g);
+            }
+        }
+        self.lines = self.make_lines();
+        self.selected = self.first_file().unwrap_or(0);
     }
 
     /// The copies to trash: in the selected file's group all but it
@@ -373,12 +473,14 @@ impl TimelineView {
         }
         let Some(index) = index else {
             self.start_dupes();
+            self.start_cleanup();
             return;
         };
         self.waiting = Some(match &self.mode {
             Mode::Recent => index.recent(today_start - 6 * 24 * 3600, LIMIT),
             Mode::Largest { dir, query, .. } => index.largest(dir, query, LARGEST, None),
             Mode::Duplicates { .. } => return self.start_dupes(),
+            Mode::Cleanup { .. } => return self.start_cleanup(),
             Mode::RecycleBin => return,
         });
     }
@@ -394,7 +496,9 @@ impl TimelineView {
     pub fn query(&self) -> Option<&str> {
         match &self.mode {
             Mode::Largest { query, .. } => Some(query),
-            Mode::Recent | Mode::Duplicates { .. } | Mode::RecycleBin => None,
+            Mode::Recent | Mode::Duplicates { .. } | Mode::RecycleBin | Mode::Cleanup { .. } => {
+                None
+            }
         }
     }
 
@@ -410,15 +514,20 @@ impl TimelineView {
     pub fn remove(&mut self, path: &Path) {
         let keep = self.selected;
         if self.group_of.len() == self.files.len() && !self.group_of.is_empty() {
-            // Duplicates: drop the file, then groups left with one copy.
+            // Duplicates: drop the file, then groups left with one copy
+            // (cleanup groups go when empty).
+            let min = if self.is_cleanup() { 1 } else { 2 };
             let pairs = std::mem::take(&mut self.files)
                 .into_iter()
                 .zip(std::mem::take(&mut self.group_of))
                 .filter(|(f, _)| f.path != path)
                 .collect::<Vec<_>>();
             let count = |g: usize| pairs.iter().filter(|(_, x)| *x == g).count();
-            (self.files, self.group_of) =
-                pairs.iter().filter(|(_, g)| count(*g) > 1).cloned().unzip();
+            (self.files, self.group_of) = pairs
+                .iter()
+                .filter(|(_, g)| count(*g) >= min)
+                .cloned()
+                .unzip();
         } else {
             self.files.retain(|f| f.path != path);
         }
@@ -432,7 +541,7 @@ impl TimelineView {
             Mode::Largest { .. } | Mode::RecycleBin => {
                 (0..self.files.len()).map(Line::File).collect()
             }
-            Mode::Duplicates { .. } => {
+            Mode::Duplicates { .. } | Mode::Cleanup { .. } => {
                 let mut out = Vec::new();
                 for (i, &g) in self.group_of.iter().enumerate() {
                     if i == 0 || self.group_of[i - 1] != g {
@@ -500,6 +609,17 @@ impl TimelineView {
         }
         if self.is_bin() {
             return self.bin_status();
+        }
+        if let Mode::Cleanup { dir } = &self.mode {
+            if self.cleanup_job.is_some() {
+                return format!("Looking for things safe to delete in {}…", dir.display());
+            }
+            let total: u64 = self.files.iter().map(|f| f.size).sum();
+            return format!(
+                "{} · {} can go   ·   Del trashes · Shift+X trashes the whole group · Ctrl+Z undoes · Esc closes",
+                format_count(self.group_count(), "group", "groups"),
+                format_size(total)
+            );
         }
         if let Mode::Largest { dir, query, walked } = &self.mode {
             if !self.loaded {
@@ -606,6 +726,7 @@ impl TimelineView {
                 (Mode::Recent, true) => "Nothing changed in the indexed folders this week",
                 (Mode::Largest { .. }, true) => "No files here",
                 (Mode::Duplicates { .. }, true) => "No duplicate files here (1 KB or more)",
+                (Mode::Cleanup { .. }, true) => "Nothing to clean up here",
                 (Mode::RecycleBin, true) => self
                     .bin_error
                     .as_deref()
@@ -646,7 +767,19 @@ impl TimelineView {
                     Line::Header(p, count) => paint_header(ui, row, p, count),
                     Line::Group(g) => {
                         let count = self.group_of.iter().filter(|&&x| x == g).count();
-                        paint_group(ui, row, self.groups[g], count);
+                        match self.group_titles.get(g) {
+                            Some((title, why)) => {
+                                let size: u64 = self
+                                    .files
+                                    .iter()
+                                    .zip(&self.group_of)
+                                    .filter(|(_, x)| **x == g)
+                                    .map(|(f, _)| f.size)
+                                    .sum();
+                                paint_titled_group(ui, row, title, why, size, count);
+                            }
+                            None => paint_group(ui, row, self.groups[g], count),
+                        }
                     }
                     Line::File(i) => {
                         paint_file(
@@ -716,6 +849,34 @@ fn paint_group(ui: &Ui, row: Rect, size: u64, count: usize) {
     );
     painter.hline(
         (wasted.right() + 16.0)..=row.right(),
+        y - 6.0,
+        theme::divider(),
+    );
+}
+
+fn paint_titled_group(ui: &Ui, row: Rect, title: &str, why: &str, size: u64, count: usize) {
+    let painter = ui.painter();
+    let y = row.bottom() - 12.0;
+    let head = painter.text(
+        pos2(row.left() + 6.0, y),
+        Align2::LEFT_BOTTOM,
+        title,
+        theme::ui_bold_font(theme::TITLE_FONT_SIZE),
+        theme::ember(),
+    );
+    let detail = painter.text(
+        pos2(head.right() + 10.0, y),
+        Align2::LEFT_BOTTOM,
+        format!(
+            "{} in {} · {why}",
+            format_size(size),
+            format_count(count, "item", "items")
+        ),
+        theme::mono_font(theme::STATUS_FONT_SIZE - 1.0),
+        theme::text_dim(),
+    );
+    painter.hline(
+        (detail.right() + 16.0).min(row.right())..=row.right(),
         y - 6.0,
         theme::divider(),
     );

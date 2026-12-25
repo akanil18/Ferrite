@@ -168,6 +168,8 @@ pub struct FerriteApp {
     renaming_workspace: Option<usize>,
     /// `prompt` holds the largest-files filter.
     filtering_largest: bool,
+    /// Extra cleanup rules from `config.toml`.
+    cleanup_settings: ferrite_core::cleanup::CleanupSettings,
     /// What "Extract to…" extracts, while `prompt` asks where.
     extract_to: Option<Vec<PathBuf>>,
     /// CSV waiting for `prompt` to name its file.
@@ -275,6 +277,7 @@ impl FerriteApp {
             conflict_view: ConflictView::default(),
             drives: None,
             extract_to: None,
+            cleanup_settings: Default::default(),
             confirm: None,
             empty_bin_when_loaded: false,
             preset_picker: None,
@@ -370,6 +373,7 @@ impl FerriteApp {
             Err(e) => return vec![e],
         };
         let roots = settings.roots_or(&self.fallback_roots);
+        self.cleanup_settings = settings.cleanup.clone();
         let Some(start) = &self.index_starter else {
             return Vec::new();
         };
@@ -1177,6 +1181,21 @@ impl FerriteApp {
             Action::PageUp => timeline.move_by(-page),
             Action::First => timeline.move_by(isize::MIN / 2),
             Action::Last => timeline.move_by(isize::MAX / 2),
+            Action::TrashGroup if timeline.is_cleanup() => {
+                let paths = timeline.group_paths();
+                for path in &paths {
+                    timeline.remove(path);
+                }
+                let label = format!(
+                    "Moved {} to the trash",
+                    format_count(paths.len(), "item", "items")
+                );
+                self.file_ops.request(Request::Run {
+                    ops: paths.into_iter().map(|path| Op::Trash { path }).collect(),
+                    label: Some(label),
+                    select: None,
+                });
+            }
             Action::Open if timeline.is_bin() => {
                 if let Some(item) = timeline.selected_bin_item() {
                     timeline.run_bin(vec![item], true);
@@ -1241,11 +1260,13 @@ impl FerriteApp {
             Action::Timeline
             | Action::LargestFiles
             | Action::FindDuplicates
-            | Action::RecycleBin => {
+            | Action::RecycleBin
+            | Action::CleanUp => {
                 let view = match action {
                     Action::Timeline => "Timeline",
                     Action::LargestFiles => "Largest files",
                     Action::RecycleBin => "Recycle Bin",
+                    Action::CleanUp => "Clean up",
                     _ => "Duplicates",
                 };
                 if view != timeline.title() {
@@ -1568,6 +1589,16 @@ impl FerriteApp {
             Action::Timeline => self.open_timeline(),
             Action::LargestFiles => self.open_largest(),
             Action::FindDuplicates => self.open_duplicates(),
+            Action::CleanUp => {
+                if let Some(dir) = self.explorer.current.dir.clone() {
+                    let places = ferrite_core::cleanup::Places::current();
+                    let rules = ferrite_core::cleanup::rules(&places, &self.cleanup_settings);
+                    self.open_list(TimelineView::cleanup(dir, rules));
+                }
+            }
+            Action::TrashGroup => self
+                .toasts
+                .info("Open Clean up suggestions first (Shift+C)"),
             Action::Drives => self.drives = Some(DrivesView::default()),
             Action::RecycleBin => self.open_list(TimelineView::recycle_bin()),
             Action::EmptyRecycleBin => {
@@ -4344,6 +4375,40 @@ mod tests {
         app.settle();
         assert!(!tmp.path().join("pack").exists());
         assert!(z.exists());
+    }
+
+    #[test]
+    fn cleanup_suggests_build_output_and_trashes_a_group_with_undo() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("target/debug")).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]").unwrap();
+        fs::write(proj.join("target/debug/app.exe"), [0u8; 4096]).unwrap();
+        fs::create_dir_all(tmp.path().join("web/node_modules/x")).unwrap();
+        fs::write(tmp.path().join("web/node_modules/x/i.js"), "x").unwrap();
+        app.dispatch(Action::CleanUp);
+        assert!(app.timeline_active);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.timeline.as_mut().unwrap().pump_dupes() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.sync_shell();
+        assert!(
+            app.shell.status.starts_with("1 group · 4.0 KB can go"),
+            "{}",
+            app.shell.status
+        );
+        app.dispatch(Action::TrashGroup);
+        app.settle();
+        assert!(!proj.join("target").exists() && !tmp.path().join("web/node_modules").exists());
+        assert!(proj.join("Cargo.toml").exists());
+        assert!(app.toasts.last().unwrap().contains("2 items"));
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(proj.join("target/debug/app.exe").exists());
+        app.dispatch(Action::CleanUp);
+        assert!(!app.timeline_active, "the same key closes it");
     }
 
     #[test]

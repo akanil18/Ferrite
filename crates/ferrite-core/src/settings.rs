@@ -8,6 +8,8 @@ use serde::Deserialize;
 pub struct Settings {
     #[serde(default)]
     pub index: IndexSettings,
+    #[serde(default)]
+    pub cleanup: crate::cleanup::CleanupSettings,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -27,7 +29,12 @@ impl Settings {
          [index]\n\
          # Folders indexed for search, the timeline and folder sizes.\n\
          # Empty means your home folder. Example: roots = [\"D:/work\", \"E:/photos\"]\n\
-         roots = []\n"
+         roots = []\n\n\
+         [cleanup]\n\
+         # More folder names that hold build output, and more cache folders,\n\
+         # for \"Clean up suggestions\". Example: folders = [\"out\"]\n\
+         folders = []\n\
+         paths = []\n"
     }
 
     /// The roots to index: the configured ones, else `fallback`.
