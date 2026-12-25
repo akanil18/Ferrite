@@ -119,6 +119,8 @@ the pdfium library for PDF previews; the fonts are built into the program.
 | macOS (Apple silicon) | `Ferrite-<version>-macos-arm64.dmg` | Drag Ferrite to Applications. The app is not signed: the first time, right-click it and choose Open |
 
 Settings live in the config folder listed under [Configuration](#configuration).
+Before a release, run the manual checks in
+[`docs/release-checklist.md`](docs/release-checklist.md).
 
 ### Build from source
 

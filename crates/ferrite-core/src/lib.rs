@@ -42,4 +42,5 @@ pub mod time;
 pub mod treemap;
 pub mod ui_state;
 pub mod undo;
+pub mod window_frame;
 pub mod workspace;

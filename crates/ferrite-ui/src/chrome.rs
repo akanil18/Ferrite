@@ -177,6 +177,9 @@ fn title_bar(ui: &mut Ui, shell: &Shell, maximized: bool) -> Option<usize> {
             .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     } else if drag.drag_started() {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    } else if drag.secondary_clicked() {
+        // Restore, Move, Size, Minimize, Maximize, Close (Windows).
+        ferrite_core::window_frame::show_system_menu(true);
     }
 
     let mut x = bar.left() + theme::BAR_PADDING_X;
@@ -259,7 +262,7 @@ fn mode_badge(ui: &Ui, right: f32, cy: f32, mode: Mode) {
         .galley(rect.center() - galley.size() / 2.0, galley, theme::text());
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum WindowButton {
     Minimize,
     Maximize,
@@ -276,6 +279,12 @@ fn window_buttons(ui: &mut Ui, bar: Rect, maximized: bool) -> f32 {
         WindowButton::Minimize,
     ] {
         let rect = Rect::from_min_size(pos2(right - size.x, bar.center().y - size.y / 2.0), size);
+        if kind == WindowButton::Maximize {
+            // Windows learns where it is, for the Snap Layouts flyout.
+            let ppp = ui.ctx().pixels_per_point();
+            let r = [rect.left(), rect.top(), rect.right(), rect.bottom()];
+            ferrite_core::window_frame::set_max_button(Some(r), ppp);
+        }
         if window_button(ui, rect, kind) {
             let cmd = match kind {
                 WindowButton::Minimize => ViewportCommand::Minimized(true),
@@ -292,7 +301,9 @@ fn window_buttons(ui: &mut Ui, bar: Rect, maximized: bool) -> f32 {
 fn window_button(ui: &mut Ui, rect: Rect, kind: WindowButton) -> bool {
     let id = Id::new(("ferrite_window_button", kind as u8));
     let response = ui.interact(rect, id, Sense::click());
-    let hovered = response.hovered();
+    // Over maximize, Windows reports the pointer as non-client (Snap Layouts).
+    let hovered = response.hovered()
+        || (kind == WindowButton::Maximize && ferrite_core::window_frame::max_button_hovered());
     if hovered {
         let fill = match kind {
             WindowButton::Close => theme::selection(),

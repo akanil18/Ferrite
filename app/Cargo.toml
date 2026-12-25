@@ -19,6 +19,7 @@ ferrite-index.workspace = true
 ferrite-preview.workspace = true
 ferrite-ui.workspace = true
 ferrite-plugins.workspace = true
+raw-window-handle = "0.6"
 serde.workspace = true
 toml.workspace = true
 

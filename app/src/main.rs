@@ -48,6 +48,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
+            install_window_frame(cc);
             let ctx = cc.egui_ctx.clone();
             let waker = ctx.clone();
             let config_dir = debug_env("CONFIG_DIR").or_else(config::config_dir);
@@ -105,6 +106,20 @@ fn main() -> eframe::Result {
             Ok(Box::new(App(app)))
         }),
     )
+}
+
+/// Windows: Snap Layouts on our maximize button and the system menu
+/// (Alt+Space, right-click on the title bar) for the frameless window.
+fn install_window_frame(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(win) = handle.as_raw() {
+        let ctx = cc.egui_ctx.clone();
+        let repaint = std::sync::Arc::new(move || ctx.request_repaint());
+        ferrite_core::window_frame::install(win.hwnd.get(), repaint);
+    }
 }
 
 /// The folder from the command line, else the working directory, else home.

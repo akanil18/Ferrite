@@ -1565,6 +1565,7 @@ dependencies = [
  "ferrite-preview",
  "ferrite-ui",
  "log",
+ "raw-window-handle",
  "serde",
  "toml",
 ]
