@@ -62,7 +62,14 @@ fn decode_with<R: std::io::BufRead + std::io::Seek>(
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    let image = open()?.decode().map_err(|e| e.to_string())?;
+    let mut reader = open()?;
+    // The header can lie about the size: cap what decoding may allocate.
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(64_000);
+    limits.max_image_height = Some(64_000);
+    limits.max_alloc = Some(MAX_PIXELS * 4 + (64 << 20));
+    reader.limits(limits);
+    let image = reader.decode().map_err(|e| e.to_string())?;
     if cancel.is_cancelled() {
         return Ok(None);
     }

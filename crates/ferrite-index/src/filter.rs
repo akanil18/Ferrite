@@ -302,6 +302,36 @@ mod tests {
     }
 
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Any input parses; filters come out and the rest stays as text.
+        #[test]
+        fn any_query_parses(input in "\\PC{0,60}") {
+            let _ = Query::parse(&input);
+        }
+
+        #[test]
+        fn filters_are_taken_out_of_the_text(
+            word in "[a-z]{1,8}",
+            ext in "[a-z0-9]{1,5}",
+            kb in 1u64..100_000,
+            days in 1i64..400,
+        ) {
+            let q = Query::parse(&format!("{word} ext:{ext} size:>{kb}kb modified:<{days}d"));
+            prop_assert_eq!(q.text, word);
+            prop_assert_eq!(q.ext, vec![ext]);
+            prop_assert!(q.min_size.is_some_and(|s| s.abs_diff(kb * 1024) <= 1024));
+            prop_assert_eq!(q.newer_than, Some(days * 86_400));
+        }
+
+        #[test]
+        fn sizes_scale_by_unit(n in 0u64..1_000_000) {
+            prop_assert_eq!(parse_size(&n.to_string()), Some(n));
+            prop_assert_eq!(parse_size(&format!("{n}kb")), Some(n << 10));
+            prop_assert_eq!(parse_size(&format!("{n}MB")), Some(n << 20));
+        }
+    }
 
     #[test]
     fn splits_text_and_filters() {

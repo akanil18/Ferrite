@@ -8,6 +8,8 @@ members = [
     "crates/ferrite-ui",
     "app",
 ]
+# Fuzz targets build on nightly with cargo-fuzz (see fuzz/README.md).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,6 +24,7 @@ egui = "0.35"
 sha2 = "0.11"
 md-5 = "0.11"
 # "pure": no C or assembly build step.
+proptest = "1.12"
 blake3 = { version = "1.8", features = ["pure"] }
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 crossbeam-channel = "0.5"

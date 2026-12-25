@@ -1,1 +1,6 @@
 /target
+
+# Fuzzing output
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/

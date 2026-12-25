@@ -10,6 +10,37 @@ use crate::Preview;
 
 /// Entries kept for display; the rest are only counted.
 const MAX_LISTED: usize = 2000;
+/// Most bytes read (after decompression) to list a tar: a gzip bomb stops
+/// here instead of keeping a worker busy.
+const MAX_SCANNED: u64 = 1 << 30;
+
+/// Reads through `inner`, failing once cancelled or past `max` bytes.
+struct Guarded<'a, R> {
+    inner: R,
+    read: u64,
+    max: u64,
+    cancel: &'a CancelToken,
+}
+
+impl<R: Read> Read for Guarded<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        if self.read >= self.max {
+            return Err(std::io::Error::other(format!(
+                "stopped after reading {} MB",
+                self.max >> 20
+            )));
+        }
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        Ok(n)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -82,19 +113,40 @@ impl ArchivePreview {
 
 /// Lists an archive. `None` if cancelled.
 pub fn load(path: &Path, format: Format, cancel: &CancelToken) -> Option<Preview> {
-    let result = match format {
-        Format::Zip => list_zip(path, cancel),
-        Format::Tar => File::open(path)
-            .map_err(|e| e.to_string())
-            .and_then(|f| list_tar(BufReader::new(f), format, cancel)),
-        Format::TarGz => File::open(path).map_err(|e| e.to_string()).and_then(|f| {
-            list_tar(
-                flate2::read::GzDecoder::new(BufReader::new(f)),
-                format,
-                cancel,
-            )
-        }),
+    let result = File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| list_reader(BufReader::new(f), format, cancel));
+    to_preview(result)
+}
+
+/// Lists an archive held in memory (fuzzing, nested archives).
+pub fn load_bytes(bytes: &[u8], format: Format, cancel: &CancelToken) -> Option<Preview> {
+    to_preview(list_reader(std::io::Cursor::new(bytes), format, cancel))
+}
+
+fn list_reader<R: Read + std::io::Seek>(
+    reader: R,
+    format: Format,
+    cancel: &CancelToken,
+) -> Result<Option<ArchivePreview>, String> {
+    let guarded = |inner| Guarded {
+        inner,
+        read: 0,
+        max: MAX_SCANNED,
+        cancel,
     };
+    match format {
+        Format::Zip => list_zip(reader, cancel),
+        Format::Tar => list_tar(guarded(Box::new(reader) as Box<dyn Read>), format, cancel),
+        Format::TarGz => list_tar(
+            guarded(Box::new(flate2::read::GzDecoder::new(reader))),
+            format,
+            cancel,
+        ),
+    }
+}
+
+fn to_preview(result: Result<Option<ArchivePreview>, String>) -> Option<Preview> {
     match result {
         Ok(Some(archive)) => Some(Preview::Archive(archive)),
         Ok(None) => None,
@@ -102,9 +154,11 @@ pub fn load(path: &Path, format: Format, cancel: &CancelToken) -> Option<Preview
     }
 }
 
-fn list_zip(path: &Path, cancel: &CancelToken) -> Result<Option<ArchivePreview>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipArchive::new(BufReader::new(file)).map_err(|e| e.to_string())?;
+fn list_zip(
+    reader: impl Read + std::io::Seek,
+    cancel: &CancelToken,
+) -> Result<Option<ArchivePreview>, String> {
+    let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
     let mut out = ArchivePreview::new(Format::Zip);
     for i in 0..zip.len() {
         if cancel.is_cancelled() {
@@ -129,7 +183,11 @@ fn list_tar(
         if cancel.is_cancelled() {
             return Ok(None);
         }
-        let entry = entry.map_err(|e| e.to_string())?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) if cancel.is_cancelled() => return Ok(None),
+            Err(err) => return Err(err.to_string()),
+        };
         let path = entry
             .path()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -158,6 +216,43 @@ mod tests {
             .append_data(&mut header, "dir/a.txt", &b"hello"[..])
             .unwrap();
         builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn reading_stops_past_the_limit_or_when_cancelled() {
+        let cancel = CancelToken::new();
+        let mut guarded = Guarded {
+            inner: std::io::repeat(0),
+            read: 0,
+            max: 100_000,
+            cancel: &cancel,
+        };
+        let mut sink = Vec::new();
+        let err = guarded.read_to_end(&mut sink).unwrap_err();
+        assert!(err.to_string().contains("stopped"), "{err}");
+        assert!(sink.len() < 200_000);
+        cancel.cancel();
+        let mut guarded = Guarded {
+            inner: std::io::repeat(0),
+            read: 0,
+            max: u64::MAX,
+            cancel: &cancel,
+        };
+        let mut buf = [0u8; 8];
+        assert!(guarded.read(&mut buf).is_err());
+    }
+
+    #[test]
+    fn garbage_is_an_error_not_a_crash() {
+        let cancel = CancelToken::new();
+        for format in [Format::Zip, Format::Tar, Format::TarGz] {
+            for bytes in [&b""[..], b"PK\x03\x04garbage", &[0xffu8; 1024][..]] {
+                match load_bytes(bytes, format, &cancel) {
+                    Some(Preview::Failed(_) | Preview::Archive(_)) => {}
+                    other => panic!("{format:?}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]

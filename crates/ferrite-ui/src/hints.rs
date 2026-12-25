@@ -58,6 +58,28 @@ pub fn resolve(labels: &[String], typed: &str) -> HintInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Labels are unique and prefix-free, as short as they can be, and
+        /// typing a label always jumps to its own row.
+        #[test]
+        fn labels_are_unique_prefix_free_and_reachable(n in 0usize..600, k in 2usize..8) {
+            let keys = &HINT_KEYS[..k.min(HINT_KEYS.len())];
+            let labels = labels(n, keys);
+            prop_assert_eq!(labels.len(), n);
+            prop_assert!(prefix_free(&labels));
+            if n > 0 {
+                let longest = labels.iter().map(String::len).max().unwrap();
+                // Fewer letters than that could not label n rows.
+                prop_assert!(keys.len().pow(longest as u32 - 1) < n || longest == 1);
+            }
+            for (i, label) in labels.iter().enumerate() {
+                prop_assert!(label.chars().all(|c| keys.contains(&c)));
+                prop_assert_eq!(resolve(&labels, label), HintInput::Jump(i));
+            }
+        }
+    }
 
     fn prefix_free(labels: &[String]) -> bool {
         labels.iter().enumerate().all(|(i, a)| {
