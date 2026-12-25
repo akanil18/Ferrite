@@ -148,7 +148,7 @@ pub fn search(
 
 /// Every file under `dir` with its size and mtime, skipping the crawler's
 /// skipped folders. Empty when cancelled.
-fn list_files(dir: &Path, cancelled: &dyn Fn() -> bool) -> Vec<(PathBuf, u64, i64)> {
+pub(crate) fn list_files(dir: &Path, cancelled: &dyn Fn() -> bool) -> Vec<(PathBuf, u64, i64)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(folder) = stack.pop() {

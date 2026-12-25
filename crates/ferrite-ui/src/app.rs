@@ -34,7 +34,7 @@ use crate::search_view::{self, IndexStatus, SearchView};
 use crate::sys_clip::{ClipEvent, PasteTarget, SysClip};
 use crate::terminal::Terminal;
 use crate::theme;
-use crate::timeline_view::TimelineView;
+use crate::timeline_view::{Keep, TimelineView};
 use crate::toast::Toasts;
 use crate::workers::{Command, Workers};
 use ferrite_core::checksum::Algo;
@@ -398,7 +398,7 @@ impl FerriteApp {
                 search.refresh(index, true);
             }
             if let Some(timeline) = &mut self.timeline {
-                timeline.request(index, today_start());
+                timeline.request(Some(index), today_start());
             }
         }
         self.toasts.info(format!(
@@ -990,7 +990,7 @@ impl FerriteApp {
                         search.refresh(index, true);
                     }
                     if let (Some(timeline), true) = (&mut self.timeline, done) {
-                        timeline.request(index, today_start());
+                        timeline.request(Some(index), today_start());
                     }
                     if done {
                         // Files changed (or the crawl finished): sizes are stale.
@@ -1165,7 +1165,7 @@ impl FerriteApp {
                     self.explorer.reveal(&path);
                 }
             }
-            Action::Trash if timeline.query().is_some() => {
+            Action::Trash if timeline.query().is_some() || !timeline.needs_index() => {
                 if let Some(path) = timeline.selected_path() {
                     timeline.remove(&path);
                     self.file_ops.request(Request::Run {
@@ -1174,6 +1174,28 @@ impl FerriteApp {
                         select: None,
                     });
                 }
+            }
+            Action::KeepThisCopy | Action::KeepOldestCopies | Action::KeepNewestCopies
+                if !timeline.needs_index() =>
+            {
+                let keep = match action {
+                    Action::KeepOldestCopies => Some(Keep::Oldest),
+                    Action::KeepNewestCopies => Some(Keep::Newest),
+                    _ => None,
+                };
+                let paths = timeline.extra_copies(keep);
+                for path in &paths {
+                    timeline.remove(path);
+                }
+                let label = format!(
+                    "Moved {} to the trash",
+                    format_count(paths.len(), "duplicate", "duplicates")
+                );
+                self.file_ops.request(Request::Run {
+                    ops: paths.into_iter().map(|path| Op::Trash { path }).collect(),
+                    label: Some(label),
+                    select: None,
+                });
             }
             Action::Filter | Action::Search if timeline.query().is_some() => {
                 let text = timeline.query().unwrap_or_default().to_owned();
@@ -1185,11 +1207,18 @@ impl FerriteApp {
                     "Name text and chips: ext:mp4 size:>100mb modified:<30d tag:review".to_owned(),
                 ));
             }
-            Action::Timeline if timeline.query().is_some() => return false,
-            Action::LargestFiles if timeline.query().is_none() => return false,
-            Action::Cancel | Action::Parent | Action::Timeline | Action::LargestFiles => {
-                self.close_timeline()
+            Action::Timeline | Action::LargestFiles | Action::FindDuplicates => {
+                let view = match action {
+                    Action::Timeline => "Timeline",
+                    Action::LargestFiles => "Largest files",
+                    _ => "Duplicates",
+                };
+                if view != timeline.title() {
+                    return false; // opens that view instead
+                }
+                self.close_timeline();
             }
+            Action::Cancel | Action::Parent => self.close_timeline(),
             _ => return false,
         }
         true
@@ -1207,7 +1236,24 @@ impl FerriteApp {
         self.open_list(TimelineView::largest(dir));
     }
 
+    /// Groups of identical files under the current folder.
+    fn open_duplicates(&mut self) {
+        let Some(dir) = self.explorer.current.dir.clone() else {
+            return;
+        };
+        self.open_list(TimelineView::duplicates(dir));
+    }
+
     fn open_list(&mut self, view: TimelineView) {
+        if !view.needs_index() {
+            let timeline = match &mut self.timeline {
+                Some(t) if t.mode == view.mode => t,
+                slot => slot.insert(view),
+            };
+            timeline.request(None, today_start());
+            self.timeline_active = true;
+            return;
+        }
         let Some(index) = &mut self.index else {
             self.toasts.error(format!(
                 "The {} view needs the file index, which is off",
@@ -1219,7 +1265,7 @@ impl FerriteApp {
             Some(t) if t.mode == view.mode => t,
             slot => slot.insert(view),
         };
-        timeline.request(index, today_start());
+        timeline.request(Some(index), today_start());
         self.timeline_active = true;
     }
 
@@ -1341,7 +1387,7 @@ impl FerriteApp {
     fn filter_largest(&mut self, text: &str) {
         if let (Some(timeline), Some(index)) = (&mut self.timeline, &mut self.index) {
             timeline.set_query(text);
-            timeline.request(index, today_start());
+            timeline.request(Some(index), today_start());
         }
     }
 
@@ -1484,6 +1530,11 @@ impl FerriteApp {
             Action::FrecencyJump => self.jump = Some(JumpView::default()),
             Action::Timeline => self.open_timeline(),
             Action::LargestFiles => self.open_largest(),
+            Action::FindDuplicates => self.open_duplicates(),
+            Action::KeepThisCopy | Action::KeepOldestCopies | Action::KeepNewestCopies => {
+                self.toasts
+                    .info("Find duplicate files first (Shift+U), then pick what to keep");
+            }
             Action::ExportCsv => self.export_sizes(),
             Action::ToggleTerminal => self.toggle_terminal(),
             Action::NewTab => self.new_tab(),
@@ -3887,6 +3938,41 @@ mod tests {
         assert_eq!(files.len(), 2, "readme.md and annual-report.pdf");
         app.dispatch(Action::Cancel);
         assert!(app.timeline.is_none());
+    }
+
+    #[test]
+    fn duplicates_keep_one_copy_and_undo_brings_the_others_back() {
+        let (tmp, _trash, mut app) = app_with_trash();
+        for name in ["photo.jpg", "alpha/photo copy.jpg", "beta/photo.jpg"] {
+            fs::write(tmp.path().join(name), [9u8; 5000]).unwrap();
+        }
+        app.dispatch(Action::FindDuplicates);
+        assert!(app.timeline_active);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.timeline.as_mut().unwrap().pump_dupes() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.sync_shell();
+        assert!(
+            app.shell.status.starts_with("1 group · 9.8 KB wasted"),
+            "{}",
+            app.shell.status
+        );
+        app.dispatch(Action::KeepOldestCopies);
+        app.settle();
+        let left = ["photo.jpg", "alpha/photo copy.jpg", "beta/photo.jpg"]
+            .iter()
+            .filter(|n| tmp.path().join(n).exists())
+            .count();
+        assert_eq!(left, 1);
+        assert!(app.toasts.last().unwrap().contains("2 duplicates"));
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(tmp.path().join("beta/photo.jpg").exists());
+        assert!(tmp.path().join("alpha/photo copy.jpg").exists());
+        app.dispatch(Action::FindDuplicates);
+        assert!(!app.timeline_active, "the same key closes it");
     }
 
     #[test]

@@ -206,6 +206,7 @@ command palette:
 | `Shift+M` | Disk map |
 | `Shift+S` | Toggle size bars |
 | `Shift+L` | Largest files under this folder |
+| `Shift+U` | Duplicate files under this folder (`Shift+K` keeps the selected copy and trashes the others) |
 | `Ctrl+Alt+N` | New text file (palette: "New…" for other types and shortcuts) |
 | `Alt+Enter` | Properties (Windows) |
 | `F12` | Show frame times |

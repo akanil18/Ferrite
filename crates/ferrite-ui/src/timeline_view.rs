@@ -1,8 +1,14 @@
 //! Timeline tab: recently modified files from every indexed folder, grouped
 //! into Today / Yesterday / This week. The same list shows the largest
-//! files under a folder (`Shift+L`).
+//! files under a folder (`Shift+L`), and groups of duplicate files
+//! (`Shift+U`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use crossbeam_channel::Receiver;
+use ferrite_index::dupes::{self, Group, Progress};
 
 use egui::{Align2, Rect, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
 use ferrite_core::format::{format_count, format_size};
@@ -31,13 +37,37 @@ pub enum Mode {
         /// The folder is outside the index and was walked.
         walked: bool,
     },
+    /// Files under `dir` with identical contents, grouped.
+    Duplicates { dir: PathBuf },
 }
 
 /// One line of the list: a group header or a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
     Header(Period, usize),
+    /// A group of duplicates: its index in `TimelineView::groups`.
+    Group(usize),
     File(usize),
+}
+
+/// A duplicate search running on its own thread; dropping it cancels it.
+struct DupesJob {
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Progress>,
+    rx: Receiver<Vec<Group>>,
+}
+
+impl Drop for DupesJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+/// Which copy of each duplicate group to keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    Oldest,
+    Newest,
 }
 
 /// Group headers interleaved with files, which must be newest first.
@@ -73,6 +103,11 @@ pub struct TimelineView {
     scroll_offset: f32,
     pub loaded: bool,
     pub mode: Mode,
+    dupes: Option<DupesJob>,
+    /// Duplicates mode: the size of each group's files, and the group of
+    /// each entry of `files` (files of a group are next to each other).
+    groups: Vec<u64>,
+    group_of: Vec<usize>,
 }
 
 impl TimelineView {
@@ -88,20 +123,129 @@ impl TimelineView {
         }
     }
 
+    /// Duplicate files under `dir`.
+    pub fn duplicates(dir: PathBuf) -> Self {
+        Self {
+            mode: Mode::Duplicates { dir },
+            ..Self::default()
+        }
+    }
+
     /// The tab's title.
     pub fn title(&self) -> &'static str {
         match self.mode {
             Mode::Recent => "Timeline",
             Mode::Largest { .. } => "Largest files",
+            Mode::Duplicates { .. } => "Duplicates",
         }
     }
 
+    /// True for views that work without the file index.
+    pub fn needs_index(&self) -> bool {
+        !matches!(self.mode, Mode::Duplicates { .. })
+    }
+
+    /// Starts (once) the duplicate search on a thread.
+    fn start_dupes(&mut self) {
+        let Mode::Duplicates { dir } = &self.mode else {
+            return;
+        };
+        if self.dupes.is_some() || self.loaded {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
+        let (dir, c, p) = (dir.clone(), Arc::clone(&cancel), Arc::clone(&progress));
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-dupes".into())
+            .spawn(move || {
+                let groups = dupes::find(&dir, dupes::MIN_SIZE, &|| c.load(Relaxed), &p);
+                let _ = tx.send(groups);
+            });
+        if spawned.is_ok() {
+            self.dupes = Some(DupesJob {
+                cancel,
+                progress,
+                rx,
+            });
+        }
+    }
+
+    /// Takes the duplicate groups once found; true while still searching.
+    pub fn pump_dupes(&mut self) -> bool {
+        let Some(job) = &self.dupes else {
+            return false;
+        };
+        let Ok(found) = job.rx.try_recv() else {
+            return true;
+        };
+        self.dupes = None;
+        self.loaded = true;
+        self.files.clear();
+        self.groups.clear();
+        self.group_of.clear();
+        for (g, group) in found.into_iter().enumerate() {
+            self.groups.push(group.size);
+            for copy in group.copies {
+                self.files
+                    .push(found_file(copy.path, group.size, copy.modified));
+                self.group_of.push(g);
+            }
+        }
+        self.lines = self.make_lines();
+        self.selected = self.first_file().unwrap_or(0);
+        false
+    }
+
+    /// The copies to trash: in the selected file's group all but it
+    /// (`None`), or in every group all but the oldest or newest.
+    pub fn extra_copies(&self, keep: Option<Keep>) -> Vec<PathBuf> {
+        if !matches!(self.mode, Mode::Duplicates { .. }) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < self.files.len() {
+            let g = self.group_of[start];
+            let end = start
+                + self.group_of[start..]
+                    .iter()
+                    .take_while(|&&x| x == g)
+                    .count();
+            let members = start..end;
+            let kept = match keep {
+                // Files of a group are sorted oldest first.
+                Some(Keep::Oldest) => Some(start),
+                Some(Keep::Newest) => Some(end - 1),
+                None => match self.lines.get(self.selected) {
+                    Some(Line::File(i)) if members.contains(i) => Some(*i),
+                    _ => None,
+                },
+            };
+            if let Some(kept) = kept {
+                out.extend(
+                    members
+                        .filter(|&i| i != kept)
+                        .map(|i| self.files[i].path.clone()),
+                );
+            }
+            start = end;
+        }
+        out
+    }
+
     /// Asks the index for this week's files, or the largest ones.
-    pub fn request(&mut self, index: &mut IndexHandle, today_start: i64) {
+    pub fn request(&mut self, index: Option<&mut IndexHandle>, today_start: i64) {
         self.today_start = today_start;
+        let Some(index) = index else {
+            self.start_dupes();
+            return;
+        };
         self.waiting = Some(match &self.mode {
             Mode::Recent => index.recent(today_start - 6 * 24 * 3600, LIMIT),
             Mode::Largest { dir, query, .. } => index.largest(dir, query, LARGEST, None),
+            Mode::Duplicates { .. } => return self.start_dupes(),
         });
     }
 
@@ -116,7 +260,7 @@ impl TimelineView {
     pub fn query(&self) -> Option<&str> {
         match &self.mode {
             Mode::Largest { query, .. } => Some(query),
-            Mode::Recent => None,
+            Mode::Recent | Mode::Duplicates { .. } => None,
         }
     }
 
@@ -131,7 +275,19 @@ impl TimelineView {
     /// Drops `path` from the list (it was trashed).
     pub fn remove(&mut self, path: &Path) {
         let keep = self.selected;
-        self.files.retain(|f| f.path != path);
+        if self.group_of.len() == self.files.len() && !self.group_of.is_empty() {
+            // Duplicates: drop the file, then groups left with one copy.
+            let pairs = std::mem::take(&mut self.files)
+                .into_iter()
+                .zip(std::mem::take(&mut self.group_of))
+                .filter(|(f, _)| f.path != path)
+                .collect::<Vec<_>>();
+            let count = |g: usize| pairs.iter().filter(|(_, x)| *x == g).count();
+            (self.files, self.group_of) =
+                pairs.iter().filter(|(_, g)| count(*g) > 1).cloned().unzip();
+        } else {
+            self.files.retain(|f| f.path != path);
+        }
         self.lines = self.make_lines();
         self.selected = keep.min(self.lines.len().saturating_sub(1));
     }
@@ -140,6 +296,16 @@ impl TimelineView {
         match self.mode {
             Mode::Recent => lines(&self.files, self.today_start),
             Mode::Largest { .. } => (0..self.files.len()).map(Line::File).collect(),
+            Mode::Duplicates { .. } => {
+                let mut out = Vec::new();
+                for (i, &g) in self.group_of.iter().enumerate() {
+                    if i == 0 || self.group_of[i - 1] != g {
+                        out.push(Line::Group(g));
+                    }
+                    out.push(Line::File(i));
+                }
+                out
+            }
         }
     }
 
@@ -193,6 +359,9 @@ impl TimelineView {
     }
 
     pub fn status(&self) -> String {
+        if let Mode::Duplicates { dir } = &self.mode {
+            return self.dupes_status(dir);
+        }
         if let Mode::Largest { dir, query, walked } = &self.mode {
             if !self.loaded {
                 return format!("Finding the largest files in {}…", dir.display());
@@ -223,9 +392,49 @@ impl TimelineView {
         )
     }
 
+    fn dupes_status(&self, dir: &Path) -> String {
+        if let Some(job) = &self.dupes {
+            let p = &job.progress;
+            let (total, hashed) = (p.to_hash.load(Relaxed), p.hashed.load(Relaxed));
+            let files = format_count(p.files.load(Relaxed) as usize, "file", "files");
+            return if total == 0 {
+                format!("Looking for duplicates in {}… {files}", dir.display())
+            } else {
+                format!(
+                    "Comparing {files}… {} of {} read ({}%)   ·   Esc stops",
+                    format_size(hashed.min(total)),
+                    format_size(total),
+                    hashed.min(total) * 100 / total
+                )
+            };
+        }
+        let mut sizes = Vec::new();
+        for (i, &g) in self.group_of.iter().enumerate() {
+            if i > 0 && self.group_of[i - 1] == g {
+                sizes.push(self.groups[g]);
+            }
+        }
+        format!(
+            "{} · {} wasted   ·   Enter reveals · Del trashes · Shift+K keeps this copy · Esc closes",
+            format_count(self.group_count(), "group", "groups"),
+            format_size(sizes.iter().sum())
+        )
+    }
+
+    fn group_count(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|l| matches!(l, Line::Group(_)))
+            .count()
+    }
+
     /// Draws the list in `rect`; returns a path to reveal (double click).
     pub fn ui(&mut self, ui: &mut Ui, rect: Rect, home: Option<&Path>) -> Option<PathBuf> {
         ui.painter().rect_filled(rect, 0, theme::panel());
+        if self.pump_dupes() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(150));
+        }
         let inner = rect.shrink2(vec2(theme::PREVIEW_PADDING, 10.0));
         let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
         if self.lines.is_empty() {
@@ -233,6 +442,7 @@ impl TimelineView {
                 (_, false) => "Loading…",
                 (Mode::Recent, true) => "Nothing changed in the indexed folders this week",
                 (Mode::Largest { .. }, true) => "No files here",
+                (Mode::Duplicates { .. }, true) => "No duplicate files here (1 KB or more)",
             };
             child.painter().text(
                 inner.center(),
@@ -267,6 +477,10 @@ impl TimelineView {
                     ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), sense);
                 match self.lines[l] {
                     Line::Header(p, count) => paint_header(ui, row, p, count),
+                    Line::Group(g) => {
+                        let count = self.group_of.iter().filter(|&&x| x == g).count();
+                        paint_group(ui, row, self.groups[g], count);
+                    }
                     Line::File(i) => {
                         paint_file(
                             ui,
@@ -314,6 +528,50 @@ fn paint_header(ui: &Ui, row: Rect, p: Period, count: usize) {
         y - 6.0,
         theme::divider(),
     );
+}
+
+fn paint_group(ui: &Ui, row: Rect, size: u64, count: usize) {
+    let painter = ui.painter();
+    let y = row.bottom() - 12.0;
+    let title = painter.text(
+        pos2(row.left() + 6.0, y),
+        Align2::LEFT_BOTTOM,
+        format!("{count} copies of {}", format_size(size)),
+        theme::ui_bold_font(theme::TITLE_FONT_SIZE),
+        theme::ember(),
+    );
+    let wasted = painter.text(
+        pos2(title.right() + 10.0, y),
+        Align2::LEFT_BOTTOM,
+        format!("{} wasted", format_size(size * (count as u64 - 1))),
+        theme::mono_font(theme::STATUS_FONT_SIZE - 1.0),
+        theme::text_dim(),
+    );
+    painter.hline(
+        (wasted.right() + 16.0)..=row.right(),
+        y - 6.0,
+        theme::divider(),
+    );
+}
+
+fn found_file(path: PathBuf, size: u64, modified: i64) -> Found {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parent = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Found {
+        path,
+        name,
+        parent,
+        is_dir: false,
+        size,
+        modified,
+        matched: Vec::new(),
+    }
 }
 
 fn paint_file(
@@ -424,6 +682,43 @@ mod tests {
         assert_eq!(view.selected_path(), Some(PathBuf::from("/x/d")));
         view.move_by(-10);
         assert_eq!(view.selected_path(), Some(PathBuf::from("/x/a")));
+    }
+
+    #[test]
+    fn duplicates_are_grouped_and_extra_copies_picked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        for name in ["a1", "a2", "a3"] {
+            std::fs::write(d.join(name), [1u8; 3000]).unwrap();
+        }
+        for name in ["b1", "b2"] {
+            std::fs::write(d.join(name), [2u8; 2000]).unwrap();
+        }
+        let mut view = TimelineView::duplicates(d.to_path_buf());
+        assert_eq!(view.title(), "Duplicates");
+        assert!(!view.needs_index());
+        view.request(None, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while view.pump_dupes() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(view.lines.len(), 7);
+        assert_eq!(view.lines[0], Line::Group(0));
+        assert!(
+            view.status().starts_with("2 groups · 7.8 KB wasted"),
+            "{}",
+            view.status()
+        );
+        assert_eq!(view.extra_copies(Some(Keep::Oldest)).len(), 3);
+        view.move_by(1);
+        let picked = view.selected_path().unwrap();
+        let extra = view.extra_copies(None);
+        assert_eq!(extra.len(), 2);
+        assert!(!extra.contains(&picked));
+        // Trashing down to one copy drops the group.
+        view.remove(&d.join("b1"));
+        assert_eq!(view.lines.len(), 4);
     }
 
     #[test]
