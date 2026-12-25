@@ -56,6 +56,7 @@ pub enum Action {
     ToggleSizeBars,
     DiskMap,
     FrameStats,
+    ToggleSystemIcons,
     ViewGrid,
     MoveLeft,
     MoveRight,
@@ -158,6 +159,7 @@ impl Action {
         Action::DiskMap,
         Action::ToggleSizeBars,
         Action::FrameStats,
+        Action::ToggleSystemIcons,
         Action::ViewGrid,
         Action::MoveLeft,
         Action::MoveRight,
@@ -325,6 +327,7 @@ impl Action {
             Action::ToggleSizeBars => "toggle_size_bars",
             Action::DiskMap => "disk_map",
             Action::FrameStats => "frame_stats",
+            Action::ToggleSystemIcons => "toggle_system_icons",
             Action::ViewGrid => "view_grid",
             Action::MoveLeft => "move_left",
             Action::MoveRight => "move_right",
@@ -472,6 +475,7 @@ impl Action {
             Action::ToggleSizeBars => "Toggle size bars",
             Action::DiskMap => "Disk map (treemap of this folder)",
             Action::FrameStats => "Show frame times",
+            Action::ToggleSystemIcons => "Toggle system file icons",
             Action::ViewGrid => "View: thumbnail grid",
             Action::MoveLeft => "Move left (grid view)",
             Action::MoveRight => "Move right (grid view)",
@@ -579,6 +583,7 @@ impl Action {
                     | Action::FreeUpSpace
                     | Action::MakeDefaultFileManager
                     | Action::RestoreFileExplorer
+                    | Action::ToggleSystemIcons
             )
     }
 

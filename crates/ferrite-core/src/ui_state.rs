@@ -33,6 +33,8 @@ pub struct UiState {
     pub toolbar: bool,
     /// Whole-UI zoom (Ctrl+= / Ctrl+- / Ctrl+0), 1.0 is 100%.
     pub zoom: f32,
+    /// Draw the themed file icons instead of the system's.
+    pub themed_icons: bool,
     /// Folders pinned to the sidebar, in the user's order.
     pub pinned: Vec<PathBuf>,
     /// Marks (`m<letter>`), by letter.
@@ -62,6 +64,7 @@ impl Default for UiState {
             sidebar: false,
             toolbar: false,
             zoom: 1.0,
+            themed_icons: false,
             pinned: Vec::new(),
             marks: BTreeMap::new(),
             views: BTreeMap::new(),
@@ -179,6 +182,7 @@ mod tests {
             sidebar: true,
             toolbar: true,
             zoom: 1.25,
+            themed_icons: true,
             pinned: vec![PathBuf::from("/home/me/work")],
             marks: [("a".to_owned(), PathBuf::from("/home/me/notes.md"))].into(),
             views: [(

@@ -618,6 +618,7 @@ impl FerriteApp {
         self.ui_state = state;
         self.ui_state_file = file;
         self.explorer.widths = ColumnWidths(self.ui_state.columns).clamped();
+        crate::sys_icons::set_enabled(!self.ui_state.themed_icons);
         self.apply_list_options();
     }
 
@@ -2191,6 +2192,17 @@ impl FerriteApp {
             Action::ToggleToolbar => {
                 self.ui_state.toolbar = !self.ui_state.toolbar;
                 self.ui_state_dirty = true;
+            }
+            Action::ToggleSystemIcons => {
+                let themed = !self.ui_state.themed_icons;
+                self.ui_state.themed_icons = themed;
+                self.ui_state_dirty = true;
+                crate::sys_icons::set_enabled(!themed);
+                self.toasts.info(if themed {
+                    "Using Ferrite's file icons"
+                } else {
+                    "Using the system's file icons"
+                });
             }
             Action::ToggleSidebar => {
                 self.ui_state.sidebar = !self.ui_state.sidebar;
@@ -4915,6 +4927,18 @@ mod tests {
         assert_eq!(app.explorer.current.dir.as_deref(), Some(tmp.path()));
         app.dispatch(Action::ViewGrid);
         assert_eq!(app.explorer.view, ViewMode::Columns);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_icons_can_be_turned_off_and_are_remembered() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.set_ui_state(UiState::default(), None);
+        assert!(crate::sys_icons::enabled());
+        app.dispatch(Action::ToggleSystemIcons);
+        assert!(app.ui_state.themed_icons && app.ui_state_dirty);
+        assert!(!crate::sys_icons::enabled());
     }
 
     #[test]

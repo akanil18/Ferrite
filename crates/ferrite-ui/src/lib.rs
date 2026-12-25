@@ -38,6 +38,7 @@ pub mod search_view;
 pub mod send_to;
 pub mod sidebar;
 pub mod sys_clip;
+pub mod sys_icons;
 pub mod terminal;
 pub mod theme;
 pub mod thumbs;

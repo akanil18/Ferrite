@@ -33,7 +33,8 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &mut Explorer) {
         file_summary(entry.size, file.as_ref().and_then(|f| f.content.as_deref()))
     };
     let header = Rect::from_min_size(inner.min, vec2(inner.width(), PREVIEW_HEADER));
-    preview_header(ui, header, &entry, &subtitle);
+    let path = ex.current.dir.as_ref().map(|d| d.join(&entry.name));
+    preview_header(ui, header, &entry, path.as_deref(), &subtitle);
 
     if let Some(file) = file {
         let body = Rect::from_min_max(pos2(inner.left(), header.bottom() + BODY_GAP), inner.max);
@@ -92,13 +93,19 @@ fn file_summary(size: u64, preview: Option<&Preview>) -> String {
     }
 }
 
-fn preview_header(ui: &Ui, rect: Rect, entry: &ferrite_core::entry::Entry, subtitle: &str) {
+fn preview_header(
+    ui: &Ui,
+    rect: Rect,
+    entry: &ferrite_core::entry::Entry,
+    path: Option<&std::path::Path>,
+    subtitle: &str,
+) {
     let painter = ui.painter();
     let icon = Rect::from_min_size(
         pos2(rect.left(), rect.top() + 4.0),
         Vec2::splat(PREVIEW_ICON),
     );
-    paint_icon(painter, icon, entry);
+    paint_icon(painter, icon, entry, path);
     let text_left = icon.right() + 14.0;
     let width = rect.right() - text_left;
     let title = painter.layout_job(single_line(

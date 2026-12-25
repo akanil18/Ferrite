@@ -52,6 +52,7 @@ pub mod shortcut;
 pub mod size_tree;
 pub mod space_history;
 pub mod sys_clipboard;
+pub mod sys_icon;
 pub mod tags;
 pub mod testdata;
 pub mod time;

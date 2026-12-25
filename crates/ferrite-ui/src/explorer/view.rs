@@ -13,7 +13,7 @@ use ferrite_core::tags::Tags;
 use ferrite_index::git::{Badge, RepoStatus};
 use ferrite_index::sizes::DirSizes;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::Pos2;
@@ -640,6 +640,7 @@ fn column_view(
                 .filter(|_| total > 0)
                 .map(|_| (size.unwrap_or(0) as f64 / total as f64).min(1.0) as f32);
             let extra = RowExtra {
+                dir,
                 diff: info.diffs.and_then(|d| d.get(&entry.name).copied()),
                 hide_extension: info.hide_extensions,
                 filter: column.filter(),
@@ -782,7 +783,14 @@ fn grid_view(
                     (Some(git), Some(dir)) => git.badge(&dir.join(&entry.name)),
                     _ => None,
                 };
-                let response = grid_cell(ui, cell, i, entry, style, texture, badge);
+                let path = dir
+                    .filter(|_| crate::sys_icons::enabled())
+                    .map(|d| d.join(&entry.name));
+                let look = CellLook {
+                    texture,
+                    path: path.as_deref(),
+                };
+                let response = grid_cell(ui, cell, i, entry, style, look, badge);
                 if response.drag_started() {
                     gestures.drag_start = Some((ColumnRole::Current, i));
                 }
@@ -812,6 +820,12 @@ fn grid_view(
     output.inner
 }
 
+/// What a grid cell shows: a thumbnail, or the icon of the file at `path`.
+struct CellLook<'a> {
+    texture: Option<(egui::TextureId, Vec2)>,
+    path: Option<&'a Path>,
+}
+
 /// One grid cell: the thumbnail (or a large icon) above the name.
 fn grid_cell(
     ui: &mut Ui,
@@ -819,9 +833,10 @@ fn grid_cell(
     index: usize,
     entry: &Entry,
     style: RowStyle,
-    texture: Option<(egui::TextureId, Vec2)>,
+    look: CellLook<'_>,
     badge: Option<Badge>,
 ) -> egui::Response {
+    let CellLook { texture, path } = look;
     let response = ui.interact(
         cell,
         ui.id().with(("grid_cell", index)),
@@ -868,7 +883,7 @@ fn grid_cell(
         }
         None => {
             let icon = Rect::from_center_size(picture.center(), Vec2::splat(theme::GRID_ICON_SIZE));
-            paint_icon(&painter, icon, entry);
+            paint_icon(&painter, icon, entry, path);
         }
     }
     let color = if entry.hidden && !selected {
@@ -947,6 +962,8 @@ struct RowInfo<'a> {
 /// Per-row extras: a git badge and the share of the parent's size.
 #[derive(Clone, Copy, Default)]
 struct RowExtra<'a> {
+    /// The row's folder (for system icons).
+    dir: Option<&'a Path>,
     /// Draw the name without its extension.
     hide_extension: bool,
     /// Type-to-filter query: its matches are drawn in peach.
@@ -1116,7 +1133,11 @@ fn row(
         ),
         Vec2::splat(theme::ROW_ICON_SIZE),
     );
-    paint_icon(painter, icon, entry);
+    let path = extra
+        .dir
+        .filter(|_| crate::sys_icons::enabled())
+        .map(|d| d.join(&entry.name));
+    paint_icon(painter, icon, entry, path.as_deref());
 
     let name_left = icon.right() + 12.0;
     let mut chevron_space = if entry.is_dir() { 22.0 } else { 12.0 };
@@ -1362,9 +1383,19 @@ pub(crate) fn single_line(
 // Icons
 // ---------------------------------------------------------------------------
 
-pub(crate) fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry) {
+/// The entry's icon: for files at `path`, the system's icon when that is on
+/// and loaded, else the themed one.
+pub(crate) fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry, path: Option<&Path>) {
+    let system = match (entry.kind, path) {
+        (EntryKind::File, Some(path)) => crate::sys_icons::texture(painter.ctx(), path),
+        _ => None,
+    };
     match entry.kind {
         EntryKind::Dir => paint_folder(painter, rect),
+        EntryKind::File if let Some(texture) = system => {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.image(texture, rect, uv, egui::Color32::WHITE);
+        }
         EntryKind::File => paint_file(painter, rect, theme::file()),
         EntryKind::BrokenLink => paint_file(painter, rect, theme::git_ignored()),
     }
