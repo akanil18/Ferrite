@@ -19,6 +19,7 @@ pub const SUPPORTED: bool = cfg!(windows);
 /// (left, top, right, bottom), as f32 bits; all zero when there is none.
 static MAX_BUTTON: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static HOVERED: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(not(windows), allow(dead_code))]
 static PRESSED: AtomicBool = AtomicBool::new(false);
 
 /// Where the maximize button is this frame, in points, with the scale.
@@ -29,6 +30,7 @@ pub fn set_max_button(rect: Option<[f32; 4]>, pixels_per_point: f32) {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn max_button() -> [f32; 4] {
     MAX_BUTTON
         .each_ref()
