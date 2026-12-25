@@ -153,7 +153,7 @@ impl UiState {
         let gone: Vec<String> = self
             .marks
             .iter()
-            .filter(|(_, path)| !path.exists())
+            .filter(|(_, path)| !crate::remote::is_remote(path) && !path.exists())
             .map(|(letter, _)| letter.clone())
             .collect();
         for letter in &gone {

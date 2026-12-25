@@ -114,6 +114,9 @@ pub fn list_dir_with(
     timing: StreamTiming,
     mut sink: impl FnMut(ListingMsg),
 ) {
+    if let Some(listed) = crate::remote::list(dir, cancel) {
+        return list_whole(listed.map_err(|e| e.to_string()), opts, keep, cancel, sink);
+    }
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
         // `\\server` alone: its shared folders.
@@ -198,6 +201,24 @@ fn list_archive(
         }
         Err(e) => return sink(ListingMsg::Failed(format!("Can't read the archive: {e}"))),
     };
+    list_whole(Ok(all), opts, keep, cancel, sink);
+}
+
+/// Sends a listing that arrived in one piece.
+fn list_whole(
+    listed: Result<Vec<Entry>, String>,
+    opts: ListOptions,
+    keep: Option<&str>,
+    cancel: &CancelToken,
+    mut sink: impl FnMut(ListingMsg),
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    let all = match listed {
+        Ok(all) => all,
+        Err(err) => return sink(ListingMsg::Failed(err)),
+    };
     let total = all.len();
     let mut entries: Vec<Entry> = all
         .into_iter()
@@ -211,7 +232,7 @@ fn list_archive(
 
 /// Reads one entry. On Windows the metadata comes from the directory scan
 /// itself, so this costs no extra system call except for symlinks.
-fn read_entry(item: &fs::DirEntry) -> Entry {
+pub(crate) fn read_entry(item: &fs::DirEntry) -> Entry {
     let name = item.file_name().to_string_lossy().into_owned();
     let own = item.metadata().ok();
     let is_symlink = item.file_type().is_ok_and(|t| t.is_symlink());

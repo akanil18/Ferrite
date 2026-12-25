@@ -9,8 +9,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::copy::{self, Control, Mode};
+use crate::copy::{self, Control, CopyError, Mode};
 use crate::journal::{Group, Interrupted, Journal};
+use crate::remote::{self, exists};
 
 /// One primitive, re-executable file operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,11 +341,11 @@ impl<'a> Runner<'a> {
         if let Some(group) = &job.group {
             for (from, to) in pairs(&job.ops[group.start..group.end]) {
                 if group.copied && !exists(&from) {
-                    attempt(self.trash.restore(&from));
+                    attempt(self.restore(&from));
                 }
                 // Only drop the copy when the original is there.
                 if exists(&to) && exists(&from) {
-                    attempt(self.trash.trash(&to));
+                    attempt(self.trash(&to));
                 }
             }
             done = group.start;
@@ -444,6 +445,13 @@ impl<'a> Runner<'a> {
         if !only_case_differs(from, to) {
             ensure_free(to)?;
         }
+        if touches_remote(from, to) {
+            return match remote::rename(from, to) {
+                Some(renamed) => renamed.map(|()| true),
+                None if remote::try_exists(from)? => Ok(false),
+                None => Err(io::ErrorKind::NotFound.into()),
+            };
+        }
         match (self.rename)(from, to) {
             Ok(()) => Ok(true),
             Err(_) if exists(from) && to.parent().is_some_and(Path::exists) => Ok(false),
@@ -466,12 +474,9 @@ impl<'a> Runner<'a> {
             if let (Mode::Fresh, Some(journal)) = (mode, journal.as_mut()) {
                 journal.start(start, end);
             }
-            let discard = |path: &Path| self.trash.trash(path);
-            copy::copy_all(&pairs, mode, self.verify, self.control, &discard).map_err(|e| {
-                Failure {
-                    done: start,
-                    ..Failure::new(start + e.pair, e.error)
-                }
+            self.copy_pairs(&pairs, mode).map_err(|e| Failure {
+                done: start,
+                ..Failure::new(start + e.pair, e.error)
             })?;
         }
         if !matches!(ops[start], Op::Move { .. }) {
@@ -484,7 +489,7 @@ impl<'a> Runner<'a> {
             if mode == Mode::Resume && !exists(from) {
                 continue;
             }
-            if let Err(error) = self.trash.trash(from) {
+            if let Err(error) = self.trash(from) {
                 let cleanup_error = match mode {
                     Mode::Fresh => self.take_back(&pairs, n),
                     Mode::Resume => None,
@@ -500,18 +505,46 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
+    fn copy_pairs(&self, pairs: &[(PathBuf, PathBuf)], mode: Mode) -> Result<(), CopyError> {
+        let discard = |path: &Path| self.trash(path);
+        if !pairs.iter().any(|(from, to)| touches_remote(from, to)) {
+            return copy::copy_all(pairs, mode, self.verify, self.control, &discard);
+        }
+        for (pair, (from, to)) in pairs.iter().enumerate() {
+            // Remote copies start over instead of comparing every file.
+            let cleared = if mode == Mode::Resume && exists(to) {
+                discard(to)
+            } else {
+                Ok(())
+            };
+            cleared
+                .and_then(|()| remote::copy(from, to, self.control))
+                .map_err(|error| CopyError { pair, error })?;
+        }
+        Ok(())
+    }
+
+    /// To the system trash, or the one of the server the item is on.
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        remote::trash(path).unwrap_or_else(|| self.trash.trash(path))
+    }
+
+    fn restore(&self, path: &Path) -> io::Result<()> {
+        remote::restore(path).unwrap_or_else(|| self.trash.restore(path))
+    }
+
     /// A move across volumes could not trash original number `trashed`:
     /// brings the ones before it back and removes the copies.
     fn take_back(&self, pairs: &[(PathBuf, PathBuf)], trashed: usize) -> Option<io::Error> {
         let mut first_error = None;
         for (n, (from, to)) in pairs.iter().enumerate() {
             let restored = if n < trashed {
-                self.trash.restore(from)
+                self.restore(from)
             } else {
                 Ok(())
             };
             // Keep the copy if the original did not come back.
-            if let Err(err) = restored.and_then(|()| self.trash.trash(to)) {
+            if let Err(err) = restored.and_then(|()| self.trash(to)) {
                 first_error.get_or_insert(err);
             }
         }
@@ -519,8 +552,8 @@ impl<'a> Runner<'a> {
     }
 }
 
-fn exists(path: &Path) -> bool {
-    path.symlink_metadata().is_ok()
+fn touches_remote(from: &Path, to: &Path) -> bool {
+    remote::is_remote(from) || remote::is_remote(to)
 }
 
 fn pairs(ops: &[Op]) -> Vec<(PathBuf, PathBuf)> {
@@ -539,6 +572,9 @@ fn group_end(ops: &[Op], start: usize) -> usize {
     let (Op::Copy { from: a, to: first } | Op::Move { from: a, to: first }) = &ops[start] else {
         return start + 1;
     };
+    if touches_remote(a, first) {
+        return start + 1;
+    }
     let is_copy = matches!(ops[start], Op::Copy { .. });
     let into = first.parent();
     let mut made: HashSet<&Path> = HashSet::from([first.as_path()]);
@@ -549,6 +585,9 @@ fn group_end(ops: &[Op], start: usize) -> usize {
             Op::Move { from, to } if !is_copy && from.parent() == a.parent() => (from, to),
             _ => break,
         };
+        if touches_remote(from, to) {
+            break; // these fail and roll back one by one
+        }
         // The source is, is in, or contains something this run creates.
         let depends = from.ancestors().any(|p| made.contains(p))
             || into.is_some_and(|dir| dir.starts_with(from));
@@ -573,7 +612,7 @@ fn is_complete(op: &Op) -> bool {
 }
 
 fn ensure_free(path: &Path) -> io::Result<()> {
-    if path.symlink_metadata().is_ok() {
+    if remote::try_exists(path)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{} already exists", path.display()),
@@ -596,16 +635,63 @@ fn only_case_differs(from: &Path, to: &Path) -> bool {
         }
 }
 
+/// Runs an op other than copy, move, trash and restore on a remote path;
+/// `None` if it is a local one.
+fn run_remote(op: &Op) -> Option<io::Result<()>> {
+    let path = match op {
+        Op::CreateDir { path } => {
+            return remote::is_remote(path).then(|| {
+                ensure_free(path)?;
+                remote::create_dir(path).unwrap_or(Ok(()))
+            });
+        }
+        Op::RemoveDir { path } => return remote::remove_dir(path),
+        Op::CreateFile {
+            path,
+            template,
+            data,
+        } => {
+            return remote::is_remote(path).then(|| {
+                let bytes = match template {
+                    Some(t) => fs::read(t)?,
+                    None => data.clone(),
+                };
+                remote::create_file(path, &bytes).unwrap_or(Ok(()))
+            });
+        }
+        Op::Copy { .. } | Op::Move { .. } | Op::Trash { .. } | Op::Restore { .. } => return None,
+        Op::Zip { sources, dest } => sources
+            .iter()
+            .chain([dest])
+            .find(|p| remote::is_remote(p))?,
+        Op::Link { target, path } => [target, path].into_iter().find(|p| remote::is_remote(p))?,
+        Op::Extract { archive, dest, .. } => {
+            [archive, dest].into_iter().find(|p| remote::is_remote(p))?
+        }
+        Op::SetAttributes { path, .. } => Some(path).filter(|p| remote::is_remote(p))?,
+    };
+    Some(Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{} is remote: copy it to this computer first",
+            path.display()
+        ),
+    )))
+}
+
 /// Runs one op on its own.
 fn run(op: &Op, runner: &Runner) -> io::Result<()> {
     let trash = runner.trash;
+    if let Some(done) = run_remote(op) {
+        return done;
+    }
     match op {
         Op::Copy { .. } | Op::Move { .. } => runner
             .next_step(std::slice::from_ref(op), 0, &mut None)
             .map(|_| ())
             .map_err(|failure| failure.error),
-        Op::Trash { path } => trash.trash(path),
-        Op::Restore { path } => trash.restore(path),
+        Op::Trash { path } => runner.trash(path),
+        Op::Restore { path } => runner.restore(path),
         Op::CreateDir { path } => {
             ensure_free(path)?;
             fs::create_dir(path)
@@ -891,7 +977,7 @@ pub fn transfer_clashes(sources: &[PathBuf], dest_dir: &Path, copy: bool) -> Vec
             continue;
         };
         let to = dest_dir.join(&name);
-        if to != *from && to.symlink_metadata().is_ok() && !names.contains(&name) {
+        if to != *from && exists(&to) && !names.contains(&name) {
             names.push(name);
         }
     }
@@ -931,7 +1017,7 @@ pub fn plan_transfer_with(
             continue;
         };
         let first = dest_dir.join(&name);
-        let taken = |p: &Path| p.symlink_metadata().is_ok() || planned.iter().any(|q| q == p);
+        let taken = |p: &Path| exists(p) || planned.iter().any(|q| q == p);
         let mut choice = OnClash::KeepBoth;
         if first != *from && taken(&first) {
             choice = choose(&name);
@@ -966,7 +1052,8 @@ pub fn plan_transfer_with(
         planned.push(to.clone());
         // Out of an archive: extract (an archive is read-only, so a move
         // copies too).
-        if from.symlink_metadata().is_err()
+        if !remote::is_remote(from)
+            && from.symlink_metadata().is_err()
             && let Some((archive, inner)) = crate::archive::split(from)
         {
             ops.push(Op::Extract {
@@ -1320,6 +1407,70 @@ mod tests {
         assert_eq!(err.error.kind(), io::ErrorKind::Interrupted);
         assert!(f.p("projects/todo.txt").exists() && f.p("projects/voice-lab").exists());
         assert_eq!(fs::read_dir(f.p("archive")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn remote_folders_take_part_in_every_operation_and_undo() {
+        let f = Fixture::new();
+        let served = f.p("served");
+        fs::create_dir_all(served.join("www")).unwrap();
+        let root = crate::remote::testing::serve("ops", &served);
+        let www = root.join("www");
+        let on_server = |p: &str| p.split('/').fold(served.clone(), |d, n| d.join(n));
+
+        // Copy up, twice: the second time the name is taken.
+        let up = plan_transfer(&[f.p("projects/voice-lab")], &www, true);
+        f.run(&up).unwrap();
+        assert_eq!(
+            fs::read(on_server("www/voice-lab/notes.md")).unwrap(),
+            b"hi"
+        );
+        assert_eq!(
+            transfer_clashes(&[f.p("projects/voice-lab")], &www, true).len(),
+            1
+        );
+        let again = plan_transfer(&[f.p("projects/voice-lab")], &www, true);
+        f.run(&again).unwrap();
+        assert!(on_server("www/voice-lab (copy)").is_dir());
+        assert!(f.run(&up).is_err(), "never overwrites");
+        f.undo(&again).unwrap();
+        assert!(!on_server("www/voice-lab (copy)").exists());
+
+        // Move down, and back up by undo.
+        let down = plan_transfer(&[www.join("voice-lab")], &f.p("archive"), false);
+        f.run(&down).unwrap();
+        assert!(f.p("archive/voice-lab/notes.md").exists());
+        assert!(!on_server("www/voice-lab").exists());
+        f.undo(&down).unwrap();
+        assert!(on_server("www/voice-lab/notes.md").exists());
+        assert!(!f.p("archive/voice-lab").exists());
+
+        // Folders, renames and the server's trash.
+        let ops = [
+            Op::CreateDir {
+                path: root.join("new"),
+            },
+            Op::Move {
+                from: www.join("voice-lab"),
+                to: root.join("new").join("lab"),
+            },
+            Op::Trash {
+                path: root.join("new").join("lab"),
+            },
+        ];
+        f.run(&ops).unwrap();
+        assert!(!on_server("new/lab").exists() && !on_server("www/voice-lab").exists());
+        f.undo(&ops).unwrap();
+        assert!(on_server("www/voice-lab/notes.md").exists() && !on_server("new").exists());
+
+        // What can't work remotely says so and changes nothing.
+        let zip = Op::Zip {
+            sources: vec![www.clone()],
+            dest: f.p("www.zip"),
+        };
+        let err = f.run(&[zip]).unwrap_err();
+        assert_eq!(err.error.kind(), io::ErrorKind::Unsupported);
+        assert!(!f.p("www.zip").exists());
     }
 
     #[test]

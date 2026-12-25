@@ -16,6 +16,18 @@ pub struct Settings {
     pub copy: CopySettings,
     #[serde(default)]
     pub ui: UiSettings,
+    #[serde(default)]
+    pub remote: RemoteSettings,
+}
+
+/// Remote locations. Never holds secrets.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RemoteSettings {
+    /// Server for `s3://` paths; empty means Amazon.
+    pub s3_endpoint: String,
+    /// Region of the buckets; empty means find out.
+    pub s3_region: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -95,7 +107,13 @@ impl Settings {
          [ui]\n\
          # Interface language: \"auto\" follows the system, or a code such as\n\
          # \"en\", \"de\" or \"es\".\n\
-         language = \"auto\"\n"
+         language = \"auto\"\n\n\
+         [remote]\n\
+         # For s3://bucket paths on a server other than Amazon's, e.g.\n\
+         # s3_endpoint = \"https://minio.example.com\". Passwords and keys never\n\
+         # go here: Ferrite asks and keeps them in the system's password store.\n\
+         s3_endpoint = \"\"\n\
+         s3_region = \"\"\n"
     }
 
     /// The roots to index: the configured ones, else `fallback`.
@@ -127,6 +145,7 @@ mod tests {
         let off = Settings::from_toml("[path_bar]\nrun_commands = false").unwrap();
         assert!(!off.path_bar.run_commands);
         assert!(!def.copy.verify);
+        assert_eq!(def.remote, RemoteSettings::default());
         let on = Settings::from_toml("[copy]\nverify = true").unwrap();
         assert!(on.copy.verify);
         assert_eq!(def.ui.language, "auto");

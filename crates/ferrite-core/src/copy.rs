@@ -150,7 +150,17 @@ impl Control {
         Ok(())
     }
 
-    fn add_bytes(&self, n: u64) {
+    pub(crate) fn add_totals(&self, files: u64, bytes: u64) {
+        self.0.total_files.fetch_add(files, Relaxed);
+        self.0.total_bytes.fetch_add(bytes, Relaxed);
+    }
+
+    pub(crate) fn file_done(&self) {
+        self.0.files.fetch_add(1, Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn add_bytes(&self, n: u64) {
         self.0.bytes.fetch_add(n, Relaxed);
         self.wake();
     }
@@ -251,11 +261,7 @@ pub fn copy_all(
         list(pair, from, to, &mut plan, control).map_err(|error| CopyError { pair, error })?;
     }
     let bytes = plan.files.iter().map(|f| f.len).sum();
-    control
-        .0
-        .total_files
-        .fetch_add(plan.files.len() as u64, Relaxed);
-    control.0.total_bytes.fetch_add(bytes, Relaxed);
+    control.add_totals(plan.files.len() as u64, bytes);
 
     let mut created = Created::default();
     let result = make_dirs(&plan, mode, control, &mut created).and_then(|()| {
@@ -443,8 +449,7 @@ impl Job<'_> {
             match self.copy_item(item) {
                 Ok(()) => {
                     done.push(i);
-                    self.control.0.files.fetch_add(1, Relaxed);
-                    self.control.wake();
+                    self.control.file_done();
                 }
                 Err(error) => {
                     let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
