@@ -424,6 +424,11 @@ pub struct Explorer {
     pub sizes: Option<Arc<DirSizes>>,
     /// Draw size bars behind rows.
     pub size_bars: bool,
+    /// Differences from the other pane (Compare panes), for this folder.
+    pub diffs: Option<(
+        PathBuf,
+        Arc<std::collections::HashMap<String, ferrite_core::compare::Diff>>,
+    )>,
     /// Preferred column widths (dragged by the user).
     pub widths: view::ColumnWidths,
     /// The widths changed and should be saved.
@@ -464,6 +469,7 @@ impl Explorer {
             git_for: None,
             sizes: None,
             size_bars: true,
+            diffs: None,
             widths: view::ColumnWidths::default(),
             widths_changed: false,
             history: History::default(),

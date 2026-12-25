@@ -5,6 +5,7 @@
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Painter, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
+use ferrite_core::compare::Diff;
 use ferrite_core::entry::{Entry, EntryKind};
 use ferrite_core::format::format_count;
 use ferrite_core::name_filter::NameFilter;
@@ -211,7 +212,16 @@ pub fn show(ui: &mut Ui, ex: &mut Explorer, others: &[DropZone]) -> Vec<DropZone
             }
             _ => None,
         };
+        let diffs = match &ex.diffs {
+            Some((dir, diffs))
+                if role == ColumnRole::Current && column.dir.as_ref() == Some(dir) =>
+            {
+                Some(&**diffs)
+            }
+            _ => None,
+        };
         let info = RowInfo {
+            diffs,
             visual: range,
             picked,
             git: git.as_deref(),
@@ -390,6 +400,7 @@ fn column_view(
             };
             let entry = &entries[i];
             let extra = RowExtra {
+                diff: info.diffs.and_then(|d| d.get(&entry.name).copied()),
                 hide_extension: info.hide_extensions,
                 filter: column.filter(),
                 badge: match (info.git, dir) {
@@ -453,6 +464,8 @@ fn column_placeholder(ui: &Ui, rect: Rect, status: &ColumnStatus) {
 
 /// What rows of one column can show besides the name.
 struct RowInfo<'a> {
+    /// Differences from the other pane (current column only).
+    diffs: Option<&'a std::collections::HashMap<String, Diff>>,
     /// The VISUAL range (current column only).
     visual: Option<std::ops::RangeInclusive<usize>>,
     /// Names picked with the mouse or Ctrl+A (current column only).
@@ -475,6 +488,8 @@ struct RowExtra<'a> {
     share: Option<f32>,
     /// Colors of the row's tags (drawn as dots), up to three.
     tags: [Option<egui::Color32>; 3],
+    /// How the row differs from the other pane.
+    diff: Option<Diff>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -535,7 +550,8 @@ fn row(
 
     let name_left = icon.right() + 12.0;
     let mut chevron_space = if entry.is_dir() { 22.0 } else { 12.0 };
-    if let Some((letter, color)) = extra.badge.and_then(badge_style) {
+    let diff = extra.diff.map(diff_style);
+    if let Some((letter, color)) = diff.or_else(|| extra.badge.and_then(badge_style)) {
         let galley = painter.layout_no_wrap(
             letter.to_owned(),
             theme::mono_medium_font(theme::BADGE_FONT_SIZE),
@@ -623,6 +639,17 @@ fn tag_colors(tags: &Tags, path: &std::path::Path) -> [Option<egui::Color32>; 3]
         *slot = Some(color);
     }
     out
+}
+
+/// Mark and color for a difference from the other pane: `+` only here,
+/// `↑` newer, `↓` older, `~` different.
+pub fn diff_style(diff: Diff) -> (&'static str, egui::Color32) {
+    match diff {
+        Diff::OnlyHere => ("+", theme::teal()),
+        Diff::Newer => ("↑", theme::success()),
+        Diff::Older => ("↓", theme::git_modified()),
+        Diff::Different => ("~", theme::peach()),
+    }
 }
 
 /// Letter and color of a git badge (ignored rows are dimmed instead).

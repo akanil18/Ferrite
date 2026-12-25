@@ -144,6 +144,9 @@ pub struct FerriteApp {
     checksum: Option<ChecksumView>,
     new_menu: Option<NewMenu>,
     preset_picker: Option<Picker<Preset>>,
+    /// Compare panes is on; recomputed when `compared_at` is old.
+    compare_panes: bool,
+    compared_at: f64,
     /// Where `keys.toml` lives, to save a preset choice.
     pub keys_file: Option<PathBuf>,
     /// Letters typed for type-ahead, and when the last one came.
@@ -258,6 +261,8 @@ impl FerriteApp {
             checksum: None,
             new_menu: None,
             preset_picker: None,
+            compare_panes: false,
+            compared_at: f64::NEG_INFINITY,
             keys_file: None,
             type_ahead: (String::new(), 0.0),
             new_kinds: NewKinds::default(),
@@ -786,6 +791,7 @@ impl FerriteApp {
         self.preset_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
+        self.update_compare(ctx.input(|i| i.time));
         self.toasts.show(&ctx, layout.body);
         if self.terminal.as_ref().is_some_and(|t| t.more_output) {
             ctx.request_repaint();
@@ -1481,6 +1487,8 @@ impl FerriteApp {
             Action::ClosePane => self.close_pane(),
             Action::NextPane => self.cycle_pane(1),
             Action::PrevPane => self.cycle_pane(-1),
+            Action::ComparePanes => self.toggle_compare(),
+            Action::CopyDifferences => self.copy_differences(),
             Action::CopyToPane => self.transfer_to_pane(true),
             Action::MoveToPane => self.transfer_to_pane(false),
             Action::SaveWorkspace => self.prompt_workspace_name(),
@@ -2600,6 +2608,121 @@ impl FerriteApp {
     }
 
     /// Dual-pane copy/move: the targets go to the next pane's folder.
+    fn toggle_compare(&mut self) {
+        if self.compare_panes {
+            self.compare_panes = false;
+            for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
+                ex.diffs = None;
+            }
+            return;
+        }
+        if self.other_pane(1).is_none() {
+            self.toasts
+                .error("Compare needs two panes: split with Ctrl+\\ first");
+            return;
+        }
+        self.compare_panes = true;
+        self.compared_at = f64::NEG_INFINITY;
+        self.update_compare(0.0);
+    }
+
+    /// Recomputes the differences between the focused pane and the next
+    /// one (at most twice a second, or at once after a folder change).
+    fn update_compare(&mut self, now: f64) {
+        if !self.compare_panes {
+            return;
+        }
+        let Some(other) = self.other_pane(1) else {
+            self.toggle_compare();
+            return;
+        };
+        let dirs_match = |ex: &Explorer| matches!((&ex.diffs, &ex.current.dir), (Some((a, _)), Some(b)) if a == b);
+        let fresh = dirs_match(&self.explorer) && self.panes.get(&other).is_some_and(dirs_match);
+        if fresh && now - self.compared_at < 0.5 {
+            return;
+        }
+        self.compared_at = now;
+        let Some(theirs) = self.panes.get(&other) else {
+            return;
+        };
+        let (Some(left_dir), Some(right_dir)) = (
+            self.explorer.current.dir.clone(),
+            theirs.current.dir.clone(),
+        ) else {
+            return;
+        };
+        let (left, right) =
+            ferrite_core::compare::compare(&self.explorer.current.entries, &theirs.current.entries);
+        // Other panes keep no stale marks from an earlier pairing.
+        for ex in self.panes.values_mut() {
+            ex.diffs = None;
+        }
+        self.explorer.diffs = Some((left_dir, Arc::new(left)));
+        if let Some(theirs) = self.panes.get_mut(&other) {
+            theirs.diffs = Some((right_dir, Arc::new(right)));
+        }
+    }
+
+    /// "Compare: 3 only here · 1 newer · ..." for the status bar.
+    fn compare_status(&self) -> Option<String> {
+        use ferrite_core::compare::Diff;
+        let (_, diffs) = self
+            .explorer
+            .diffs
+            .as_ref()
+            .filter(|_| self.compare_panes)?;
+        let count = |d: Diff| diffs.values().filter(|&&x| x == d).count();
+        let parts: Vec<String> = [
+            (Diff::OnlyHere, "only here"),
+            (Diff::Newer, "newer"),
+            (Diff::Older, "older"),
+            (Diff::Different, "different"),
+        ]
+        .iter()
+        .filter_map(|&(d, label)| Some((count(d), label)).filter(|(n, _)| *n > 0))
+        .map(|(n, label)| format!("{n} {label}"))
+        .collect();
+        Some(if parts.is_empty() {
+            "Compare: same as the other pane".to_owned()
+        } else {
+            format!("Compare: {}", parts.join(" · "))
+        })
+    }
+
+    /// Copies what is only here, or newer here, to the other pane
+    /// (replacing nothing: an existing older file is kept beside the copy).
+    fn copy_differences(&mut self) {
+        use ferrite_core::compare::Diff;
+        if !self.compare_panes {
+            self.toggle_compare();
+        }
+        let Some(dest) = self.other_pane(1).and_then(|p| self.pane_dir(p)) else {
+            return;
+        };
+        let (Some(dir), Some((_, diffs))) = (&self.explorer.current.dir, &self.explorer.diffs)
+        else {
+            return;
+        };
+        let mut sources: Vec<PathBuf> = diffs
+            .iter()
+            .filter(|(_, d)| matches!(d, Diff::OnlyHere | Diff::Newer))
+            .map(|(name, _)| dir.join(name))
+            // The other pane may show a folder inside this one.
+            .filter(|p| !dest.starts_with(p))
+            .collect();
+        sources.sort();
+        if sources.is_empty() {
+            self.toasts
+                .info("Nothing here is missing or newer in the other pane");
+            return;
+        }
+        self.file_ops.request(Request::Transfer {
+            sources,
+            dest,
+            copy: true,
+        });
+    }
+
     fn transfer_to_pane(&mut self, copy: bool) {
         let Some(dest) = self.other_pane(1).and_then(|p| self.pane_dir(p)) else {
             self.toasts
@@ -3004,6 +3127,8 @@ impl FerriteApp {
             }
         } else if let Some(range) = self.explorer.visual_range() {
             format!("{count}   ·   {} selected", range.count())
+        } else if let Some(compare) = self.compare_status() {
+            format!("{count}   ·   {compare}   ·   + only here  ↑ newer  ↓ older  ~ different")
         } else {
             match &current.status {
                 ColumnStatus::Loading => "Loading…".to_owned(),
@@ -3877,6 +4002,59 @@ mod tests {
         );
         app.dispatch(Action::CloseTab);
         assert_eq!(app.tabs.len(), 1, "last tab stays");
+    }
+
+    #[test]
+    fn compare_panes_marks_differences_and_copies_them_across() {
+        use ferrite_core::compare::Diff;
+        let (tmp, _trash, mut app) = app_with_trash();
+        let mirror = tmp.path().join("mirror");
+        fs::create_dir(&mirror).unwrap();
+        fs::write(mirror.join("readme.md"), "old").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(mirror.join("readme.md"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        fs::write(mirror.join("extra.txt"), "x").unwrap();
+        app.explorer.refresh(None);
+        app.settle();
+
+        app.dispatch(Action::ComparePanes);
+        assert!(!app.compare_panes, "needs two panes");
+        app.dispatch(Action::SplitVertical);
+        app.settle();
+        app.explorer.navigate_to(mirror.clone(), None);
+        app.settle();
+        app.dispatch(Action::PrevPane);
+        app.settle();
+        app.dispatch(Action::ComparePanes);
+        assert!(app.compare_panes);
+        let (_, here) = app.explorer.diffs.clone().unwrap();
+        assert_eq!(here.get("alpha"), Some(&Diff::OnlyHere));
+        assert_eq!(here.get("mirror"), Some(&Diff::OnlyHere));
+        assert_eq!(here.get("readme.md"), Some(&Diff::Newer));
+        let there = app.panes.values().find_map(|p| p.diffs.clone()).unwrap().1;
+        assert_eq!(there.get("extra.txt"), Some(&Diff::OnlyHere));
+        assert_eq!(there.get("readme.md"), Some(&Diff::Older));
+        app.sync_shell();
+        assert!(
+            app.shell.status.contains("Compare: 3 only here · 1 newer"),
+            "{}",
+            app.shell.status
+        );
+        frames(&mut app, 1);
+
+        // Copying sends what is missing or newer (not the mirror folder
+        // itself, which the other pane shows).
+        app.dispatch(Action::CopyDifferences);
+        app.settle();
+        assert!(mirror.join("alpha").is_dir());
+        assert!(mirror.join("beta").is_dir());
+        app.dispatch(Action::ComparePanes);
+        assert!(app.explorer.diffs.is_none());
     }
 
     #[test]
