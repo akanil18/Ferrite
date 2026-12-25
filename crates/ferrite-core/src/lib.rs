@@ -25,6 +25,7 @@ pub mod new_file;
 pub mod opener;
 pub mod ops;
 pub mod paths;
+pub mod places;
 pub mod priority;
 pub mod recycle_bin;
 pub mod rename;

@@ -12,6 +12,7 @@ use ferrite_core::listing::ListingMsg;
 
 use crate::workers::{Event, Workers};
 use crate::{popup, theme};
+use ferrite_core::places;
 
 const MAX_MATCHES: usize = 8;
 
@@ -25,6 +26,11 @@ pub enum Outcome {
         dir: PathBuf,
         select: Option<String>,
     },
+    /// Start `command` (a program and its arguments) in `dir`.
+    Run {
+        command: String,
+        dir: PathBuf,
+    },
 }
 
 pub struct PathEdit {
@@ -36,6 +42,11 @@ pub struct PathEdit {
     job: Option<JobHandle>,
     move_cursor_to_end: bool,
     opened_at: Option<f64>,
+    /// The folder the bar was opened in: relative names and programs
+    /// typed start here.
+    cwd: PathBuf,
+    /// Text that is no place may start a program (config.toml).
+    pub run_commands: bool,
 }
 
 impl PathEdit {
@@ -53,7 +64,20 @@ impl PathEdit {
             job: None,
             move_cursor_to_end: true,
             opened_at: None,
+            cwd: start.to_path_buf(),
+            run_commands: true,
         }
+    }
+
+    /// The command Enter would start, if the text is no place.
+    fn would_run(&self) -> Option<&str> {
+        let text = self.text.trim();
+        let plain = !text.is_empty() && !places::looks_like_place(text);
+        let known = self
+            .entries
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(text));
+        (self.run_commands && plain && !known && self.job.is_none()).then_some(text)
     }
 
     /// Applies a completion listing if it is ours; otherwise hands it back.
@@ -171,7 +195,11 @@ impl PathEdit {
             );
         }
 
-        if let Some(name) = self.dropdown(&ctx, bar, &matches) {
+        let hint = self
+            .would_run()
+            .filter(|_| matches.is_empty())
+            .map(|c| format!("Run \"{c}\" in this folder"));
+        if let Some(name) = self.dropdown(&ctx, bar, &matches, hint) {
             let is_dir = matches.iter().any(|m| m.name == name && m.is_dir());
             self.text = complete(&self.text, &name, is_dir);
             self.move_cursor_to_end = true;
@@ -182,7 +210,12 @@ impl PathEdit {
     /// Lists the folder being typed in, if it changed.
     fn refresh_completions(&mut self, workers: &mut Workers, home: Option<&Path>) {
         let (dir_part, _) = split_input(&self.text);
-        let dir = (!dir_part.is_empty()).then(|| expand_home(dir_part, home));
+        // A bare name completes against the folder the bar opened in.
+        let dir = if dir_part.is_empty() {
+            Some(self.cwd.clone())
+        } else {
+            Some(places::expand(dir_part, home))
+        };
         if dir == self.dir {
             return;
         }
@@ -196,7 +229,14 @@ impl PathEdit {
         if text.is_empty() {
             return Outcome::Cancel;
         }
+        if let Some(command) = self.would_run() {
+            return Outcome::Run {
+                command: command.to_owned(),
+                dir: self.cwd.clone(),
+            };
+        }
         let (dir_part, name) = split_input(text);
+        let relative = dir_part.is_empty() && !places::looks_like_place(text);
         // A file name typed in full: show its folder with the file selected.
         if !name.is_empty()
             && let Some(file) = self
@@ -205,7 +245,11 @@ impl PathEdit {
                 .find(|e| !e.is_dir() && e.name.eq_ignore_ascii_case(name))
         {
             return Outcome::Navigate {
-                dir: expand_home(dir_part, home),
+                dir: if relative {
+                    self.cwd.clone()
+                } else {
+                    places::expand(dir_part, home)
+                },
                 select: Some(file.name.clone()),
             };
         }
@@ -216,13 +260,23 @@ impl PathEdit {
             trimmed
         };
         Outcome::Navigate {
-            dir: expand_home(path, home),
+            dir: if relative {
+                self.cwd.join(path)
+            } else {
+                places::expand(path, home)
+            },
             select: None,
         }
     }
 
-    fn dropdown(&mut self, ctx: &egui::Context, bar: Rect, matches: &[Entry]) -> Option<String> {
-        if matches.is_empty() {
+    fn dropdown(
+        &mut self,
+        ctx: &egui::Context,
+        bar: Rect,
+        matches: &[Entry],
+        hint: Option<String>,
+    ) -> Option<String> {
+        if matches.is_empty() && hint.is_none() {
             return None;
         }
         let opened_at = *self.opened_at.get_or_insert_with(|| ctx.input(|i| i.time));
@@ -240,6 +294,17 @@ impl PathEdit {
             opened_at,
             |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                if let Some(hint) = &hint {
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                    ui.painter().text(
+                        pos2(rect.left() + 12.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        hint,
+                        theme::mono_font(theme::PATH_FONT_SIZE - 1.0),
+                        theme::ember(),
+                    );
+                }
                 for (i, m) in matches.iter().enumerate() {
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
@@ -286,16 +351,6 @@ pub fn split_input(text: &str) -> (&str, &str) {
     match text.rfind(is_sep) {
         Some(i) => (&text[..=i], &text[i + 1..]),
         None => ("", text),
-    }
-}
-
-/// Expands a leading `~` to the home folder.
-pub fn expand_home(text: &str, home: Option<&Path>) -> PathBuf {
-    match (text.strip_prefix('~'), home) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(is_sep) => {
-            home.join(rest.trim_start_matches(is_sep))
-        }
-        _ => PathBuf::from(text),
     }
 }
 
@@ -359,10 +414,13 @@ mod tests {
     #[test]
     fn expands_home() {
         let home = Path::new("/home/me");
-        assert_eq!(expand_home("~", Some(home)), PathBuf::from("/home/me"));
-        assert_eq!(expand_home("~/src", Some(home)), home.join("src"));
-        assert_eq!(expand_home("~other", Some(home)), PathBuf::from("~other"));
-        assert_eq!(expand_home("~/x", None), PathBuf::from("~/x"));
+        assert_eq!(places::expand("~", Some(home)), PathBuf::from("/home/me"));
+        assert_eq!(places::expand("~/src", Some(home)), home.join("src"));
+        assert_eq!(
+            places::expand("~other", Some(home)),
+            PathBuf::from("~other")
+        );
+        assert_eq!(places::expand("~/x", None), PathBuf::from("~/x"));
     }
 
     #[test]
@@ -417,6 +475,47 @@ mod tests {
         );
         edit.text = "   ".into();
         assert_eq!(edit.navigate(None), Outcome::Cancel);
+    }
+
+    #[test]
+    fn names_in_the_folder_win_over_programs() {
+        let mut edit = PathEdit::new(Path::new("/work"));
+        edit.entries = vec![entry("code", true), entry("notes.txt", false)];
+        edit.text = "code".into();
+        assert_eq!(
+            edit.navigate(None),
+            Outcome::Navigate {
+                dir: PathBuf::from("/work/code"),
+                select: None
+            }
+        );
+        edit.text = "notes.txt".into();
+        assert_eq!(
+            edit.navigate(None),
+            Outcome::Navigate {
+                dir: PathBuf::from("/work"),
+                select: Some("notes.txt".into())
+            }
+        );
+        edit.text = "code .".into();
+        assert_eq!(
+            edit.navigate(None),
+            Outcome::Run {
+                command: "code .".into(),
+                dir: PathBuf::from("/work")
+            }
+        );
+        edit.text = "~/x".into();
+        assert!(matches!(edit.navigate(None), Outcome::Navigate { .. }));
+        edit.run_commands = false;
+        edit.text = "cmd".into();
+        assert_eq!(
+            edit.navigate(None),
+            Outcome::Navigate {
+                dir: PathBuf::from("/work/cmd"),
+                select: None
+            }
+        );
     }
 
     #[test]

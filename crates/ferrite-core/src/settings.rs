@@ -10,6 +10,26 @@ pub struct Settings {
     pub index: IndexSettings,
     #[serde(default)]
     pub cleanup: crate::cleanup::CleanupSettings,
+    #[serde(default)]
+    pub path_bar: PathBarSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PathBarSettings {
+    /// Text that is no place starts a program in the current folder
+    /// (`cmd`, `code .`).
+    #[serde(default = "yes")]
+    pub run_commands: bool,
+}
+
+impl Default for PathBarSettings {
+    fn default() -> Self {
+        Self { run_commands: true }
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -34,7 +54,11 @@ impl Settings {
          # More folder names that hold build output, and more cache folders,\n\
          # for \"Clean up suggestions\". Example: folders = [\"out\"]\n\
          folders = []\n\
-         paths = []\n"
+         paths = []\n\n\
+         [path_bar]\n\
+         # Typing a program (cmd, wt, \"code .\") starts it in the current\n\
+         # folder when the text is no file, folder or place.\n\
+         run_commands = true\n"
     }
 
     /// The roots to index: the configured ones, else `fallback`.
@@ -61,5 +85,9 @@ mod tests {
         assert_eq!(s.roots_or(&home), [PathBuf::from("D:/work")]);
         assert!(Settings::from_toml("").unwrap().index.roots.is_empty());
         assert!(Settings::from_toml("[index]\nroots = 3").is_err());
+        assert!(def.path_bar.run_commands);
+        assert!(Settings::from_toml("").unwrap().path_bar.run_commands);
+        let off = Settings::from_toml("[path_bar]\nrun_commands = false").unwrap();
+        assert!(!off.path_bar.run_commands);
     }
 }

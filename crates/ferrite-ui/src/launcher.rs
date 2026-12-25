@@ -30,6 +30,8 @@ pub struct Launcher {
     rx: Receiver<Outcome>,
     /// Test builds record requests here instead of starting apps.
     pub log: Arc<Mutex<Vec<(Launch, PathBuf)>>>,
+    /// Test builds record path bar commands here.
+    pub commands: Arc<Mutex<Vec<(String, PathBuf)>>>,
 }
 
 impl Launcher {
@@ -57,6 +59,7 @@ impl Launcher {
             tx,
             rx,
             log,
+            commands: Arc::default(),
         }
     }
 
@@ -85,6 +88,31 @@ impl Launcher {
             }
         }
         skipped
+    }
+
+    /// Starts `command` (typed in the path bar) in `dir` on a short-lived
+    /// thread: finding the program reads the disk. Test builds only log it.
+    pub fn run_command(&self, command: String, dir: PathBuf) {
+        if cfg!(test) {
+            self.commands.lock().unwrap().push((command, dir));
+            return;
+        }
+        let (tx, waker) = (self.tx.clone(), self.waker.clone());
+        let job = move || {
+            if let Err(error) = ferrite_core::places::run(&command, &dir) {
+                let _ = tx.send(Outcome::Failed {
+                    path: PathBuf::from(command),
+                    error,
+                });
+                waker();
+            }
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("ferrite-run".into())
+            .spawn(job)
+        {
+            log::warn!("could not start a run thread: {e}");
+        }
     }
 
     pub fn try_recv(&self) -> Option<Outcome> {

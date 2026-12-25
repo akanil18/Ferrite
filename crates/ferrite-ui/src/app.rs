@@ -182,6 +182,8 @@ pub struct FerriteApp {
     /// The folder whose sizes were last asked of the index.
     sizes_for: Option<PathBuf>,
     size_bars: bool,
+    /// The path bar may start programs (config.toml `[path_bar]`).
+    run_commands: bool,
     disk_map_active: bool,
     disk_types: disk_map::Types,
     /// When git status was last refreshed (app time, seconds).
@@ -298,6 +300,7 @@ impl FerriteApp {
             deleted_workspace: None,
             sizes_for: None,
             size_bars: true,
+            run_commands: true,
             disk_map_active: false,
             disk_types: disk_map::Types::default(),
             git_checked_at: 0.0,
@@ -379,6 +382,7 @@ impl FerriteApp {
         };
         let roots = settings.roots_or(&self.fallback_roots);
         self.cleanup_settings = settings.cleanup.clone();
+        self.run_commands = settings.path_bar.run_commands;
         let Some(start) = &self.index_starter else {
             return Vec::new();
         };
@@ -1520,7 +1524,9 @@ impl FerriteApp {
             Action::CommandPalette => self.palette = Some(Picker::new("Type a command…")),
             Action::EditPath => {
                 let start = self.explorer.current.dir.clone().unwrap_or_default();
-                self.path_edit = Some(PathEdit::new(&start));
+                let mut edit = PathEdit::new(&start);
+                edit.run_commands = self.run_commands;
+                self.path_edit = Some(edit);
             }
             Action::HintJump => self.start_hints(),
             Action::SetMark => self.pending = Some(Pending::SetMark),
@@ -2484,6 +2490,10 @@ impl FerriteApp {
             path_edit::Outcome::Navigate { dir, select } => {
                 self.path_edit = None;
                 self.explorer.navigate_to(dir, select);
+            }
+            path_edit::Outcome::Run { command, dir } => {
+                self.path_edit = None;
+                self.launcher.run_command(command, dir);
             }
         }
     }

@@ -55,7 +55,10 @@ Runs on **Windows, Linux and macOS**.
   - NORMAL and VISUAL modes (`v` + `j/k` selects ranges);
   - `m<letter>` sets a mark and `'<letter>` jumps back to it.
 - **Editable path bar** (`Ctrl+L`): type a path with ghost-text completion
-  and a dropdown; `Tab` completes.
+  and a dropdown; `Tab` completes. It also takes `~`, `%APPDATA%`, `$HOME`
+  and `shell:Downloads`, and a program such as `cmd`, `wt` or `code .`
+  starts in the current folder (a file or folder with that name wins; turn
+  it off with `run_commands = false` under `[path_bar]` in `config.toml`).
 
 ### Finding things
 - **Search** (`/`): searches every indexed file as you type, with filter
