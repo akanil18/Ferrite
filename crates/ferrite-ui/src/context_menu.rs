@@ -51,6 +51,7 @@ impl ContextMenu {
             }
             e.extend([
                 a(Action::Tag),
+                a(Action::PinFolder),
                 a(Action::ShowInSystem),
                 a(Action::Properties),
             ]);
@@ -66,6 +67,7 @@ impl ContextMenu {
                 a(Action::Refresh),
                 Entry::Separator,
                 a(Action::ToggleTerminal),
+                a(Action::PinFolder),
                 a(Action::ShowInSystem),
                 a(Action::Properties),
             ]

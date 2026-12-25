@@ -108,6 +108,28 @@ fn shell_folder(text: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<Path
     })
 }
 
+/// The usual folders under `home` for the sidebar: Desktop, Downloads,
+/// Documents, Pictures, Music and Videos (Movies on macOS). Paths only; they
+/// are not checked on disk.
+pub fn special_folders(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    let videos = if cfg!(target_os = "macos") {
+        "Movies"
+    } else {
+        "Videos"
+    };
+    [
+        ("Desktop", "Desktop"),
+        ("Downloads", "Downloads"),
+        ("Documents", "Documents"),
+        ("Pictures", "Pictures"),
+        ("Music", "Music"),
+        ("Videos", videos),
+    ]
+    .into_iter()
+    .map(|(title, dir)| (title, home.join(dir)))
+    .collect()
+}
+
 /// Whether `text` names a place rather than a program: it has a separator,
 /// a drive, `~`, a variable or `shell:`.
 pub fn looks_like_place(text: &str) -> bool {
@@ -214,6 +236,15 @@ pub fn run(command: &str, dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn special_folders_sit_under_home() {
+        let home = Path::new("/home/me");
+        let folders = special_folders(home);
+        assert_eq!(folders.len(), 6);
+        assert_eq!(folders[1], ("Downloads", home.join("Downloads")));
+        assert!(folders.iter().all(|(_, p)| p.starts_with(home)));
+    }
 
     fn vars(name: &str) -> Option<String> {
         match name {

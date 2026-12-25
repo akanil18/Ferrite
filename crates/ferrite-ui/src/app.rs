@@ -35,6 +35,7 @@ use crate::prompt::{self, Prompt};
 use crate::properties_view::{self, PropertiesView};
 use crate::rename_view::{self, RenameSession};
 use crate::search_view::{self, IndexStatus, SearchView};
+use crate::sidebar::{self, Sidebar};
 use crate::sys_clip::{ClipEvent, PasteTarget, SysClip};
 use crate::terminal::Terminal;
 use crate::theme;
@@ -136,6 +137,11 @@ pub struct FerriteApp {
     next_pane: PaneId,
     /// Each pane's drop zones from the last frame (drag between panes).
     zones: Vec<(PaneId, Vec<DropZone>)>,
+    /// The navigation sidebar and its drop targets from the last frame.
+    sidebar: Sidebar,
+    sidebar_zones: Vec<DropZone>,
+    /// Desktop, Downloads and friends under home, for the sidebar.
+    special_folders: Vec<(&'static str, PathBuf)>,
     /// App-level jobs: file operations, path completion, saving state.
     workers: Workers,
     terminal: Option<Terminal>,
@@ -277,6 +283,12 @@ impl FerriteApp {
             active_tab: 0,
             next_pane: 1,
             zones: Vec::new(),
+            sidebar: Sidebar::default(),
+            sidebar_zones: Vec::new(),
+            special_folders: home
+                .as_deref()
+                .map(ferrite_core::places::special_folders)
+                .unwrap_or_default(),
             terminal: None,
             terminal_open: false,
             skip_visit: false,
@@ -806,9 +818,10 @@ impl FerriteApp {
         }
         self.path_bar(ui, layout.path_bar);
 
-        let (panes_rect, terminal_rect) = self.split_body(layout.body);
-        let mut body = ui.new_child(UiBuilder::new().max_rect(layout.body));
-        body.set_clip_rect(layout.body);
+        let main = self.sidebar_ui(ui, layout.body);
+        let (panes_rect, terminal_rect) = self.split_body(main);
+        let mut body = ui.new_child(UiBuilder::new().max_rect(main));
+        body.set_clip_rect(main);
         if let (true, Some(timeline)) = (self.timeline_active, &mut self.timeline) {
             if let Some(path) = timeline.ui(&mut body, panes_rect, self.home.as_deref()) {
                 self.timeline_active = false;
@@ -1566,6 +1579,15 @@ impl FerriteApp {
                 "Showing detail columns",
                 "Hiding detail columns",
             ),
+            Action::ToggleSidebar => {
+                self.ui_state.sidebar = !self.ui_state.sidebar;
+                self.ui_state_dirty = true;
+            }
+            Action::PinFolder => {
+                if let Some(dir) = self.pin_target() {
+                    self.toggle_pin(dir);
+                }
+            }
             Action::Back => {
                 self.explorer.go_back();
             }
@@ -2622,6 +2644,62 @@ impl FerriteApp {
     // -- Tabs and panes ------------------------------------------------------
 
     /// The panes' area and, when the terminal is open, the terminal's.
+    /// Draws the sidebar at the left of `body` when it is on and there is
+    /// room, and returns the rest of the body.
+    fn sidebar_ui(&mut self, ui: &mut Ui, body: Rect) -> Rect {
+        let width = theme::SIDEBAR_WIDTH;
+        if !self.ui_state.sidebar || body.width() < width + 2.0 * theme::MIN_COLUMN_WIDTH {
+            self.sidebar_zones.clear();
+            return body;
+        }
+        let side = Rect::from_min_size(body.min, vec2(width, body.height()));
+        let places = sidebar::Places {
+            pinned: &self.ui_state.pinned,
+            special: &self.special_folders,
+            home: self.home.as_deref(),
+            current: self.explorer.current.dir.as_deref(),
+            bin: Action::RecycleBin.available(),
+        };
+        let mut child = ui.new_child(UiBuilder::new().max_rect(side));
+        child.set_clip_rect(side);
+        let (outcome, zones) = self.sidebar.show(&mut child, side, &places);
+        self.sidebar_zones = zones;
+        match outcome {
+            sidebar::Outcome::None => {}
+            sidebar::Outcome::Open(dir) => {
+                self.timeline_active = false;
+                self.explorer.navigate_to(dir, None);
+            }
+            sidebar::Outcome::Unpin(dir) => self.toggle_pin(dir),
+            sidebar::Outcome::RecycleBin => self.dispatch(Action::RecycleBin),
+        }
+        body.with_min_x(side.right())
+    }
+
+    /// Pins `dir` to the sidebar or unpins it.
+    fn toggle_pin(&mut self, dir: PathBuf) {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string());
+        let pinned = self.ui_state.toggle_pin(&dir);
+        self.ui_state_dirty = true;
+        self.toasts.info(if pinned {
+            format!("Pinned {name} to the sidebar")
+        } else {
+            format!("Unpinned {name}")
+        });
+    }
+
+    /// The folder Pin acts on: the selected folder, else the current one.
+    fn pin_target(&self) -> Option<PathBuf> {
+        let current = &self.explorer.current;
+        match current.selected_entry() {
+            Some(entry) if entry.is_dir() => current.selected_path(),
+            _ => current.dir.clone(),
+        }
+    }
+
     fn split_body(&self, body: Rect) -> (Rect, Option<Rect>) {
         if !self.terminal_open || self.terminal.is_none() {
             return (body, None);
@@ -2698,6 +2776,7 @@ impl FerriteApp {
                 .iter()
                 .filter(|(pane, _)| *pane != id)
                 .flat_map(|(_, z)| z.iter().cloned())
+                .chain(self.sidebar_zones.iter().cloned())
                 .collect();
             let ex = if id == focus {
                 &mut self.explorer
@@ -5330,6 +5409,34 @@ mod tests {
         } else {
             assert!(app.properties.is_some(), "Folder properties");
         }
+    }
+
+    #[test]
+    fn the_sidebar_pins_folders_and_takes_drops() {
+        let tmp = tree();
+        let mut app = app_at(tmp.path());
+        app.settle();
+        let target = app.pin_target().expect("a folder to pin");
+        app.dispatch(Action::PinFolder);
+        assert_eq!(app.ui_state.pinned, std::slice::from_ref(&target));
+        app.dispatch(Action::ToggleSidebar);
+        assert!(app.ui_state.sidebar);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        assert!(app.sidebar_zones.iter().any(|z| z.dir == target && z.row));
+        app.dispatch(Action::PinFolder);
+        assert!(app.ui_state.pinned.is_empty());
+        app.dispatch(Action::ToggleSidebar);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+        assert!(app.sidebar_zones.is_empty());
     }
 
     #[test]

@@ -27,6 +27,10 @@ pub struct UiState {
     pub hide_extensions: bool,
     /// Size, %, items and modified columns in the current folder.
     pub details: bool,
+    /// The navigation sidebar (Ctrl+B) is shown.
+    pub sidebar: bool,
+    /// Folders pinned to the sidebar, in the user's order.
+    pub pinned: Vec<PathBuf>,
     /// Marks (`m<letter>`), by letter.
     pub marks: BTreeMap<String, PathBuf>,
 }
@@ -40,6 +44,8 @@ impl Default for UiState {
             show_system: false,
             hide_extensions: false,
             details: false,
+            sidebar: false,
+            pinned: Vec::new(),
             marks: BTreeMap::new(),
         }
     }
@@ -57,6 +63,21 @@ impl UiState {
 }
 
 impl UiState {
+    /// Pins `dir` to the sidebar, or unpins it when it is pinned already.
+    /// Returns true when it is pinned now.
+    pub fn toggle_pin(&mut self, dir: &std::path::Path) -> bool {
+        match self.pinned.iter().position(|p| p == dir) {
+            Some(i) => {
+                self.pinned.remove(i);
+                false
+            }
+            None => {
+                self.pinned.push(dir.to_path_buf());
+                true
+            }
+        }
+    }
+
     pub fn from_toml(text: &str) -> Result<Self, String> {
         toml::from_str(text).map_err(|e| e.to_string())
     }
@@ -95,11 +116,23 @@ mod tests {
             show_system: false,
             hide_extensions: true,
             details: true,
+            sidebar: true,
+            pinned: vec![PathBuf::from("/home/me/work")],
             marks: [("a".to_owned(), PathBuf::from("/home/me/notes.md"))].into(),
         };
         assert_eq!(UiState::from_toml(&state.to_toml()).unwrap(), state);
         assert_eq!(UiState::from_toml("").unwrap(), UiState::default());
         assert!(UiState::from_toml("columns = \"wide\"").is_err());
+    }
+
+    #[test]
+    fn pins_toggle_and_keep_their_order() {
+        let mut state = UiState::default();
+        assert!(state.toggle_pin(std::path::Path::new("/a")));
+        assert!(state.toggle_pin(std::path::Path::new("/b")));
+        assert!(!state.toggle_pin(std::path::Path::new("/a")));
+        assert!(state.toggle_pin(std::path::Path::new("/a")));
+        assert_eq!(state.pinned, [PathBuf::from("/b"), PathBuf::from("/a")]);
     }
 
     #[test]

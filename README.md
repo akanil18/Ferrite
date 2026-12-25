@@ -209,6 +209,8 @@ command palette:
 | `Shift+M` | Disk map (palette: "Disk map: what grew since last time" compares with a daily snapshot) |
 | `Shift+S` | Toggle size bars |
 | `Ctrl+D` | Toggle detail columns (size, % of parent, items, modified; they drop out as the column narrows) |
+| `Ctrl+B` | Toggle the sidebar: pinned folders, Home and its usual folders, drives with usage bars, Recycle Bin. Drop rows on an entry to move or copy there |
+| `Ctrl+Shift+B` | Pin or unpin the selected folder (or the current one) in the sidebar; right-click a pin to unpin it |
 | `Shift+L` | Largest files under this folder |
 | `Shift+U` | Duplicate files under this folder (`Shift+K` keeps the selected copy and trashes the others) |
 | `Shift+V` | Drives with free and used space (`Enter` opens, `A` disk map) |
