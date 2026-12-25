@@ -203,7 +203,7 @@ command palette:
 | Key | Action |
 |---|---|
 | `Ctrl+T` | Toggle terminal (focus it if it's open but unfocused) |
-| `Shift+M` | Disk map |
+| `Shift+M` | Disk map (palette: "Disk map: what grew since last time" compares with a daily snapshot) |
 | `Shift+S` | Toggle size bars |
 | `Shift+L` | Largest files under this folder |
 | `Shift+U` | Duplicate files under this folder (`Shift+K` keeps the selected copy and trashes the others) |

@@ -168,6 +168,9 @@ pub struct FerriteApp {
     renaming_workspace: Option<usize>,
     /// `prompt` holds the largest-files filter.
     filtering_largest: bool,
+    /// Folder size snapshots, for the disk map's Changes view.
+    space_history: ferrite_core::space_history::SpaceHistory,
+    space_history_file: Option<PathBuf>,
     /// Extra cleanup rules from `config.toml`.
     cleanup_settings: ferrite_core::cleanup::CleanupSettings,
     /// What "Extract to…" extracts, while `prompt` asks where.
@@ -278,6 +281,8 @@ impl FerriteApp {
             drives: None,
             extract_to: None,
             cleanup_settings: Default::default(),
+            space_history: Default::default(),
+            space_history_file: None,
             confirm: None,
             empty_bin_when_loaded: false,
             preset_picker: None,
@@ -501,6 +506,16 @@ impl FerriteApp {
                 }
             }
         });
+    }
+
+    /// Uses folder size snapshots saved earlier, saving new ones to `file`.
+    pub fn set_space_history(
+        &mut self,
+        history: ferrite_core::space_history::SpaceHistory,
+        file: Option<PathBuf>,
+    ) {
+        self.space_history = history;
+        self.space_history_file = file;
     }
 
     pub fn set_frecency(&mut self, frecency: Frecency, file: Option<PathBuf>) {
@@ -783,7 +798,18 @@ impl FerriteApp {
         } else if self.disk_map_active {
             let index_on = self.index.is_some();
             let types = &mut self.disk_types;
-            match disk_map::show(&mut body, panes_rect, &self.explorer, index_on, types) {
+            let now = now_secs();
+            let baseline = disk_map::Baseline {
+                snapshot: self
+                    .explorer
+                    .current
+                    .dir
+                    .as_deref()
+                    .and_then(|d| self.space_history.baseline(d, now)),
+                now,
+            };
+            let ex = &self.explorer;
+            match disk_map::show(&mut body, panes_rect, ex, index_on, types, &baseline) {
                 disk_map::Outcome::None => {}
                 disk_map::Outcome::Open(dir) => self.explorer.navigate_to(dir, None),
                 disk_map::Outcome::Reveal(path) => {
@@ -1047,6 +1073,19 @@ impl FerriteApp {
                     }
                 }
                 Response::Sizes { sizes, .. } => {
+                    // Snapshot complete sizes shown in the disk map (at
+                    // most daily per folder), saved on a worker.
+                    if self.disk_map_active
+                        && sizes.complete
+                        && self.explorer.current.dir.as_ref() == Some(&sizes.dir)
+                        && self
+                            .space_history
+                            .record(&sizes.dir, &sizes.children, now_secs())
+                        && let Some(path) = self.space_history_file.clone()
+                    {
+                        let bytes = self.space_history.to_toml().into_bytes();
+                        drop(self.workers.submit(Command::WriteFile { path, bytes }));
+                    }
                     let sizes = Arc::new(sizes);
                     for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
                         if ex.current.dir.as_ref() == Some(&sizes.dir) {
@@ -1645,6 +1684,13 @@ impl FerriteApp {
             }
             Action::DiskMap => {
                 self.disk_map_active = !self.disk_map_active;
+                self.timeline_active = false;
+            }
+            Action::DiskChanges => {
+                let on = !(self.disk_map_active && self.disk_types.changes);
+                self.disk_types.changes = on;
+                self.disk_types.highlight = None;
+                self.disk_map_active = true;
                 self.timeline_active = false;
             }
             other => self.explorer.perform(other),
@@ -5109,6 +5155,44 @@ mod tests {
         app.dispatch(Action::Cancel);
         assert!(!app.disk_map_active);
         frames(&mut app, 1);
+    }
+
+    #[test]
+    fn disk_map_snapshots_sizes_and_shows_changes() {
+        let (tmp, mut app) = indexed_app();
+        let file = tmp.path().join("space_history.toml");
+        app.set_space_history(Default::default(), Some(file.clone()));
+        app.dispatch(Action::DiskMap);
+        fs::write(tmp.path().join("beta/blob.bin"), [0u8; 2000]).unwrap();
+        pump_until(&mut app, |a| {
+            a.explorer
+                .current_sizes()
+                .is_some_and(|s| s.complete && s.get("beta") == Some(2000))
+        });
+        pump_until(&mut app, |_| file.exists());
+        let saved = ferrite_core::space_history::SpaceHistory::from_toml(
+            &fs::read_to_string(&file).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.folder.len(), 1);
+        assert_eq!(saved.folder[0].snapshots[0].sizes.get("alpha"), Some(&3));
+        assert_eq!(saved, app.space_history, "one snapshot a day");
+
+        // Pretend the snapshot is from two days ago, when beta was smaller.
+        let dir = app.explorer.current.dir.clone().unwrap();
+        let snap = &mut app.space_history.folder[0].snapshots[0];
+        snap.time -= 2 * 86_400;
+        snap.sizes.insert("beta".into(), 500);
+        let base = app.space_history.baseline(&dir, now_secs()).unwrap();
+        let now = &app.explorer.current_sizes().unwrap().children;
+        let changes = ferrite_core::space_history::changes(base, now);
+        assert_eq!(changes[0].name, "beta");
+        assert_eq!(disk_map::signed_size(changes[0].delta()), "+1.5 KB");
+        app.dispatch(Action::DiskChanges);
+        assert!(app.disk_types.changes && app.disk_map_active);
+        frames(&mut app, 2);
+        app.dispatch(Action::DiskChanges);
+        assert!(!app.disk_types.changes);
     }
 
     #[test]

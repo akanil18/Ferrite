@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Rect, Sense, Stroke, Ui, pos2, vec2};
 use ferrite_core::format::{format_count, format_size};
+use ferrite_core::space_history::Snapshot;
 use ferrite_core::treemap::squarify;
 use ferrite_index::service::IndexHandle;
 use ferrite_index::sizes::{self, TypeTotal};
@@ -41,6 +42,8 @@ pub struct Types {
     waiting: Option<u64>,
     /// The index changed since `totals` were computed.
     pub stale: bool,
+    /// Show what grew or shrank since the last snapshot instead of types.
+    pub changes: bool,
 }
 
 impl Types {
@@ -161,7 +164,21 @@ pub fn blocks(ex: &Explorer) -> Option<Vec<Block>> {
 /// Draws the map into `rect`. `index_on` says sizes can come at all.
 /// Blocks show as soon as the index's totals arrive; folders still being
 /// measured fill in as they finish.
-pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool, types: &mut Types) -> Outcome {
+/// What the map compares with in its Changes mode: a snapshot of the same
+/// folder, and now (both Unix seconds).
+pub struct Baseline<'a> {
+    pub snapshot: Option<&'a Snapshot>,
+    pub now: i64,
+}
+
+pub fn show(
+    ui: &mut Ui,
+    rect: Rect,
+    ex: &Explorer,
+    index_on: bool,
+    types: &mut Types,
+    baseline: &Baseline,
+) -> Outcome {
     let sizes = ex.current_sizes();
     let measuring = sizes.map_or(index_on, |s| !s.complete);
     let pending = sizes.map_or(0, |s| s.measuring.len());
@@ -206,7 +223,7 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool, types: &mut 
     let colors = if area.width() > PANEL * 2.5 {
         let panel = Rect::from_min_max(pos2(area.right() - PANEL, area.top()), area.max);
         area.max.x = panel.left() - PAD;
-        type_panel(ui, panel, types)
+        type_panel(ui, panel, types, ex, baseline)
     } else {
         Vec::new()
     };
@@ -241,7 +258,12 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool, types: &mut 
         }
         let share = block.size as f32 / total.max(1) as f32;
         let response = ui.interact(cell, ui.id().with(("disk_block", i)), Sense::click());
+        let base = baseline.snapshot.filter(|_| types.changes);
         let fill = match &types.highlight {
+            None if base.is_some() && block.rest == 0 => {
+                let before = base.and_then(|b| b.sizes.get(&block.name)).copied();
+                change_fill(before, block.size, share)
+            }
             None => theme::disk_block(share),
             Some(key) if !block.is_dir && block.rest == 0 && &types.key_of(&block.name) == key => {
                 let color = colors
@@ -277,17 +299,147 @@ pub fn show(ui: &mut Ui, rect: Rect, ex: &Explorer, index_on: bool, types: &mut 
     outcome
 }
 
+/// A block's color in Changes mode: peach when it grew (stronger for more
+/// growth), teal when it shrank, dim when unchanged.
+fn change_fill(before: Option<u64>, now: u64, share: f32) -> egui::Color32 {
+    let before = before.unwrap_or(0);
+    if now == before {
+        return theme::disk_block(share).gamma_multiply(0.3);
+    }
+    let rel = (now.abs_diff(before) as f32 / now.max(before).max(1) as f32).clamp(0.0, 1.0);
+    let alpha = 0.35 + 0.5 * rel.sqrt();
+    if now > before {
+        theme::with_opacity(theme::peach(), alpha)
+    } else {
+        theme::with_opacity(theme::teal(), alpha)
+    }
+}
+
+/// "+12.4 MB" / "−3.0 KB".
+pub fn signed_size(delta: i128) -> String {
+    let size = format_size(delta.unsigned_abs().min(u128::from(u64::MAX)) as u64);
+    if delta >= 0 {
+        format!("+{size}")
+    } else {
+        format!("\u{2212}{size}")
+    }
+}
+
+/// "today", "yesterday", "5 days ago".
+fn ago(secs: i64) -> String {
+    match secs / 86_400 {
+        0 => "earlier today".to_owned(),
+        1 => "yesterday".to_owned(),
+        n => format!("{n} days ago"),
+    }
+}
+
+/// The Changes list: what grew or shrank since the snapshot.
+fn changes_panel(ui: &mut Ui, list_top: f32, panel: Rect, ex: &Explorer, baseline: &Baseline) {
+    let painter = ui.painter().clone();
+    let small = theme::mono_font(theme::BADGE_FONT_SIZE + 0.5);
+    let (Some(base), Some(sizes)) = (baseline.snapshot, ex.current_sizes()) else {
+        let text = "No earlier snapshot of this folder yet. Ferrite saves one a day for folders you open here; come back later to see what grew.";
+        let galley = painter.layout(
+            text.to_owned(),
+            theme::ui_font(theme::STATUS_FONT_SIZE),
+            theme::text_dim(),
+            panel.width() - 24.0,
+        );
+        painter.galley(
+            pos2(panel.left() + 12.0, list_top + 6.0),
+            galley,
+            theme::text_dim(),
+        );
+        return;
+    };
+    let changes = ferrite_core::space_history::changes(base, &sizes.children);
+    let net: i128 = changes.iter().map(|c| c.delta()).sum();
+    painter.text(
+        pos2(panel.left() + 12.0, list_top + 4.0),
+        egui::Align2::LEFT_TOP,
+        format!(
+            "{} since {}",
+            signed_size(net),
+            ago(baseline.now - base.time)
+        ),
+        theme::ui_bold_font(theme::STATUS_FONT_SIZE),
+        if net >= 0 {
+            theme::peach()
+        } else {
+            theme::teal()
+        },
+    );
+    let top = list_top + 30.0;
+    if changes.is_empty() {
+        painter.text(
+            pos2(panel.left() + 12.0, top + 4.0),
+            egui::Align2::LEFT_TOP,
+            "Nothing changed size",
+            theme::ui_font(theme::STATUS_FONT_SIZE),
+            theme::text_dim(),
+        );
+        return;
+    }
+    let fit = ((panel.bottom() - top - 8.0) / TYPE_ROW).floor().max(0.0) as usize;
+    for (i, c) in changes.iter().take(fit.min(MAX_TYPES)).enumerate() {
+        let row = Rect::from_min_size(
+            pos2(panel.left() + 6.0, top + i as f32 * TYPE_ROW),
+            vec2(panel.width() - 12.0, TYPE_ROW),
+        );
+        let color = if c.delta() > 0 {
+            theme::peach()
+        } else {
+            theme::teal()
+        };
+        let note = match (c.before, c.after) {
+            (None, _) => " (new)",
+            (_, None) => " (gone)",
+            _ => "",
+        };
+        let label = single_line(
+            format!("{}{note}", c.name),
+            theme::ui_font(theme::STATUS_FONT_SIZE),
+            theme::text(),
+            150.0,
+        );
+        let galley = painter.layout_job(label);
+        painter.galley(
+            pos2(row.left() + 8.0, row.center().y - galley.size().y / 2.0),
+            galley,
+            theme::text(),
+        );
+        painter.text(
+            pos2(row.right() - 8.0, row.center().y),
+            egui::Align2::RIGHT_CENTER,
+            signed_size(c.delta()),
+            small.clone(),
+            color,
+        );
+    }
+}
+
 /// The per-type list: a grouping switch, then one row per type with its
 /// color, size, share and file count. Clicking a row toggles its
 /// highlight. Returns each listed key with its color.
-fn type_panel(ui: &mut Ui, panel: Rect, types: &mut Types) -> Vec<(String, egui::Color32)> {
+fn type_panel(
+    ui: &mut Ui,
+    panel: Rect,
+    types: &mut Types,
+    ex: &Explorer,
+    baseline: &Baseline,
+) -> Vec<(String, egui::Color32)> {
     let painter = ui.painter().clone();
     painter.rect_filled(panel, 10, theme::panel());
     let small = theme::mono_font(theme::BADGE_FONT_SIZE + 0.5);
     let mut x = panel.left() + 12.0;
     let top = panel.top() + 10.0;
-    for (label, category) in [("By extension", false), ("By category", true)] {
-        let on = types.by_category == category;
+    for (label, category, changes) in [
+        ("By extension", false, false),
+        ("By category", true, false),
+        ("Changes", false, true),
+    ] {
+        let on = types.changes == changes && (changes || types.by_category == category);
         let galley = painter.layout_no_wrap(
             label.to_owned(),
             small.clone(),
@@ -302,12 +454,19 @@ fn type_panel(ui: &mut Ui, panel: Rect, types: &mut Types) -> Vec<(String, egui:
             painter.rect_filled(chip, 8, theme::with_opacity(theme::ember(), 0.18));
         }
         painter.galley(chip.min + vec2(8.0, 4.0), galley, theme::text());
-        let id = ui.id().with(("type_group", category));
+        let id = ui.id().with(("type_group", category, changes));
         if ui.interact(chip, id, Sense::click()).clicked() && !on {
-            types.by_category = category;
+            types.changes = changes;
+            if !changes {
+                types.by_category = category;
+            }
             types.highlight = None;
         }
         x = chip.right() + 6.0;
+    }
+    if types.changes {
+        changes_panel(ui, top + 34.0, panel, ex, baseline);
+        return Vec::new();
     }
     let rows = types.rows();
     let list_top = top + 34.0;

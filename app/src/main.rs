@@ -70,6 +70,11 @@ fn main() -> eframe::Result {
                     });
                 }
             }
+            let (history, file) = load_state(
+                "space_history.toml",
+                ferrite_core::space_history::SpaceHistory::from_toml,
+            );
+            app.set_space_history(history, file);
             let (frecency, file) = load_state("frecency.toml", Frecency::from_toml);
             app.set_frecency(frecency, file);
             let (tags, file) = load_state("tags.toml", Tags::from_toml);
