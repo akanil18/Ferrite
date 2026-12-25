@@ -169,6 +169,8 @@ pub struct FerriteApp {
         Option<crossbeam_channel::Receiver<Result<ferrite_core::shell_menu::Picked, String>>>,
     /// A yes/no question about Recycle Bin items to delete for good.
     confirm: Option<(Confirm, Vec<ferrite_core::bin::Item>)>,
+    /// Retry as administrator, and who holds files in use.
+    elevate: crate::elevate_view::ElevateFlow,
     /// Ask to empty the Recycle Bin once its listing arrives.
     empty_bin_when_loaded: bool,
     /// The copy/move clash dialog, while `file_ops` has a conflict.
@@ -315,6 +317,7 @@ impl FerriteApp {
             space_history: Default::default(),
             space_history_file: None,
             confirm: None,
+            elevate: Default::default(),
             empty_bin_when_loaded: false,
             preset_picker: None,
             compare_panes: false,
@@ -896,6 +899,7 @@ impl FerriteApp {
         self.properties_ui(&ctx, ui.max_rect());
         self.context_menu_ui(&ctx, ui.max_rect());
         self.confirm_ui(&ctx, ui.max_rect());
+        self.elevate.ui(&ctx, ui.max_rect(), self.workers.waker());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
         self.update_compare(ctx.input(|i| i.time));
@@ -956,6 +960,35 @@ impl FerriteApp {
         self.pump_clipboard();
         self.pump_bin();
         self.pump_drives();
+        self.pump_elevate();
+    }
+
+    /// Results of running a batch as administrator.
+    fn pump_elevate(&mut self) {
+        match self.elevate.pump() {
+            Some(crate::elevate_view::Event::Done {
+                ops,
+                result: Ok(()),
+            }) => {
+                let label = ferrite_core::ops::describe_batch(&ops);
+                self.file_ops.log.record(ferrite_core::undo::Batch {
+                    label: label.clone(),
+                    ops: ops.clone(),
+                });
+                let done = Finished {
+                    message: Ok(format!("{label} (as administrator)")),
+                    select: None,
+                    done: ops,
+                    failed: Vec::new(),
+                };
+                self.finished(done, true);
+            }
+            Some(crate::elevate_view::Event::Done { result: Err(e), .. }) => {
+                self.toasts.error(format!("As administrator: {e}"));
+            }
+            Some(crate::elevate_view::Event::Holders(text)) => self.toasts.error(text),
+            None => {}
+        }
     }
 
     /// Lets go of drives Windows wants to remove, and reports ejects.
@@ -1259,6 +1292,8 @@ impl FerriteApp {
             Ok(text) => self.toasts.info(text),
             Err(text) => {
                 self.rename_created = None;
+                self.elevate
+                    .failed(&text, done.failed, self.workers.waker());
                 self.toasts.error(text);
             }
         }
@@ -1289,6 +1324,7 @@ impl FerriteApp {
             || self.properties.is_some()
             || self.context_menu.is_some()
             || self.confirm.is_some()
+            || self.elevate.is_open()
         {
             return; // they read their own keys while drawing
         }

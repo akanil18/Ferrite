@@ -87,6 +87,9 @@ pub struct Finished {
     /// The operations that ran (for an undo, the inverse ones), so state
     /// keyed by path (tags) can follow moves.
     pub done: Vec<Op>,
+    /// The batch that failed (and was rolled back), so it can be retried
+    /// as administrator.
+    pub failed: Vec<Op>,
 }
 
 #[derive(Default)]
@@ -247,6 +250,7 @@ impl FileOps {
                         select: landing_name(&batch.undo_ops()),
                         message: Ok(undo_message(&batch)),
                         done: batch.undo_ops(),
+                        failed: Vec::new(),
                     },
                     Err(e) => error(format!("Undo failed: {e}")),
                 }
@@ -258,6 +262,7 @@ impl FileOps {
                         select: landing_name(&batch.ops),
                         message: Ok(redo_message(&batch)),
                         done: batch.ops.clone(),
+                        failed: Vec::new(),
                     },
                     Err(e) => error(format!("Redo failed: {e}")),
                 }
@@ -289,9 +294,13 @@ impl FileOps {
                     message: Ok(label),
                     select,
                     done: ops,
+                    failed: Vec::new(),
                 }
             }
-            Err(e) => error(e),
+            Err(e) => Finished {
+                failed: ops,
+                ..error(e)
+            },
         }
     }
 }
@@ -301,6 +310,7 @@ fn info(text: &str) -> Finished {
         message: Ok(text.to_owned()),
         select: None,
         done: Vec::new(),
+        failed: Vec::new(),
     }
 }
 
@@ -309,6 +319,7 @@ fn error(text: String) -> Finished {
         message: Err(text),
         select: None,
         done: Vec::new(),
+        failed: Vec::new(),
     }
 }
 

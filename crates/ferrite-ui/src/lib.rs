@@ -9,6 +9,7 @@ pub mod conflict_view;
 pub mod context_menu;
 pub mod disk_map;
 pub mod drives_view;
+pub mod elevate_view;
 pub mod explorer;
 pub mod file_ops;
 pub mod finder;

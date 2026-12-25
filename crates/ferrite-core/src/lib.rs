@@ -12,6 +12,7 @@ pub mod csv;
 pub mod dir_watch;
 pub mod drives;
 pub mod eject;
+pub mod elevate;
 pub mod entry;
 pub mod format;
 pub mod frecency;

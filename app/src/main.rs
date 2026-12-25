@@ -22,6 +22,11 @@ use ferrite_ui::keymap::Keymap;
 use ferrite_ui::theme;
 
 fn main() -> eframe::Result {
+    // The elevated helper (Retry as administrator) runs one batch and exits.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = ferrite_core::elevate::helper_main(&args) {
+        std::process::exit(code);
+    }
     let logs = logs_dir();
     if let Some(dir) = &logs {
         ferrite_core::logging::init(dir, ferrite_core::logging::level_from_env());
