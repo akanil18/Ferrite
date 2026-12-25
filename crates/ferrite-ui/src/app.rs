@@ -1622,7 +1622,19 @@ impl FerriteApp {
             Action::Compress => self.compress(),
             Action::ExtractHere => self.extract_here(),
             Action::ExtractTo => self.ask_extract_to(),
-            Action::Refresh => self.explorer.refresh(None),
+            Action::Refresh => {
+                // Ask a server that did not answer again, not from memory.
+                if let Some(server) = self
+                    .explorer
+                    .current
+                    .dir
+                    .as_deref()
+                    .and_then(ferrite_core::netprobe::server_of)
+                {
+                    ferrite_core::netprobe::forget(&server);
+                }
+                self.explorer.refresh(None);
+            }
             Action::Search => {
                 if self.index.is_some() {
                     let mut search = SearchView::default();

@@ -1,8 +1,9 @@
 //! Bridge between the UI thread and background jobs.
 //!
 //! The UI sends a [`Command`] and gets a [`JobHandle`] back; the job runs on
-//! its own thread and reports through [`Event`]s, waking the UI as it goes.
-//! Dropping the handle cancels the job.
+//! a bounded lane of threads (file operations get their own thread) and
+//! reports through [`Event`]s, waking the UI as it goes. Dropping the handle
+//! cancels the job; one still waiting in its lane never runs.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +18,32 @@ use ferrite_plugins::Previewer;
 use ferrite_preview::Preview;
 
 pub type JobId = u64;
+
+use ferrite_core::lanes::Lane;
+use std::sync::LazyLock;
+
+/// Listings (also path completion): a few at once, newest first.
+static LISTING: LazyLock<Lane> = LazyLock::new(|| Lane::new("list", 4, 16, Duration::from_secs(2)));
+static PREVIEWS: LazyLock<Lane> =
+    LazyLock::new(|| Lane::new("preview", 2, 8, Duration::from_secs(3)));
+static GIT: LazyLock<Lane> = LazyLock::new(|| Lane::new("git", 1, 4, Duration::from_secs(5)));
+
+/// The lane a command runs in; `None` for its own thread.
+fn lane_of(command: &Command) -> Option<&'static Lane> {
+    match command {
+        Command::ListDir { .. } => Some(&LISTING),
+        Command::Preview(_) => Some(&PREVIEWS),
+        Command::GitStatus(_) => Some(&GIT),
+        _ => None,
+    }
+}
+
+/// Why `path` can't be read now: its server did not answer a quick probe.
+fn unreachable(path: &std::path::Path) -> Option<String> {
+    let server = ferrite_core::netprobe::server_of(path)?;
+    (!ferrite_core::netprobe::reachable(&server))
+        .then(|| format!("The server {server} did not answer. Press F5 to try again in a moment."))
+}
 
 /// Work the UI asks for.
 #[derive(Clone, Debug)]
@@ -246,6 +273,10 @@ impl Workers {
             trash: Arc::clone(&self.trash),
             plugins: self.plugins.clone(),
         };
+        if let Some(lane) = lane_of(&command) {
+            lane.submit(token.clone(), move || ctx.run(command));
+            return JobHandle::new(job, token);
+        }
         let spawned = std::thread::Builder::new()
             .name(format!("ferrite-job-{job}"))
             .spawn(move || ctx.run(command));
@@ -294,6 +325,24 @@ impl JobContext {
 
     fn run_command(&self, command: Command) {
         match command {
+            Command::ListDir { dir, .. } if let Some(why) = unreachable(&dir) => {
+                self.send(Event::Listing {
+                    job: self.job,
+                    msg: ListingMsg::Failed(why),
+                });
+            }
+            Command::Preview(path) if let Some(why) = unreachable(&path) => {
+                self.send(Event::Preview {
+                    job: self.job,
+                    preview: Preview::Failed(why),
+                });
+            }
+            Command::GitStatus(dir) if unreachable(&dir).is_some() => {
+                self.send(Event::Git {
+                    job: self.job,
+                    status: None,
+                });
+            }
             Command::ListDir { dir, options, keep } => {
                 listing::list_dir_opts(&dir, options, keep.as_deref(), &self.token, |msg| {
                     self.send(Event::Listing { job: self.job, msg });
