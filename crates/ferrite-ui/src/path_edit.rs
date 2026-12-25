@@ -12,7 +12,7 @@ use ferrite_core::listing::ListingMsg;
 
 use crate::workers::{Event, Workers};
 use crate::{popup, theme};
-use ferrite_core::places;
+use ferrite_core::{places, remote};
 
 const MAX_MATCHES: usize = 8;
 
@@ -52,9 +52,9 @@ pub struct PathEdit {
 impl PathEdit {
     /// Starts editing with `start` and a trailing separator.
     pub fn new(start: &Path) -> Self {
-        let mut text = start.display().to_string();
+        let mut text = remote::display(start);
         if !text.ends_with(['/', '\\']) {
-            text.push(MAIN_SEPARATOR);
+            text.push(separator(&text));
         }
         Self {
             text,
@@ -66,6 +66,14 @@ impl PathEdit {
             opened_at: None,
             cwd: start.to_path_buf(),
             run_commands: true,
+        }
+    }
+
+    /// Starts editing with `text` as typed so far.
+    pub fn with_text(start: &Path, text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            ..Self::new(start)
         }
     }
 
@@ -184,7 +192,10 @@ impl PathEdit {
         if !prefix.is_empty()
             && let Some(m) = matches.get(self.selected)
         {
-            let rest = ghost_suffix(prefix, &m.name, m.is_dir());
+            let mut rest = ghost_suffix(prefix, &m.name, m.is_dir());
+            if separator(&self.text) != MAIN_SEPARATOR {
+                rest = rest.replace(MAIN_SEPARATOR, "/");
+            }
             let pos = output.galley_pos + vec2(output.galley.size().x, 0.0);
             ui.painter().text(
                 pos,
@@ -345,6 +356,15 @@ fn is_sep(c: char) -> bool {
     c == '/' || (cfg!(windows) && c == '\\')
 }
 
+/// The separator to add to `text`: always `/` on a server.
+fn separator(text: &str) -> char {
+    if remote::is_remote(Path::new(text)) {
+        '/'
+    } else {
+        MAIN_SEPARATOR
+    }
+}
+
 /// Splits typed text into the folder part (up to and including the last
 /// separator) and the name prefix after it.
 pub fn split_input(text: &str) -> (&str, &str) {
@@ -371,7 +391,7 @@ pub fn complete(text: &str, name: &str, is_dir: bool) -> String {
     let (dir_part, _) = split_input(text);
     let mut out = format!("{dir_part}{name}");
     if is_dir {
-        out.push(MAIN_SEPARATOR);
+        out.push(separator(text));
     }
     out
 }
@@ -401,6 +421,16 @@ mod tests {
             is_symlink: false,
             cloud: Default::default(),
         }
+    }
+
+    #[test]
+    fn server_paths_use_slashes() {
+        let edit = PathEdit::new(&Path::new("sftp://me@host/srv").join("www"));
+        assert_eq!(edit.text, "sftp://me@host/srv/www/");
+        let done = complete("sftp://me@host/s", "srv", true);
+        assert_eq!(done, "sftp://me@host/srv/");
+        let typed = Path::new("sftp://me@host/100%/$HOME");
+        assert_eq!(places::expand(typed.to_str().unwrap(), None), typed);
     }
 
     #[test]

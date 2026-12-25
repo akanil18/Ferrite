@@ -1,4 +1,4 @@
-//! A yes/no popup for things that can't be undone (deleting from the
+//! A yes/no popup, e.g. for things that can't be undone (deleting from the
 //! Recycle Bin for good). Enter or Y confirms; Esc or N cancels.
 
 use egui::{Context, Id, Key, Modifiers, Rect, RichText, pos2};
@@ -14,6 +14,7 @@ pub enum Outcome {
 pub struct Confirm {
     title: String,
     detail: String,
+    yes: &'static str,
     opened_at: Option<f64>,
 }
 
@@ -22,8 +23,15 @@ impl Confirm {
         Self {
             title,
             detail,
+            yes: "Delete for good (Y)",
             opened_at: None,
         }
+    }
+
+    /// The text of the button that goes ahead.
+    pub fn yes_label(mut self, label: &'static str) -> Self {
+        self.yes = label;
+        self
     }
 
     pub fn ui(&mut self, ctx: &Context, screen: Rect) -> Outcome {
@@ -68,7 +76,7 @@ impl Confirm {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     for (label, answer, fill) in [
-                        ("Delete for good (Y)", true, theme::selection()),
+                        (self.yes, true, theme::selection()),
                         ("Cancel (Esc)", false, theme::bar()),
                     ] {
                         let text = RichText::new(label)

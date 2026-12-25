@@ -14,6 +14,8 @@ pub struct Prompt {
     pub text: String,
     placeholder: &'static str,
     hint: String,
+    /// Shows dots, and keeps spaces at the ends.
+    secret: bool,
     opened_at: Option<f64>,
 }
 
@@ -24,8 +26,15 @@ impl Prompt {
             text,
             placeholder,
             hint,
+            secret: false,
             opened_at: None,
         }
+    }
+
+    /// For passwords.
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
+        self
     }
 
     pub fn ui(&mut self, ctx: &Context, screen: Rect) -> Outcome {
@@ -40,7 +49,11 @@ impl Prompt {
             return Outcome::Close;
         }
         if enter {
-            let text = self.text.trim();
+            let text = if self.secret {
+                self.text.as_str()
+            } else {
+                self.text.trim()
+            };
             return if text.is_empty() {
                 Outcome::Close
             } else {
@@ -51,7 +64,12 @@ impl Prompt {
         let top = pos2(screen.center().x, screen.top() + screen.height() * 0.16);
         let id = Id::new(("ferrite_prompt", self.placeholder));
         popup::show(ctx, id, top, width, opened_at, |ui| {
-            finder::query_box(ui, id.with("text"), &mut self.text, self.placeholder);
+            let id = id.with("text");
+            if self.secret {
+                finder::secret_box(ui, id, &mut self.text, self.placeholder);
+            } else {
+                finder::query_box(ui, id, &mut self.text, self.placeholder);
+            }
             finder::divider(ui);
             ui.add_space(6.0);
             ui.label(

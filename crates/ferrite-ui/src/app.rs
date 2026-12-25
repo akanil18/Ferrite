@@ -36,6 +36,7 @@ use crate::perf::FrameStats;
 use crate::prompt::{self, Prompt};
 use crate::properties_view::{self, PropertiesView};
 use crate::recovery_view::RecoveryView;
+use crate::remote_view::{self, RemoteAsk};
 use crate::rename_view::{self, RenameSession};
 use crate::search_view::{self, IndexStatus, SearchView};
 use crate::sidebar::{self, Sidebar};
@@ -54,6 +55,7 @@ use ferrite_core::frecency::Frecency;
 use ferrite_core::layout::{Axis, Node};
 use ferrite_core::opener::Launch;
 use ferrite_core::ops::{Op, unique_destination};
+use ferrite_core::remote;
 use ferrite_core::settings::Settings;
 use ferrite_core::tags::Tags;
 use ferrite_core::ui_state::UiState;
@@ -166,6 +168,7 @@ pub struct FerriteApp {
     pub workspaces: Workspaces,
     workspaces_file: Option<PathBuf>,
     prompt: Option<Prompt>,
+    remote_ask: RemoteAsk,
     workspace_picker: Option<Picker<usize>>,
     checksum: Option<ChecksumView>,
     new_menu: Option<NewMenu>,
@@ -316,6 +319,7 @@ impl FerriteApp {
             workspaces: Workspaces::default(),
             workspaces_file: None,
             prompt: None,
+            remote_ask: RemoteAsk::default(),
             workspace_picker: None,
             checksum: None,
             new_menu: None,
@@ -446,6 +450,9 @@ impl FerriteApp {
             host.set_settings(self.plugin_settings.clone());
         }
         self.workers.verify_copies = settings.copy.verify;
+        if let Some(connector) = remote::connector() {
+            connector.configure(&settings.remote);
+        }
         let Some(start) = &self.index_starter else {
             return Vec::new();
         };
@@ -1038,6 +1045,7 @@ impl FerriteApp {
         self.properties_ui(&ctx, ui.max_rect());
         self.context_menu_ui(&ctx, ui.max_rect());
         self.confirm_ui(&ctx, ui.max_rect());
+        self.remote_ui(&ctx, ui.max_rect());
         self.elevate.ui(&ctx, ui.max_rect(), self.workers.waker());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
@@ -1101,6 +1109,21 @@ impl FerriteApp {
         self.pump_drives();
         self.pump_elevate();
         self.pump_cloud();
+        let typing = self.rename.is_some() || self.inline_rename.is_some();
+        let may_open = !typing && !self.popup_open();
+        self.remote_ask.pump(may_open);
+    }
+
+    /// A server's question about a password or its key; the folders that
+    /// needed the answer load again with it.
+    fn remote_ui(&mut self, ctx: &Context, screen: Rect) {
+        if self.remote_ask.ui(ctx, screen) == Some(remote_view::Outcome::Answered) {
+            for ex in std::iter::once(&mut self.explorer).chain(self.panes.values_mut()) {
+                if ex.is_remote() {
+                    ex.refresh(None);
+                }
+            }
+        }
     }
 
     /// Results of running a batch as administrator.
@@ -1351,6 +1374,10 @@ impl FerriteApp {
             .flat_map(Explorer::take_open_files)
             .collect();
         if !opened.is_empty() {
+            if opened.iter().any(|p| remote::is_remote(p)) {
+                self.toasts
+                    .info("Opening a read-only copy: changes don't go back to the server");
+            }
             self.launch(Launch::Open, opened);
         }
         while let Some(outcome) = self.launcher.try_recv() {
@@ -1431,7 +1458,7 @@ impl FerriteApp {
             if !changed.is_empty() {
                 reloaded |= ex.dirs_changed(&changed);
             }
-            shown.extend(ex.shown_dirs().cloned());
+            shown.extend(ex.shown_dirs().filter(|d| !remote::is_remote(d)).cloned());
         }
         watch.set_dirs(shown);
         if reloaded {
@@ -1455,7 +1482,9 @@ impl FerriteApp {
             self.terminal = None;
             self.terminal_open = false;
             self.toasts.info("The terminal's shell exited");
-        } else if let Some(dir) = &self.explorer.current.dir {
+        } else if let Some(dir) = &self.explorer.current.dir
+            && !self.explorer.is_remote()
+        {
             term.follow(dir);
         }
     }
@@ -1465,6 +1494,7 @@ impl FerriteApp {
         let Some(index) = &mut self.index else { return };
         if let Some(dir) = &self.explorer.current.dir
             && self.sizes_for.as_ref() != Some(dir)
+            && !self.explorer.is_remote()
         {
             index.sizes(dir);
             self.sizes_for = Some(dir.clone());
@@ -1576,8 +1606,15 @@ impl FerriteApp {
             Ok(text) => self.toasts.info(text),
             Err(text) => {
                 self.rename_created = None;
-                self.elevate
-                    .failed(&text, done.failed, self.workers.waker());
+                let remote = done
+                    .failed
+                    .iter()
+                    .flat_map(ferrite_core::elevate::paths_of)
+                    .any(|p| remote::is_remote(&p));
+                if !remote {
+                    self.elevate
+                        .failed(&text, done.failed, self.workers.waker());
+                }
                 self.toasts.error(text);
             }
         }
@@ -1593,8 +1630,9 @@ impl FerriteApp {
 
     // -- Input ---------------------------------------------------------------
 
-    fn handle_input(&mut self, ctx: &Context) {
-        if self.palette.is_some()
+    /// A popup is open that reads its own keys while drawing.
+    fn popup_open(&self) -> bool {
+        self.palette.is_some()
             || self.path_edit.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -1611,8 +1649,12 @@ impl FerriteApp {
             || self.context_menu.is_some()
             || self.confirm.is_some()
             || self.elevate.is_open()
-        {
-            return; // they read their own keys while drawing
+            || self.remote_ask.is_open()
+    }
+
+    fn handle_input(&mut self, ctx: &Context) {
+        if self.popup_open() {
+            return;
         }
         // The mouse's back and forward buttons, as in a browser.
         let (back, forward) = ctx.input(|i| {
@@ -1985,6 +2027,13 @@ impl FerriteApp {
         if !action.available() {
             return;
         }
+        if self.explorer.is_remote() && !action.works_remotely() {
+            self.toasts.error(format!(
+                "{}: not possible on a server. Copy the files to this computer first",
+                action.title().trim_end_matches('…')
+            ));
+            return;
+        }
         match action {
             // A rename may still be running: the selected row could still
             // carry the old name.
@@ -2002,7 +2051,13 @@ impl FerriteApp {
             Action::EditPath => {
                 let start = self.explorer.current.dir.clone().unwrap_or_default();
                 let mut edit = PathEdit::new(&start);
-                edit.run_commands = self.run_commands;
+                edit.run_commands = self.run_commands && !self.explorer.is_remote();
+                self.path_edit = Some(edit);
+            }
+            Action::ConnectServer => {
+                let start = self.explorer.current.dir.clone().unwrap_or_default();
+                let mut edit = PathEdit::with_text(&start, "sftp://");
+                edit.run_commands = false;
                 self.path_edit = Some(edit);
             }
             Action::HintJump => self.start_hints(),
@@ -2213,7 +2268,9 @@ impl FerriteApp {
                 if self.index.is_some() {
                     let mut search = SearchView::default();
                     search.tags = Arc::clone(&self.tags);
-                    search.root = self.explorer.current.dir.clone();
+                    if !self.explorer.is_remote() {
+                        search.root = self.explorer.current.dir.clone();
+                    }
                     self.search = Some(search);
                 } else {
                     self.toasts
@@ -2331,7 +2388,12 @@ impl FerriteApp {
         } else {
             format!("Copied {what}: paste to copy")
         });
-        self.sys_clip.write(paths.clone(), cut);
+        if paths.iter().any(|p| remote::is_remote(p)) {
+            // Other programs can't use these. Ours is the newest copy now.
+            self.sys_clip.ours = Some(ferrite_core::sys_clipboard::sequence());
+        } else {
+            self.sys_clip.write(paths.clone(), cut);
+        }
         self.clipboard = Some(Clipboard { paths, cut });
         self.explorer.exit_visual();
     }
@@ -2346,7 +2408,7 @@ impl FerriteApp {
         let lines: Vec<String> = paths
             .iter()
             .map(|p| match (full, p.file_name()) {
-                (true, _) | (false, None) => format!("\"{}\"", p.display()),
+                (true, _) | (false, None) => format!("\"{}\"", remote::display(p)),
                 (false, Some(name)) => name.to_string_lossy().into_owned(),
             })
             .collect();
@@ -3757,7 +3819,10 @@ impl FerriteApp {
                 self.terminal_open = true;
             }
             (None, _) => {
-                let dir = self.start_dir();
+                let dir = match &self.home {
+                    Some(home) if self.explorer.is_remote() => home.clone(),
+                    _ => self.start_dir(),
+                };
                 let waker = self.workers.waker();
                 match Terminal::spawn(&dir, move || waker()) {
                     Ok(term) => {
@@ -4026,6 +4091,13 @@ impl FerriteApp {
                     e,
                     context_menu::Entry::Action(Action::KeepOnDevice | Action::FreeUpSpace)
                 )
+            });
+        }
+        if self.explorer.is_remote() {
+            menu.entries.retain(|e| match e {
+                context_menu::Entry::Action(action) => action.works_remotely(),
+                context_menu::Entry::More => false,
+                _ => true,
             });
         }
         self.context_menu = Some(menu);
@@ -4340,6 +4412,7 @@ impl FerriteApp {
         let current = &self.explorer.current;
         if current.dir != self.shown_dir {
             self.shown_dir = current.dir.clone();
+            self.disk_map_active &= !self.explorer.is_remote();
             if let (false, Some(dir)) = (std::mem::take(&mut self.skip_visit), &current.dir) {
                 self.frecency.visit(&dir.to_string_lossy(), now_secs());
                 self.frecency_dirty = true;
@@ -4568,6 +4641,70 @@ mod tests {
         let mut app = FerriteApp::new(|| {}, path.to_path_buf(), None);
         app.settle();
         app
+    }
+
+    #[test]
+    fn a_server_folder_browses_previews_copies_and_opens_copies() {
+        let (tmp, trash, _) = app_with_trash();
+        let served = tmp.path().join("served");
+        fs::create_dir_all(served.join("srv/docs")).unwrap();
+        fs::write(served.join("srv/hello.txt"), "hello from afar").unwrap();
+        let root = remote::testing::serve("ui-test", &served);
+        let workers = Workers::new(|| {}).with_trash(ferrite_core::ops::FolderTrash {
+            dir: trash.path().to_path_buf(),
+        });
+        let mut app =
+            FerriteApp::with_workers(workers, root.join("srv"), Some(tmp.path().to_path_buf()));
+        app.settle();
+        assert_eq!(names(&app), ["docs", "hello.txt"]);
+        // The parent column is the top of the server; there is nothing above.
+        assert!(app.explorer.go_up());
+        app.settle();
+        assert_eq!(app.explorer.current.dir.as_deref(), Some(&*root));
+        assert!(!app.explorer.go_up());
+        app.explorer.open();
+        app.settle();
+        app.explorer
+            .navigate_to(root.join("srv"), Some("hello.txt".into()));
+        app.settle();
+        let preview = app.explorer.preview.as_ref().unwrap();
+        let shown = format!("{:?}", preview.content);
+        assert!(shown.contains("hello from afar"), "{shown}");
+        frames(&mut app, 2);
+        assert_eq!(app.shell.breadcrumb, ["sftp://ui-test", "srv"]);
+
+        // Copied to this computer, and undone.
+        app.dispatch(Action::Copy);
+        app.explorer.navigate_to(tmp.path().to_path_buf(), None);
+        app.settle();
+        app.dispatch(Action::Paste);
+        app.settle();
+        let copied = tmp.path().join("hello.txt");
+        assert_eq!(fs::read_to_string(&copied).unwrap(), "hello from afar");
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(!copied.exists());
+
+        // Opening it hands a read-only copy to its app.
+        app.explorer
+            .navigate_to(root.join("srv"), Some("hello.txt".into()));
+        app.settle();
+        app.dispatch(Action::Open);
+        app.settle();
+        let (_, opened) = app.launcher.log.lock().unwrap().pop().unwrap();
+        assert!(!remote::is_remote(&opened) && opened.ends_with("hello.txt"));
+        assert_eq!(fs::read_to_string(&opened).unwrap(), "hello from afar");
+        let _ = fs::remove_dir_all(opened.parent().unwrap());
+
+        // What needs a local path says so.
+        app.dispatch(Action::Checksum);
+        assert!(app.checksum.is_none());
+        app.dispatch(Action::Trash);
+        app.settle();
+        assert_eq!(names(&app), ["docs"]);
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert_eq!(names(&app), ["docs", "hello.txt"]);
     }
 
     #[test]

@@ -597,6 +597,12 @@ impl Explorer {
         }
     }
 
+    /// The current folder is on an SFTP server or in a bucket.
+    pub fn is_remote(&self) -> bool {
+        let dir = self.current.dir.as_deref();
+        dir.is_some_and(ferrite_core::remote::is_remote)
+    }
+
     /// The folders this pane shows (to be watched for outside changes).
     pub fn shown_dirs(&self) -> impl Iterator<Item = &PathBuf> {
         [&self.parent, &self.current, &self.child]
@@ -1149,8 +1155,8 @@ impl Explorer {
 
     /// Shows `path`'s folder with `path` selected (for files and folders).
     pub fn reveal(&mut self, path: &Path) {
-        match path.parent() {
-            Some(dir) => self.navigate_to(dir.to_path_buf(), Some(dir_name(path))),
+        match parent_of(path) {
+            Some(dir) => self.navigate_to(dir, Some(dir_name(path))),
             None => self.navigate_to(path.to_path_buf(), None),
         }
     }
@@ -1213,6 +1219,7 @@ impl Explorer {
         // Archives open as read-only folders.
         let archive = !entry.is_dir()
             && !self.is_visual()
+            && !self.is_remote()
             && ferrite_core::archive::format_of(&entry.name).is_some();
         if !entry.is_dir() && !archive || (self.is_visual() && !files.is_empty()) {
             self.open_files = files;
@@ -1347,6 +1354,9 @@ fn dir_name(path: &Path) -> String {
 
 /// The folder above `path`; a share's top folder goes up to its server.
 fn parent_of(path: &Path) -> Option<PathBuf> {
+    if ferrite_core::remote::is_root(path) {
+        return None;
+    }
     path.parent()
         .map(Path::to_path_buf)
         .or_else(|| ferrite_core::shares::share_parent(path))

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use ferrite_core::jobs::CancelToken;
 use ferrite_core::opener::{self, Launch, Launched};
+use ferrite_core::remote;
 
 /// Most files one request opens: more is almost always a mistake.
 pub const MAX_AT_ONCE: usize = 15;
@@ -21,6 +23,16 @@ pub enum Outcome {
         path: PathBuf,
         error: String,
     },
+}
+
+/// `path` itself, or a copy on this computer of a file on a server.
+fn local_copy(path: &std::path::Path) -> Result<PathBuf, String> {
+    if !remote::is_remote(path) {
+        return Ok(path.to_path_buf());
+    }
+    remote::TempCopy::fetch(path, None, &CancelToken::new())
+        .and_then(remote::TempCopy::keep)
+        .map_err(|e| e.to_string())
 }
 
 pub struct Launcher {
@@ -70,7 +82,7 @@ impl Launcher {
         for path in paths.into_iter().take(MAX_AT_ONCE) {
             let (run, tx, waker) = (self.run.clone(), self.tx.clone(), self.waker.clone());
             let job = move || {
-                let outcome = match run(how, &path) {
+                let outcome = match local_copy(&path).and_then(|p| run(how, &p)) {
                     Ok(Launched::Started) => return,
                     Ok(Launched::Folder(dir)) => Outcome::Folder(dir),
                     Err(error) => Outcome::Failed { path, error },

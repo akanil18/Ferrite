@@ -54,7 +54,8 @@ impl ElevateFlow {
                      Ferrite will ask for it, then run the operation again (it can be undone)."
                 );
                 self.offer = Some((
-                    Confirm::new("Retry as administrator?".to_owned(), detail),
+                    Confirm::new("Retry as administrator?".to_owned(), detail)
+                        .yes_label("Retry (Y)"),
                     ops,
                 ));
             }

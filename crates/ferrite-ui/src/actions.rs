@@ -15,6 +15,7 @@ pub enum Action {
     CommandPalette,
     HintJump,
     EditPath,
+    ConnectServer,
     ToggleVisual,
     SetMark,
     JumpToMark,
@@ -235,6 +236,7 @@ impl Action {
         Action::Workspace(8),
         Action::Workspace(9),
         Action::EditPath,
+        Action::ConnectServer,
         Action::HintJump,
         Action::ToggleVisual,
         Action::SetMark,
@@ -280,6 +282,7 @@ impl Action {
             Action::CommandPalette => "command_palette",
             Action::HintJump => "hint_jump",
             Action::EditPath => "edit_path",
+            Action::ConnectServer => "connect_server",
             Action::ToggleVisual => "visual_mode",
             Action::SetMark => "set_mark",
             Action::JumpToMark => "jump_to_mark",
@@ -424,6 +427,7 @@ impl Action {
             Action::CommandPalette => "Command palette",
             Action::HintJump => "Jump to visible item (hints)",
             Action::EditPath => "Edit path",
+            Action::ConnectServer => "Connect to a server (SFTP or S3)…",
             Action::ToggleVisual => "Toggle visual (range) selection",
             Action::SetMark => "Set mark",
             Action::JumpToMark => "Jump to mark",
@@ -566,6 +570,34 @@ impl Action {
                     | Action::KeepOnDevice
                     | Action::FreeUpSpace
             )
+    }
+
+    /// Whether this makes sense in a folder on an SFTP server or in a
+    /// bucket. The others hand paths to the system or read whole files.
+    pub fn works_remotely(self) -> bool {
+        !matches!(
+            self,
+            Action::Checksum
+                | Action::CleanUp
+                | Action::Compress
+                | Action::DiskChanges
+                | Action::DiskMap
+                | Action::Eject
+                | Action::ExtractHere
+                | Action::ExtractTo
+                | Action::FindDuplicates
+                | Action::FreeUpSpace
+                | Action::KeepOnDevice
+                | Action::LargestFiles
+                | Action::MountImage
+                | Action::NewShortcut
+                | Action::OpenWith
+                | Action::Properties
+                | Action::RunAsAdmin
+                | Action::SendTo
+                | Action::Share
+                | Action::ShowInSystem
+        )
     }
 
     pub fn from_id(id: &str) -> Option<Action> {

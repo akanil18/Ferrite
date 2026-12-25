@@ -157,7 +157,13 @@ impl Connector for Remotes {
         self.context.state().questions.pop_front()
     }
 
+    fn forget(&self, question: &Question) {
+        let mut state = self.context.state();
+        state.questions.retain(|q| q.server() != question.server());
+    }
+
     fn answer(&self, question: &Question, text: &str) {
+        self.forget(question);
         let mut state = self.context.state();
         match question {
             Question::Password { server, .. } | Question::AccessKeys { server, .. } => {

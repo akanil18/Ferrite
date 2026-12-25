@@ -376,7 +376,9 @@ impl JobContext {
                     preview: Preview::Failed(why),
                 });
             }
-            Command::GitStatus(dir) if unreachable(&dir).is_some() => {
+            Command::GitStatus(dir)
+                if ferrite_core::remote::is_remote(&dir) || unreachable(&dir).is_some() =>
+            {
                 self.send(Event::Git {
                     job: self.job,
                     status: None,
@@ -473,6 +475,10 @@ impl JobContext {
 
     /// A plugin's preview for `path`, if a plugin handles its type.
     fn plugin_preview(&self, path: &std::path::Path) -> Option<Preview> {
+        // Plugins read files themselves, which only works on this computer.
+        if ferrite_core::remote::is_remote(path) {
+            return None;
+        }
         let plugins = self.plugins.as_ref().filter(|p| p.handles(path))?;
         Some(match plugins.preview(path)? {
             Ok(p) => Preview::Code {

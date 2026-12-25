@@ -43,7 +43,17 @@ impl Nav {
 
 /// The popup's text field; returns true when the text changed.
 pub fn query_box(ui: &mut Ui, id: Id, query: &mut String, placeholder: &str) -> bool {
-    let edit = TextEdit::singleline(query)
+    text_box(ui, id, query, placeholder, false)
+}
+
+/// Like [`query_box`], but shows dots.
+pub fn secret_box(ui: &mut Ui, id: Id, secret: &mut String, placeholder: &str) -> bool {
+    text_box(ui, id, secret, placeholder, true)
+}
+
+fn text_box(ui: &mut Ui, id: Id, text: &mut String, placeholder: &str, secret: bool) -> bool {
+    let edit = TextEdit::singleline(text)
+        .password(secret)
         .id(id)
         .hint_text(placeholder)
         .font(theme::ui_font(theme::ROW_FONT_SIZE + 1.0))
