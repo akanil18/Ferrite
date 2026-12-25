@@ -52,6 +52,7 @@ pub fn list_server(path: &Path) -> Option<Result<Vec<Entry>, String>> {
                 hidden: false,
                 system: false,
                 is_symlink: false,
+                cloud: Default::default(),
             })
             .collect()
     }))
