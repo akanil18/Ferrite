@@ -12,6 +12,10 @@ pub fn expand(text: &str, home: Option<&Path>) -> PathBuf {
 }
 
 fn expand_with(text: &str, home: Option<&Path>, var: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    // `%` and `$` are part of names on a server.
+    if crate::remote::is_remote(Path::new(text)) {
+        return PathBuf::from(text);
+    }
     if let Some(folder) = shell_folder(text, var) {
         return folder;
     }

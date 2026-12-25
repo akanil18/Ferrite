@@ -84,6 +84,22 @@ impl Location {
     }
 }
 
+/// `path` as the user would type it: a remote one with `/` throughout.
+pub fn display(path: &Path) -> String {
+    match Location::parse(path) {
+        Some(at) => format!("{}{}", at.root(), at.path),
+        None => path.display().to_string(),
+    }
+}
+
+/// Whether joining `name` to a folder leads to an item in that folder. The
+/// server picks the names, so it could say `..` or, on Windows, `C:x`.
+fn usable(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    let first = parts.next();
+    matches!(first, Some(std::path::Component::Normal(n)) if n == name) && parts.next().is_none()
+}
+
 /// Whether `path` is remote, judged by its text.
 pub fn is_remote(path: &Path) -> bool {
     Location::parse(path).is_some()
@@ -150,12 +166,25 @@ pub enum Question {
     AccessKeys { server: String, rejected: bool },
 }
 
+impl Question {
+    pub fn server(&self) -> &str {
+        match self {
+            Self::Password { server, .. }
+            | Self::TrustHost { server, .. }
+            | Self::AccessKeys { server, .. } => server,
+        }
+    }
+}
+
 /// Makes connections. Implementations keep them open and shared.
 pub trait Connector: Send + Sync {
     fn connect(&self, at: &Location) -> io::Result<Arc<dyn Backend>>;
     /// The next thing to ask the user, set when a connection failed for
     /// want of it. Never blocks: the UI polls it.
     fn question(&self) -> Option<Question>;
+    /// Drops waiting questions about the server of `question`: the user is
+    /// already looking at one.
+    fn forget(&self, _: &Question) {}
     /// The user's answer (for `TrustHost` any text means yes). The next
     /// connection uses it.
     fn answer(&self, question: &Question, text: &str);
@@ -197,9 +226,8 @@ fn open_remote(path: &Path) -> io::Result<(Location, Arc<dyn Backend>)> {
 pub fn list(dir: &Path, cancel: &CancelToken) -> Option<io::Result<Vec<Entry>>> {
     Some(open(dir)?.and_then(|(at, backend)| {
         let mut entries = backend.list(&at.path, cancel)?;
-        // Such a name would turn into two when it is made into a path.
         entries.retain(|e| {
-            let fine = !e.name.contains('/') && !(cfg!(windows) && e.name.contains('\\'));
+            let fine = usable(&e.name);
             if !fine {
                 log::warn!("left out {:?} in {}: unusable name", e.name, dir.display());
             }
@@ -225,8 +253,78 @@ pub fn exists(path: &Path) -> bool {
     try_exists(path).unwrap_or(false)
 }
 
-/// Copies a remote file to the new local file `to`, for previews and for
-/// opening it. At most `max` bytes, if given.
+/// What is at a remote `path`, if anything.
+pub fn stat(path: &Path) -> io::Result<Option<Stat>> {
+    open_remote(path).and_then(|(at, backend)| backend.stat(&at.path))
+}
+
+/// A local copy of a remote file, in a folder of its own so it keeps its
+/// name (and with it its type). Removed when dropped, unless kept.
+pub struct TempCopy {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl TempCopy {
+    /// Fetches `path`: at most `max` bytes of it, if given.
+    pub fn fetch(path: &Path, max: Option<u64>, cancel: &CancelToken) -> io::Result<Self> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let dir = temp_path("d");
+        create_private_dir(&dir)?;
+        let copy = Self {
+            path: dir.join(local_name(&name)),
+            keep: false,
+        };
+        fetch(path, &copy.path, max, cancel)?;
+        Ok(copy)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Leaves the file for another program to open: read-only, as changes
+    /// would not reach the server, and marked as coming from the network,
+    /// so Windows is as careful with it as with a download.
+    pub fn keep(mut self) -> io::Result<PathBuf> {
+        #[cfg(windows)]
+        {
+            let mut zone = self.path.clone().into_os_string();
+            zone.push(":Zone.Identifier");
+            if let Err(err) = fs::write(zone, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+                log::warn!("could not mark {}: {err}", self.path.display());
+            }
+        }
+        let mut permissions = fs::metadata(&self.path)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&self.path, permissions)?;
+        self.keep = true;
+        Ok(self.path.clone())
+    }
+}
+
+impl Drop for TempCopy {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path); // our own copy
+            if let Some(dir) = self.path.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
+/// `name` without what Windows does not allow in file names.
+fn local_name(name: &str) -> String {
+    if !cfg!(windows) {
+        return name.to_owned();
+    }
+    let fixed = name.replace(|c: char| c.is_control() || "<>:\"/\\|?*".contains(c), "_");
+    fixed.trim_end_matches(['.', ' ']).to_owned()
+}
+
+/// Copies a remote file to the new local file `to`. At most `max` bytes, if
+/// given.
 pub fn fetch(path: &Path, to: &Path, max: Option<u64>, cancel: &CancelToken) -> io::Result<()> {
     let (at, backend) = open_remote(path)?;
     let mut file = fs::File::create_new(to)?;
@@ -398,12 +496,31 @@ impl Side {
                         format!("{} is a link to a folder, which can't be copied", link.name);
                     return Err(io::Error::new(io::ErrorKind::Unsupported, text));
                 }
+                if let Some(bad) = entries.iter().find(|e| !usable(&e.name)) {
+                    let text = format!("{:?} can't be used as a file name here", bad.name);
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, text));
+                }
                 Ok(entries
                     .into_iter()
                     .filter(|e| e.kind != EntryKind::BrokenLink)
                     .map(|e| (e.name.clone(), e.is_dir(), e.size))
                     .collect())
             }
+        }
+    }
+
+    /// Windows takes `a:b` for a hidden stream of the file `a`.
+    fn check_name(&self) -> io::Result<()> {
+        match self {
+            Self::Local(p) if cfg!(windows) => {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                if name.contains(':') {
+                    let text = format!("Windows does not allow the name {name}");
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -445,6 +562,9 @@ pub(crate) fn copy(from: &Path, to: &Path, control: &Control) -> io::Result<()> 
             plan.extend(children);
         }
         next += 1;
+    }
+    for (_, to, ..) in &plan {
+        to.check_name()?;
     }
     let files = plan.iter().filter(|(_, _, is_dir, _)| !is_dir);
     control.add_totals(files.clone().count() as u64, files.map(|f| f.3).sum());
@@ -510,12 +630,32 @@ fn copy_file(from: &Side, to: &Side, len: u64, control: &Control) -> io::Result<
     }
 }
 
-/// An unnamed file that is gone once it is closed.
-fn temp_file() -> io::Result<fs::File> {
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+/// The temporary folder is the user's own on Windows.
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)
+}
+
+/// A new path in the system's temporary folder.
+fn temp_path(kind: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("ferrite-{}-{n}.part", std::process::id()));
+    let when = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!("ferrite-{}-{when}-{n}.{kind}", std::process::id()))
+}
+
+/// An unnamed file that is gone once it is closed.
+fn temp_file() -> io::Result<fs::File> {
+    let path = temp_path("part");
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(windows)]
@@ -553,6 +693,11 @@ pub mod testing {
         PathBuf::from(format!("sftp://{name}"))
     }
 
+    /// `dir` as if it were on a server.
+    pub fn folder(dir: &Path) -> Arc<dyn Backend> {
+        Arc::new(Folder(dir.to_path_buf()))
+    }
+
     struct Folders;
 
     impl Connector for Folders {
@@ -560,7 +705,7 @@ pub mod testing {
             let folders = FOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
             let dir = folders.as_ref().and_then(|f| f.get(&at.authority));
             match dir {
-                Some(dir) => Ok(Arc::new(Folder(dir.clone()))),
+                Some(dir) => Ok(folder(dir)),
                 None => Err(io::Error::other("no such server")),
             }
         }
@@ -660,6 +805,47 @@ mod tests {
         ] {
             assert!(!is_remote(Path::new(local)), "{local}");
         }
+    }
+
+    #[test]
+    fn names_from_the_server_stay_in_their_folder() {
+        assert!(usable("a b.txt") && usable("...") && usable(".git"));
+        for name in ["", ".", "..", "a/b", "/etc", "a/"] {
+            assert!(!usable(name), "{name}");
+        }
+        if cfg!(windows) {
+            assert!(!usable("C:x") && !usable("..\\x") && !usable("a\\b"));
+            assert_eq!(local_name("12:30 <a>.txt."), "12_30 _a_.txt");
+        }
+    }
+
+    #[test]
+    fn temporary_copies_go_away_unless_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), "hello").unwrap();
+        let file = testing::serve("temp-copies", tmp.path()).join("a.txt");
+        let cancel = CancelToken::new();
+        let copy = TempCopy::fetch(&file, Some(4), &cancel).unwrap();
+        let path = copy.path().to_path_buf();
+        assert_eq!(fs::read(&path).unwrap(), b"hell");
+        drop(copy);
+        assert!(!path.exists() && !path.parent().unwrap().exists());
+        let kept = TempCopy::fetch(&file, None, &cancel)
+            .unwrap()
+            .keep()
+            .unwrap();
+        assert_eq!(kept.file_name().unwrap(), "a.txt");
+        let mut permissions = fs::metadata(&kept).unwrap().permissions();
+        assert!(permissions.readonly());
+        #[cfg(windows)]
+        #[expect(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        #[cfg(unix)]
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+        fs::set_permissions(&kept, permissions).unwrap();
+        fs::remove_dir_all(kept.parent().unwrap()).unwrap();
+        let gone = file.with_file_name("gone.txt");
+        assert!(TempCopy::fetch(&gone, None, &cancel).is_err());
     }
 
     #[test]

@@ -13,6 +13,13 @@ pub fn breadcrumb(path: &Path, home: Option<&Path>) -> Vec<String> {
             .collect();
     }
 
+    if let Some(at) = crate::remote::Location::parse(path) {
+        let names = at.path.split('/').filter(|n| !n.is_empty());
+        return std::iter::once(at.root())
+            .chain(names.map(str::to_owned))
+            .collect();
+    }
+
     let mut segments = Vec::new();
     for component in path.components() {
         match component {
@@ -46,6 +53,12 @@ mod tests {
         } else {
             PathBuf::from("/home/me")
         }
+    }
+
+    #[test]
+    fn servers_are_one_segment() {
+        let path = PathBuf::from("sftp://me@host/srv").join("www");
+        assert_eq!(breadcrumb(&path, None), ["sftp://me@host", "srv", "www"]);
     }
 
     #[test]
