@@ -151,6 +151,10 @@ pub struct FerriteApp {
     terminal: Option<Terminal>,
     /// Hears Windows asking to remove a drive (Safely Remove, Eject).
     drive_listener: Option<ferrite_core::eject::Listener>,
+    /// The "Send to…" picker, while open.
+    send_to: Option<crate::send_to::SendTo>,
+    /// The Windows share sheet being opened on a thread.
+    share_job: Option<crossbeam_channel::Receiver<Result<(), String>>>,
     /// "Always keep on this device" / "Free up space" running on a thread.
     cloud_job: Option<crossbeam_channel::Receiver<(bool, usize, Vec<String>)>>,
     /// Ejects running on a helper thread: the drive and how it went.
@@ -359,6 +363,8 @@ impl FerriteApp {
             },
             ejects: None,
             cloud_job: None,
+            send_to: None,
+            share_job: None,
             launcher: Launcher::new(workers.waker()),
             sys_clip: SysClip::new(workers.waker()),
             config_texts: BTreeMap::new(),
@@ -1023,6 +1029,7 @@ impl FerriteApp {
         self.conflict_ui(&ctx, ui.max_rect());
         self.recovery_ui(&ctx, ui.max_rect());
         self.drives_ui(&ctx, ui.max_rect());
+        self.send_to_ui(&ctx, ui.max_rect());
         self.properties_ui(&ctx, ui.max_rect());
         self.context_menu_ui(&ctx, ui.max_rect());
         self.confirm_ui(&ctx, ui.max_rect());
@@ -1145,7 +1152,92 @@ impl FerriteApp {
         }
     }
 
+    /// Share: the Windows share sheet; elsewhere the paths are copied.
+    fn share(&mut self) {
+        let paths = self.explorer.targets();
+        if paths.is_empty() || self.share_job.is_some() {
+            return;
+        }
+        if !ferrite_core::shell_menu::SUPPORTED {
+            self.dispatch(Action::CopyPath);
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let waker = self.workers.waker();
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-share".into())
+            .spawn(move || {
+                let verb = ferrite_core::shell_menu::SHARE_VERB;
+                let result = if cfg!(test) {
+                    Err("not in tests".to_owned())
+                } else {
+                    ferrite_core::shell_menu::invoke_verb(&paths, verb)
+                };
+                let _ = tx.send(result);
+                waker();
+            });
+        if spawned.is_ok() {
+            self.share_job = Some(rx);
+        }
+    }
+
+    fn send_to_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some(picker) = &mut self.send_to else {
+            return;
+        };
+        match picker.ui(ctx, screen, self.home.as_deref()) {
+            crate::send_to::Picked::Open => {}
+            crate::send_to::Picked::Close => self.send_to = None,
+            crate::send_to::Picked::Send(target) => {
+                self.send_to = None;
+                self.send(target);
+            }
+        }
+    }
+
+    /// Sends the selection: shortcuts on the desktop, copies, or a zip.
+    /// All of them are undoable file operations.
+    fn send(&mut self, target: crate::send_to::Target) {
+        use crate::send_to::Target;
+        let sources = self.explorer.targets();
+        if sources.is_empty() {
+            return;
+        }
+        match target {
+            Target::Zip => self.compress(),
+            Target::CopyTo(dest) => self.file_ops.request(Request::Transfer {
+                sources,
+                dest,
+                copy: true,
+            }),
+            Target::DesktopShortcut => {
+                let Some(home) = self.home.clone() else {
+                    return;
+                };
+                let desktop = crate::send_to::desktop(&home);
+                let ops = sources
+                    .into_iter()
+                    .map(|target| Op::Link {
+                        path: desktop.join(ferrite_core::ops::link_name(&target)),
+                        target,
+                    })
+                    .collect();
+                self.file_ops.request(Request::Run {
+                    ops,
+                    label: None,
+                    select: None,
+                });
+            }
+        }
+    }
+
     fn pump_cloud(&mut self) {
+        if let Some(result) = self.share_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.share_job = None;
+            if let Err(e) = result {
+                self.toasts.error(format!("Couldn't share: {e}"));
+            }
+        }
         let Some((keep, n, errors)) = self.cloud_job.as_ref().and_then(|rx| rx.try_recv().ok())
         else {
             return;
@@ -1496,6 +1588,7 @@ impl FerriteApp {
             || self.file_ops.conflict().is_some()
             || self.file_ops.interrupted().is_some()
             || self.drives.is_some()
+            || self.send_to.is_some()
             || self.properties.is_some()
             || self.context_menu.is_some()
             || self.confirm.is_some()
@@ -1924,6 +2017,12 @@ impl FerriteApp {
                 self.ui_state_dirty = true;
                 let percent = (self.ui_state.zoom_factor() * 100.0).round();
                 self.toasts.info(format!("Zoom {percent}%"));
+            }
+            Action::Share => self.share(),
+            Action::SendTo => {
+                if !self.explorer.targets().is_empty() {
+                    self.send_to = Some(crate::send_to::SendTo::new(now_secs() as f64));
+                }
             }
             Action::KeepOnDevice => self.set_cloud_pinned(true),
             Action::FreeUpSpace => self.set_cloud_pinned(false),
@@ -4427,6 +4526,45 @@ mod tests {
         app.dispatch(Action::ViewColumns);
         assert!(app.explorer.current_groups().is_none());
         assert_eq!(app.explorer.view, ViewMode::Columns);
+    }
+
+    #[test]
+    fn send_to_copies_and_makes_desktop_shortcuts() {
+        let tmp = tree();
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join("Desktop")).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        // Undo trashes the shortcut: into a temp folder, not the real bin.
+        let trash_dir = tempfile::tempdir().unwrap();
+        let workers = Workers::new(|| {}).with_trash(ferrite_core::ops::FolderTrash {
+            dir: trash_dir.path().to_path_buf(),
+        });
+        let mut app = FerriteApp::with_workers(
+            workers,
+            tmp.path().to_path_buf(),
+            Some(home.path().to_path_buf()),
+        );
+        app.settle();
+        app.explorer.perform(Action::Last); // readme.md
+        app.send(crate::send_to::Target::CopyTo(
+            elsewhere.path().to_path_buf(),
+        ));
+        app.settle();
+        assert!(elsewhere.path().join("readme.md").is_file());
+        app.send(crate::send_to::Target::DesktopShortcut);
+        app.settle();
+        let made: Vec<_> = fs::read_dir(home.path().join("Desktop"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(made.len(), 1, "one shortcut on the desktop");
+        // Sending is undoable.
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert_eq!(
+            fs::read_dir(home.path().join("Desktop")).unwrap().count(),
+            0
+        );
     }
 
     #[test]

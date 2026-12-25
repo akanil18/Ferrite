@@ -241,6 +241,8 @@ pub const DEFAULT_BINDINGS: &[(Action, &[&str])] = &[
     (Action::GroupNext, &["ctrl+shift+g"]),
     (Action::ViewList, &["ctrl+shift+2"]),
     (Action::ViewColumns, &["ctrl+shift+1"]),
+    (Action::SendTo, &[]),
+    (Action::Share, &[]),
     (Action::MountImage, &[]),
     (Action::ZoomReset, &["ctrl+0"]),
     (Action::ZoomOut, &["ctrl+-"]),

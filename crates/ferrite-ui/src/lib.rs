@@ -32,6 +32,7 @@ pub mod properties_view;
 pub mod recovery_view;
 pub mod rename_view;
 pub mod search_view;
+pub mod send_to;
 pub mod sidebar;
 pub mod sys_clip;
 pub mod terminal;

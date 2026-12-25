@@ -256,6 +256,8 @@ command palette:
 | Palette: "Eject drive" (Windows) | Moves panes and the terminal off the drive, then asks Windows to eject it, naming what refused if it fails. Also the eject button by removable drives in the sidebar, and `E` in the Drives popup. Ferrite also lets go of a drive when Windows' Safely Remove asks |
 | Palette: "Mount disk image" (Windows) | Mounts the selected `.iso`, `.vhd` or `.vhdx` as a drive (opening one does the same); eject it from the Drives popup or the sidebar. In the Drives popup (`Shift+V`), `P` opens a drive's Windows properties (file system, capacity, BitLocker) and `F` the Windows Format dialog (never for the Windows drive). Plugging in a drive shows a notice you can click to open it |
 | Right-click: "Always keep on this device" / "Free up space" (Windows) | For OneDrive and other cloud files. A cloud badge marks online-only files, a check marks kept ones. Ferrite never downloads an online-only file to preview or checksum it |
+| Right-click or palette: "Share…" | The Windows share sheet (Nearby Share, Mail, apps) for the selection; elsewhere it copies the paths |
+| Right-click or palette: "Send to…" | Desktop (create shortcut), Documents (copy), Compressed (zipped) folder, or a copy on each removable drive. All undoable |
 | `Shift+L` | Largest files under this folder |
 | `Shift+U` | Duplicate files under this folder (`Shift+K` keeps the selected copy and trashes the others) |
 | `Shift+V` | Drives with free and used space (`Enter` opens, `A` disk map) |

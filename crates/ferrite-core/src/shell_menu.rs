@@ -19,12 +19,30 @@ pub enum Picked {
 /// Whether this system has a shell menu.
 pub const SUPPORTED: bool = cfg!(windows);
 
+/// The verb of the Windows share sheet entry ("Share").
+pub const SHARE_VERB: &str = "windows.modernshare";
+
+/// Runs the shell menu entry with language-neutral `verb` (such as
+/// [`SHARE_VERB`]) for `paths` without showing the menu. Blocks while the
+/// shell starts it: call on a worker thread.
+pub fn invoke_verb(paths: &[PathBuf], verb: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        sys::show(paths, sys::Mode::Verb(verb, false)).map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, verb);
+        Err("the shell menu is a Windows feature".into())
+    }
+}
+
 /// Shows the shell menu for `paths` (all in one folder) at the mouse.
 /// Blocks until the menu closes: call on a worker thread.
 pub fn show(paths: &[PathBuf]) -> Result<Picked, String> {
     #[cfg(windows)]
     {
-        sys::show(paths, false).map(|(picked, _)| picked)
+        sys::show(paths, sys::Mode::Show).map(|(picked, _)| picked)
     }
     #[cfg(not(windows))]
     {
@@ -51,7 +69,7 @@ mod sys {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_WNDPROC,
-        GetCursorPos, GetMenuItemCount, HMENU, PostMessageW, SetForegroundWindow,
+        GetCursorPos, GetMenuItemCount, GetMenuItemID, HMENU, PostMessageW, SetForegroundWindow,
         SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM,
         WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WS_EX_TOOLWINDOW, WS_POPUP,
     };
@@ -204,9 +222,20 @@ mod sys {
         }
     }
 
-    /// With `dry`, builds the menu and returns how many entries it has
-    /// without showing it (tests).
-    pub fn show(paths: &[PathBuf], dry: bool) -> Result<(Picked, usize), String> {
+    /// What [`show`] does with the menu it builds.
+    #[derive(Clone, Copy)]
+    pub enum Mode<'a> {
+        /// Show it at the mouse.
+        Show,
+        /// Count its entries without showing it (tests).
+        #[cfg_attr(not(test), allow(dead_code))]
+        Dry,
+        /// Run the entry with this verb without showing the menu; with
+        /// `true`, only check that it exists (tests).
+        Verb(&'a str, bool),
+    }
+
+    pub fn show(paths: &[PathBuf], mode: Mode) -> Result<(Picked, usize), String> {
         let Some(first) = paths.first() else {
             return Ok((Picked::Nothing, 0));
         };
@@ -330,11 +359,25 @@ mod sys {
             unsafe { DestroyMenu(hmenu) };
             return Err("Windows could not fill the menu".into());
         }
-        if dry {
-            // SAFETY: ours.
-            let count = unsafe { GetMenuItemCount(hmenu) };
-            unsafe { DestroyMenu(hmenu) };
-            return Ok((Picked::Nothing, count.max(0) as usize));
+        match mode {
+            Mode::Show => {}
+            Mode::Dry => {
+                // SAFETY: ours.
+                let count = unsafe { GetMenuItemCount(hmenu) };
+                // SAFETY: ours, never shown.
+                unsafe { DestroyMenu(hmenu) };
+                return Ok((Picked::Nothing, count.max(0) as usize));
+            }
+            Mode::Verb(want, check_only) => {
+                let found = find_verb(&menu, hmenu, want);
+                // SAFETY: ours, never shown.
+                unsafe { DestroyMenu(hmenu) };
+                let offset = found.ok_or_else(|| format!("Windows has no \"{want}\" here"))?;
+                if check_only {
+                    return Ok((Picked::Done, 1));
+                }
+                return invoke(&menu, owner.0, offset, pos, &paths).map(|p| (p, 1));
+            }
         }
         if let Some(m) = &newer {
             MENU.with(|c| c.set((m.0, version)));
@@ -367,6 +410,20 @@ mod sys {
         unsafe { DestroyMenu(hmenu) };
         drop(newer);
         picked.map(|p| (p, 0))
+    }
+
+    /// The offset of the top-level entry whose verb is `want`.
+    fn find_verb(menu: &Com, hmenu: HMENU, want: &str) -> Option<u32> {
+        // SAFETY: ours.
+        let count = unsafe { GetMenuItemCount(hmenu) };
+        (0..count.max(0)).find_map(|i| {
+            // SAFETY: an index within the menu.
+            let id = unsafe { GetMenuItemID(hmenu, i) };
+            let offset = id.checked_sub(FIRST).filter(|_| id != u32::MAX)?;
+            verb(menu, offset)
+                .is_some_and(|v| v == want)
+                .then_some(offset)
+        })
     }
 
     /// The language-neutral verb of menu entry `offset` ("delete", ...).
@@ -432,7 +489,34 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("menu-test.txt");
         std::fs::write(&file, "x").unwrap();
-        let (_, entries) = super::sys::show(&[file], true).unwrap();
+        let (_, entries) = super::sys::show(&[file], super::sys::Mode::Dry).unwrap();
         assert!(entries > 3, "only {entries} entries");
+    }
+
+    #[test]
+    fn finds_verbs_without_showing_the_menu() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("verb-test.txt");
+        std::fs::write(&file, "x").unwrap();
+        // "open" is on every file; nothing runs in check-only mode.
+        let found = super::sys::show(
+            std::slice::from_ref(&file),
+            super::sys::Mode::Verb("open", true),
+        );
+        assert!(found.is_ok(), "{found:?}");
+        let missing = super::sys::show(&[file], super::sys::Mode::Verb("no-such-verb", true));
+        assert!(missing.is_err());
+    }
+
+    /// Desktop Windows has the share sheet; servers (CI) may not.
+    #[test]
+    #[ignore]
+    fn the_share_sheet_verb_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("share-test.txt");
+        std::fs::write(&file, "x").unwrap();
+        let mode = super::sys::Mode::Verb(super::SHARE_VERB, true);
+        let found = super::sys::show(&[file], mode);
+        assert!(found.is_ok(), "{found:?}");
     }
 }
