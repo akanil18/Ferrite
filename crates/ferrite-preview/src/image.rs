@@ -22,12 +22,32 @@ pub fn load(path: &Path, cancel: &CancelToken) -> Option<Preview> {
     }
 }
 
+/// An image preview from bytes in memory (a file inside an archive).
+pub fn load_bytes(bytes: &[u8], cancel: &CancelToken) -> Option<Preview> {
+    let open = || -> Result<ImageReader<std::io::Cursor<&[u8]>>, String> {
+        ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| e.to_string())
+    };
+    match decode_with(open, cancel) {
+        Ok(preview) => preview,
+        Err(err) => Some(Preview::Failed(format!("Can't decode this image: {err}"))),
+    }
+}
+
 fn decode(path: &Path, cancel: &CancelToken) -> Result<Option<Preview>, String> {
     let open = || -> Result<ImageReader<_>, String> {
         ImageReader::open(path)
             .and_then(ImageReader::with_guessed_format)
             .map_err(|e| e.to_string())
     };
+    decode_with(open, cancel)
+}
+
+fn decode_with<R: std::io::BufRead + std::io::Seek>(
+    open: impl Fn() -> Result<ImageReader<R>, String>,
+    cancel: &CancelToken,
+) -> Result<Option<Preview>, String> {
     let reader = open()?;
     let format = reader
         .format()

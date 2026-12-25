@@ -1116,7 +1116,11 @@ impl Explorer {
         // Files open in their apps: the selected one, or every file in the
         // VISUAL range (even with the cursor on a folder).
         let files = self.target_files();
-        if !entry.is_dir() || (self.is_visual() && !files.is_empty()) {
+        // Archives open as read-only folders.
+        let archive = !entry.is_dir()
+            && !self.is_visual()
+            && ferrite_core::archive::format_of(&entry.name).is_some();
+        if !entry.is_dir() && !archive || (self.is_visual() && !files.is_empty()) {
             self.open_files = files;
             self.visual_anchor = None;
             return false;

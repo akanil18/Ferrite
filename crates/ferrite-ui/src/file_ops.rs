@@ -335,6 +335,7 @@ fn landing_name(ops: &[Op]) -> Option<String> {
             Op::Copy { to, .. } | Op::Move { to, .. } => Some(to),
             Op::CreateDir { path } | Op::Restore { path } => Some(path),
             Op::Zip { dest, .. }
+            | Op::Extract { dest, .. }
             | Op::CreateFile { path: dest, .. }
             | Op::Link { path: dest, .. } => Some(dest),
             Op::Trash { .. } | Op::RemoveDir { .. } => None,

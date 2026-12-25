@@ -104,8 +104,16 @@ pub fn kind_for(path: &Path) -> Kind {
     }
 }
 
+/// Biggest image read out of an archive for a preview.
+const MAX_ARCHIVED_IMAGE: usize = 64 << 20;
+
 /// Loads the right preview for `path`. Returns `None` if cancelled.
 pub fn load(path: &Path, cancel: &CancelToken) -> Option<Preview> {
+    if path.symlink_metadata().is_err()
+        && let Some((archive, inner)) = ferrite_core::archive::split(path)
+    {
+        return load_archived(path, &archive, &inner, cancel);
+    }
     match kind_for(path) {
         Kind::Image => image::load(path, cancel),
         Kind::Archive(format) => archive::load(path, format, cancel),
@@ -124,9 +132,84 @@ pub fn load(path: &Path, cancel: &CancelToken) -> Option<Preview> {
     }
 }
 
+/// A preview of a file inside an archive, read from the archive.
+fn load_archived(
+    path: &Path,
+    archive: &Path,
+    inner: &str,
+    cancel: &CancelToken,
+) -> Option<Preview> {
+    let limits = text::Limits::default();
+    let max = match kind_for(path) {
+        Kind::Image => MAX_ARCHIVED_IMAGE,
+        Kind::Archive(_) => {
+            return Some(Preview::Unavailable(
+                "An archive inside an archive: extract it to look inside".to_owned(),
+            ));
+        }
+        Kind::Pdf => {
+            return Some(Preview::Unavailable(
+                "Extract this PDF to preview it".to_owned(),
+            ));
+        }
+        Kind::Markdown | Kind::Text => limits.max_bytes,
+    };
+    let (bytes, more) = match ferrite_core::archive::read(archive, inner, max) {
+        Ok(read) => read,
+        Err(e) => return Some(Preview::Failed(e.to_string())),
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+    match kind_for(path) {
+        Kind::Image if more => Some(Preview::Unavailable(
+            "Too large to preview from inside the archive".to_owned(),
+        )),
+        Kind::Image => image::load_bytes(&bytes, cancel),
+        Kind::Markdown => match text::from_bytes(&bytes, more, limits) {
+            Preview::Text { lines, truncated } => Some(Preview::Markdown {
+                blocks: markdown::parse(&lines.join("\n")),
+                truncated,
+            }),
+            other => Some(other),
+        },
+        _ => match text::from_bytes(&bytes, more, limits) {
+            Preview::Text { lines, truncated } => code::highlight(path, lines, truncated, cancel),
+            other => Some(other),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_files_inside_archives() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let z = tmp.path().join("pack.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&z).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("docs/a.md", opts).unwrap();
+        zip.write_all(b"# Inside").unwrap();
+        zip.start_file("src/main.rs", opts).unwrap();
+        zip.write_all(b"fn main() {}").unwrap();
+        zip.finish().unwrap();
+        let cancel = CancelToken::new();
+        assert!(matches!(
+            load(&z.join("docs").join("a.md"), &cancel),
+            Some(Preview::Markdown { .. })
+        ));
+        assert!(matches!(
+            load(&z.join("src").join("main.rs"), &cancel),
+            Some(Preview::Code { .. })
+        ));
+        assert!(matches!(
+            load(&z.join("nope.txt"), &cancel),
+            Some(Preview::Failed(_))
+        ));
+    }
 
     #[test]
     fn kinds_by_name() {

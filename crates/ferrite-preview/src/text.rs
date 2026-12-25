@@ -38,17 +38,23 @@ pub fn load_text(path: &Path, cancel: &CancelToken, limits: Limits) -> Option<Pr
         Err(err) => return Some(Preview::Failed(err.to_string())),
     };
     let (bytes, truncated) = bytes;
+    Some(from_bytes(&bytes, truncated, limits))
+}
+
+/// A text preview of bytes already read; `truncated` says the source had
+/// more.
+pub fn from_bytes(bytes: &[u8], truncated: bool, limits: Limits) -> Preview {
     if bytes.is_empty() {
-        return Some(Preview::Empty);
+        return Preview::Empty;
     }
     if bytes[..bytes.len().min(BINARY_SNIFF)].contains(&0) {
-        return Some(Preview::Binary);
+        return Preview::Binary;
     }
-    let (lines, cut) = split_lines(&decode(&bytes, truncated), limits);
-    Some(Preview::Text {
+    let (lines, cut) = split_lines(&decode(bytes, truncated), limits);
+    Preview::Text {
         lines,
         truncated: truncated || cut,
-    })
+    }
 }
 
 /// Reads up to `max` bytes. `Ok(None)` means cancelled; the flag says whether

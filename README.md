@@ -37,7 +37,7 @@ Runs on **Windows, Linux and macOS**.
   - code with syntax highlighting;
   - Markdown, with `$…$` and `$$…$$` math shown as Unicode (∑, √, ℝ, x²);
   - images (with resolution and size);
-  - zip/tar/tar.gz contents, without extracting;
+  - zip/tar/tar.gz contents, without extracting; `l`/`Enter` browses into an archive like a folder (files preview from inside it), `Shift+E` extracts here, "Extract to…" asks where (unsafe `..` paths are refused);
   - the first page of PDFs (optional);
   - plain text.
 - **Tabs and tiling panes:** split vertically or horizontally, each pane with

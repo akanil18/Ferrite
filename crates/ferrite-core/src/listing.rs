@@ -116,6 +116,9 @@ pub fn list_dir_with(
 ) {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
+        Err(_) if let Some((archive, inner)) = crate::archive::split(dir) => {
+            return list_archive(&archive, &inner, opts, keep, cancel, sink);
+        }
         Err(err) => {
             if !cancel.is_cancelled() {
                 sink(ListingMsg::Failed(err.to_string()));
@@ -157,6 +160,39 @@ pub fn list_dir_with(
         sink(ListingMsg::Hidden(left_out));
         sink(ListingMsg::Done(entries));
     }
+}
+
+/// Lists the folder `inner` of an archive (read from the archive itself).
+fn list_archive(
+    archive: &Path,
+    inner: &str,
+    opts: ListOptions,
+    keep: Option<&str>,
+    cancel: &CancelToken,
+    mut sink: impl FnMut(ListingMsg),
+) {
+    let listed = crate::archive::items(archive).map(|items| crate::archive::list(&items, inner));
+    if cancel.is_cancelled() {
+        return;
+    }
+    let all = match listed {
+        Ok(Some(all)) => all,
+        Ok(None) => {
+            return sink(ListingMsg::Failed(format!(
+                "{inner} is not a folder in the archive"
+            )));
+        }
+        Err(e) => return sink(ListingMsg::Failed(format!("Can't read the archive: {e}"))),
+    };
+    let total = all.len();
+    let mut entries: Vec<Entry> = all
+        .into_iter()
+        .filter(|e| opts.shows(e) || keep == Some(e.name.as_str()))
+        .collect();
+    let left_out = total - entries.len();
+    sort_entries_by(&mut entries, opts.sort, &|_| None);
+    sink(ListingMsg::Hidden(left_out));
+    sink(ListingMsg::Done(entries));
 }
 
 /// Reads one entry. On Windows the metadata comes from the directory scan
@@ -212,6 +248,37 @@ fn file_attributes(_meta: &fs::Metadata) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_folders_inside_archives() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let z = tmp.path().join("pack.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&z).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for name in ["b.txt", "docs/a.md", "docs/.hidden"] {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(b"x").unwrap();
+        }
+        zip.finish().unwrap();
+        let listed = |dir: &Path| {
+            let mut out = Vec::new();
+            list_dir_opts(
+                dir,
+                ListOptions::default(),
+                None,
+                &CancelToken::new(),
+                |m| {
+                    if let ListingMsg::Done(e) = m {
+                        out = e.into_iter().map(|e| e.name).collect();
+                    }
+                },
+            );
+            out
+        };
+        assert_eq!(listed(&z), ["docs", "b.txt"]);
+        assert_eq!(listed(&z.join("docs")), ["a.md"]);
+    }
     use std::collections::BTreeSet;
 
     fn collect(dir: &Path, timing: StreamTiming) -> Vec<ListingMsg> {

@@ -168,6 +168,8 @@ pub struct FerriteApp {
     renaming_workspace: Option<usize>,
     /// `prompt` holds the largest-files filter.
     filtering_largest: bool,
+    /// What "Extract to…" extracts, while `prompt` asks where.
+    extract_to: Option<Vec<PathBuf>>,
     /// CSV waiting for `prompt` to name its file.
     export_csv: Option<String>,
     /// The last workspace deleted in the picker, for Ctrl+Z.
@@ -272,6 +274,7 @@ impl FerriteApp {
             new_menu: None,
             conflict_view: ConflictView::default(),
             drives: None,
+            extract_to: None,
             confirm: None,
             empty_bin_when_loaded: false,
             preset_picker: None,
@@ -1547,6 +1550,8 @@ impl FerriteApp {
             }
             Action::NewShortcut => self.new_shortcut(),
             Action::Compress => self.compress(),
+            Action::ExtractHere => self.extract_here(),
+            Action::ExtractTo => self.ask_extract_to(),
             Action::Refresh => self.explorer.refresh(None),
             Action::Search => {
                 if self.index.is_some() {
@@ -1888,6 +1893,124 @@ impl FerriteApp {
             Some(Choice::File(kind)) => self.new_file(kind),
             None => {}
         }
+    }
+
+    /// Extracts the selected archives next to themselves (each into a new
+    /// folder named after it), or, inside an archive, the selected items
+    /// into the folder holding the archive.
+    fn extract_here(&mut self) {
+        let targets = self.explorer.targets();
+        let Some(dir) = self.explorer.current.dir.clone() else {
+            return;
+        };
+        if let Some(outside) =
+            archive_ancestor(&dir).and_then(|a| a.parent().map(Path::to_path_buf))
+        {
+            self.extract_into(targets, outside);
+            return;
+        }
+        let mut names = self.current_names();
+        let mut ops = Vec::new();
+        for archive in targets
+            .into_iter()
+            .filter(|t| ferrite_core::archive::is_archive(t))
+        {
+            let name = archive_stem(&archive);
+            let dest = unique_destination(&dir, &name, |p| {
+                p.file_name()
+                    .is_some_and(|n| names.iter().any(|e| same_name(e, &n.to_string_lossy())))
+            });
+            names.push(
+                dest.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            ops.push(Op::Extract {
+                archive,
+                inner: String::new(),
+                dest,
+            });
+        }
+        if ops.is_empty() {
+            self.toasts
+                .info("Select a zip, tar or tar.gz archive to extract");
+            return;
+        }
+        self.file_ops.request(Request::Run {
+            ops,
+            label: None,
+            select: None,
+        });
+    }
+
+    /// Asks which folder to extract the selection into.
+    fn ask_extract_to(&mut self) {
+        let targets = self.explorer.targets();
+        let Some(dir) = self.explorer.current.dir.clone() else {
+            return;
+        };
+        let inside = archive_ancestor(&dir);
+        let archives = targets.iter().all(|t| ferrite_core::archive::is_archive(t));
+        if targets.is_empty() || inside.is_none() && !archives {
+            self.toasts
+                .info("Select a zip, tar or tar.gz archive, or items inside one");
+            return;
+        }
+        let suggest = match (&inside, targets.as_slice()) {
+            (Some(archive), _) => archive.parent().unwrap_or(&dir).to_path_buf(),
+            (None, [one]) => self
+                .free_path(&archive_stem(one))
+                .unwrap_or_else(|| dir.clone()),
+            (None, _) => dir.clone(),
+        };
+        self.renaming_workspace = None;
+        self.extract_to = Some(targets);
+        self.prompt = Some(Prompt::new(
+            "Extract to…",
+            suggest.to_string_lossy().into_owned(),
+            "A new folder for the contents (several archives get a subfolder each)".to_owned(),
+        ));
+    }
+
+    /// Extracts `sources` into the folder `dest`: items inside an archive
+    /// are copied out (asking about clashes); a single archive's contents
+    /// go straight into `dest`, several archives get a folder each.
+    fn extract_into(&mut self, sources: Vec<PathBuf>, dest: PathBuf) {
+        let on_disk = sources.iter().all(|t| ferrite_core::archive::is_archive(t))
+            && self
+                .explorer
+                .current
+                .dir
+                .as_deref()
+                .is_none_or(|d| archive_ancestor(d).is_none());
+        if !on_disk {
+            self.file_ops.request(Request::Transfer {
+                sources,
+                dest,
+                copy: true,
+            });
+            return;
+        }
+        let ops = match sources.as_slice() {
+            [one] => vec![Op::Extract {
+                archive: one.clone(),
+                inner: String::new(),
+                dest,
+            }],
+            _ => sources
+                .into_iter()
+                .map(|archive| Op::Extract {
+                    dest: dest.join(archive_stem(&archive)),
+                    archive,
+                    inner: String::new(),
+                })
+                .collect(),
+        };
+        self.file_ops.request(Request::Run {
+            ops,
+            label: None,
+            select: None,
+        });
     }
 
     fn compress(&mut self) {
@@ -3111,11 +3234,16 @@ impl FerriteApp {
                     self.renaming_workspace = None;
                     self.filtering_largest = false;
                     self.export_csv = None;
+                    self.extract_to = None;
                 }
                 prompt::Outcome::Submit(name) => {
                     self.prompt = None;
                     if let Some(text) = self.export_csv.take() {
                         self.write_csv(&name, text);
+                        return;
+                    }
+                    if let Some(sources) = self.extract_to.take() {
+                        self.extract_into(sources, PathBuf::from(name));
                         return;
                     }
                     if std::mem::take(&mut self.filtering_largest) {
@@ -3364,6 +3492,32 @@ impl FerriteApp {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
+}
+
+/// The archive a path leads into, judged by names only (no disk access):
+/// the nearest ancestor (or the path itself) named like an archive.
+fn archive_ancestor(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|a| ferrite_core::archive::is_archive(a))
+        .map(Path::to_path_buf)
+}
+
+/// `pack.tar.gz` -> `pack`: the folder name to extract an archive into.
+fn archive_stem(archive: &Path) -> String {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lower = name.to_lowercase();
+    for ext in [".tar.gz", ".tgz", ".tar"] {
+        if lower.ends_with(ext) {
+            return name[..name.len() - ext.len()].to_owned();
+        }
+    }
+    archive
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(name)
 }
 
 /// The strip above a split pane: its folder, in ember when focused.
@@ -4143,6 +4297,53 @@ mod tests {
         assert!(app.confirm.is_none());
         app.dispatch(Action::RecycleBin);
         assert!(!app.timeline_active, "the same key closes it");
+    }
+
+    #[test]
+    fn archives_browse_as_folders_extract_and_undo() {
+        use std::io::Write;
+        let (tmp, _trash, mut app) = app_with_trash();
+        let z = tmp.path().join("pack.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&z).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, text) in [("docs/a.md", "# A"), ("notes.txt", "hello")] {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        app.explorer.refresh(Some("pack.zip".to_owned()));
+        app.settle();
+        assert_eq!(selected(&app), "pack.zip");
+
+        // Enter browses into it like a folder.
+        app.dispatch(Action::Open);
+        app.settle();
+        assert_eq!(app.explorer.current.dir.as_deref(), Some(z.as_path()));
+        assert_eq!(names(&app), ["docs", "notes.txt"]);
+
+        // Extract here, inside an archive: copies out next to the archive.
+        app.dispatch(Action::Last);
+        app.dispatch(Action::ExtractHere);
+        app.settle();
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("notes.txt")).unwrap(),
+            "hello"
+        );
+
+        // Back out and extract the whole archive into "pack".
+        app.dispatch(Action::Parent);
+        app.settle();
+        assert_eq!(selected(&app), "pack.zip");
+        app.dispatch(Action::ExtractHere);
+        app.settle();
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("pack/docs/a.md")).unwrap(),
+            "# A"
+        );
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert!(!tmp.path().join("pack").exists());
+        assert!(z.exists());
     }
 
     #[test]

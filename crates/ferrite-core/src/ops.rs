@@ -36,6 +36,12 @@ pub enum Op {
     },
     /// Create a shortcut (`.lnk`) on Windows, a symlink elsewhere.
     Link { target: PathBuf, path: PathBuf },
+    /// Extract `inner` of `archive` (all of it when empty) to `dest`.
+    Extract {
+        archive: PathBuf,
+        inner: String,
+        dest: PathBuf,
+    },
 }
 
 impl Op {
@@ -51,7 +57,7 @@ impl Op {
             Op::Restore { path } => Op::Trash { path: path.clone() },
             Op::CreateDir { path } => Op::RemoveDir { path: path.clone() },
             Op::RemoveDir { path } => Op::CreateDir { path: path.clone() },
-            Op::Zip { dest, .. } => Op::Trash { path: dest.clone() },
+            Op::Zip { dest, .. } | Op::Extract { dest, .. } => Op::Trash { path: dest.clone() },
             Op::CreateFile { path, .. } | Op::Link { path, .. } => Op::Trash { path: path.clone() },
         }
     }
@@ -66,7 +72,7 @@ impl Op {
             | Op::Restore { path }
             | Op::CreateDir { path }
             | Op::RemoveDir { path } => parent(path).into_iter().collect(),
-            Op::Zip { dest, .. } => parent(dest).into_iter().collect(),
+            Op::Zip { dest, .. } | Op::Extract { dest, .. } => parent(dest).into_iter().collect(),
             Op::CreateFile { path, .. } | Op::Link { path, .. } => {
                 parent(path).into_iter().collect()
             }
@@ -298,6 +304,11 @@ fn run(op: &Op, trash: &dyn TrashBackend) -> io::Result<()> {
             ensure_free(path)?;
             make_link(target, path)
         }
+        Op::Extract {
+            archive,
+            inner,
+            dest,
+        } => crate::archive::extract(archive, inner, dest, &|p| trash.trash(p)),
     }
 }
 
@@ -416,6 +427,9 @@ pub fn describe(op: &Op) -> String {
         Op::Link { target, path } => {
             format!("Created {} to {}", file_name(path), file_name(target))
         }
+        Op::Extract { archive, dest, .. } => {
+            format!("Extracted {} to {}", file_name(archive), dir_name(dest))
+        }
     }
 }
 
@@ -475,6 +489,7 @@ pub fn describe_undo(ops: &[Op]) -> String {
         | [Op::Zip { dest: gone, .. }]
         | [Op::CreateFile { path: gone, .. }]
         | [Op::Link { path: gone, .. }]
+        | [Op::Extract { dest: gone, .. }]
         | [Op::CreateDir { path: gone }]
         | [Op::Restore { path: gone }] => format!("Undone: removed {}", file_name(gone)),
         [Op::RemoveDir { path }] => format!("Undone: {} is back", file_name(path)),
@@ -632,6 +647,18 @@ pub fn plan_transfer_with(
             OnClash::KeepBoth => unique_destination(dest_dir, &name, taken),
         };
         planned.push(to.clone());
+        // Out of an archive: extract (an archive is read-only, so a move
+        // copies too).
+        if from.symlink_metadata().is_err()
+            && let Some((archive, inner)) = crate::archive::split(from)
+        {
+            ops.push(Op::Extract {
+                archive,
+                inner,
+                dest: to,
+            });
+            continue;
+        }
         ops.push(if copy {
             Op::Copy {
                 from: from.clone(),
