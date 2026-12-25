@@ -42,6 +42,9 @@ pub enum Request {
         limit: usize,
         only: Option<Arc<HashSet<String>>>,
     },
+    /// Stop measuring and watching anything under `root` (a drive that is
+    /// about to be ejected).
+    Release { root: PathBuf },
     /// Panics inside the service (tests of the supervisor).
     #[cfg(test)]
     Crash,
@@ -286,6 +289,16 @@ impl IndexHandle {
             dir: dir.to_path_buf(),
         });
         id
+    }
+
+    /// Lets go of `root` (a drive about to be ejected): cancels a size walk
+    /// there and stops watching it.
+    pub fn release(&mut self, root: &Path) {
+        self.next_id += 1;
+        self.latest_sizes.store(self.next_id, Ordering::Relaxed);
+        let _ = self.tx.send(Request::Release {
+            root: root.to_path_buf(),
+        });
     }
 
     pub fn try_recv(&self) -> Option<Response> {
@@ -574,6 +587,7 @@ impl Service {
                 self.send(Response::Recent { id, files });
             }
             Request::Sizes { id, dir } => self.sizes(id, dir),
+            Request::Release { root } => self.release(&root),
             Request::Types { id, dir } => {
                 let covered = !self.options.is_skipped(&dir.join("x"));
                 let types = if covered {
@@ -660,6 +674,24 @@ impl Service {
     /// `node_modules`, or everything when `dir` is outside the indexed
     /// roots. Each finished folder is sent as an update. A repeat request
     /// for the folder being measured keeps the running walk.
+    /// Drops the size job and watcher when they are under `root`.
+    fn release(&mut self, root: &Path) {
+        if self
+            .size_watch
+            .as_ref()
+            .is_some_and(|w| w.dir.starts_with(root))
+        {
+            self.size_watch = None;
+        }
+        if self
+            .size_job
+            .as_ref()
+            .is_some_and(|j| j.sizes.dir.starts_with(root))
+        {
+            self.size_job = None;
+        }
+    }
+
     fn sizes(&mut self, id: u64, dir: PathBuf) {
         if self.latest_sizes.load(Ordering::Relaxed) != id {
             return;
@@ -1030,6 +1062,32 @@ mod tests {
             matches!(r, Response::Sizes { id: i, sizes }
                 if *i == id && sizes.complete && sizes.get(expect.0) == Some(expect.1))
         });
+    }
+
+    #[test]
+    fn released_folders_are_no_longer_watched() {
+        let roots = tempfile::tempdir().unwrap();
+        let mut handle =
+            IndexHandle::start(CrawlOptions::new(vec![roots.path().to_path_buf()]), || {});
+        wait_for(&handle, |r| {
+            matches!(r, Response::Progress { done: true, .. })
+        });
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir_all(other.path().join("x")).unwrap();
+        let id = handle.sizes(other.path());
+        wait_for(
+            &handle,
+            |r| matches!(r, Response::Sizes { id: i, sizes } if *i == id && sizes.complete),
+        );
+        handle.release(other.path());
+        std::thread::sleep(Duration::from_millis(200));
+        fs::write(other.path().join("x/f"), [0u8; 5]).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            if let Some(Response::Sizes { .. }) = handle.recv_timeout(Duration::from_millis(100)) {
+                panic!("a released folder was measured again");
+            }
+        }
     }
 
     #[test]

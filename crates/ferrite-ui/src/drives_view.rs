@@ -23,6 +23,8 @@ pub enum Outcome {
     Browse(PathBuf),
     /// Open this drive's disk map.
     Analyze(PathBuf),
+    /// Eject this drive.
+    Eject(PathBuf),
 }
 
 #[derive(Default)]
@@ -81,7 +83,7 @@ impl DrivesView {
         self.pump();
         ctx.request_repaint_after(Duration::from_millis(500));
         let n = self.drives.len();
-        let (esc, enter, analyze, delta) = ctx.input_mut(|i| {
+        let (esc, enter, analyze, eject, delta) = ctx.input_mut(|i| {
             let mut delta = 0isize;
             for (key, d) in [
                 (Key::ArrowDown, 1),
@@ -97,6 +99,7 @@ impl DrivesView {
                 i.consume_key(Modifiers::NONE, Key::Escape),
                 i.consume_key(Modifiers::NONE, Key::Enter) | i.consume_key(Modifiers::NONE, Key::L),
                 i.consume_key(Modifiers::NONE, Key::A),
+                ferrite_core::eject::SUPPORTED && i.consume_key(Modifiers::NONE, Key::E),
                 delta,
             )
         });
@@ -152,9 +155,13 @@ impl DrivesView {
                 finder::divider(ui);
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("Enter opens · A disk map · Esc closes")
-                        .font(theme::mono_font(theme::STATUS_FONT_SIZE))
-                        .color(theme::text_dim()),
+                    egui::RichText::new(if ferrite_core::eject::SUPPORTED {
+                        "Enter opens · A disk map · E eject · Esc closes"
+                    } else {
+                        "Enter opens · A disk map · Esc closes"
+                    })
+                    .font(theme::mono_font(theme::STATUS_FONT_SIZE))
+                    .color(theme::text_dim()),
                 );
                 ui.add_space(4.0);
             },
@@ -162,9 +169,10 @@ impl DrivesView {
         if let Some(outcome) = chosen {
             return outcome;
         }
-        match (self.selected(), enter, analyze) {
-            (Some(d), true, _) => Outcome::Browse(d.root.clone()),
-            (Some(d), _, true) => Outcome::Analyze(d.root.clone()),
+        match (self.selected(), enter, analyze, eject) {
+            (Some(d), true, _, _) => Outcome::Browse(d.root.clone()),
+            (Some(d), _, true, _) => Outcome::Analyze(d.root.clone()),
+            (Some(d), _, _, true) => Outcome::Eject(d.root.clone()),
             _ => Outcome::Open,
         }
     }

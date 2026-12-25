@@ -21,6 +21,8 @@ pub enum Outcome {
     None,
     Open(PathBuf),
     Unpin(PathBuf),
+    /// The eject button of this drive.
+    Eject(PathBuf),
     RecycleBin,
 }
 
@@ -30,6 +32,8 @@ struct Place<'a> {
     path: Option<&'a Path>,
     /// Used share for drives.
     fill: Option<f32>,
+    /// Draw an eject button (removable drives).
+    eject: bool,
 }
 
 #[derive(Default)]
@@ -67,8 +71,10 @@ impl Sidebar {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 let mut row = |ui: &mut Ui, place: Place, pinned: bool| {
                     let hit = place.path.is_some() && place.path == current;
-                    let (r, clicked, secondary) = place_row(ui, &place, hit);
-                    if let Some(path) = place.path {
+                    let (r, clicked, secondary, eject) = place_row(ui, &place, hit);
+                    if let (true, Some(path)) = (eject, place.path) {
+                        outcome = Outcome::Eject(path.to_path_buf());
+                    } else if let Some(path) = place.path {
                         zones.push(DropZone {
                             rect: r,
                             dir: path.to_path_buf(),
@@ -105,6 +111,8 @@ impl Sidebar {
                         title: drive.title(),
                         path: Some(&drive.root),
                         fill: Some(drive.fill()),
+                        eject: ferrite_core::eject::SUPPORTED
+                            && drive.kind == ferrite_core::drives::Kind::Removable,
                     };
                     row(ui, place, false);
                 }
@@ -114,6 +122,7 @@ impl Sidebar {
                         title: "Recycle Bin".into(),
                         path: None,
                         fill: None,
+                        eject: false,
                     };
                     row(ui, place, false);
                 }
@@ -143,6 +152,7 @@ fn folder_place<'a>(path: &'a Path, title: Option<&str>) -> Place<'a> {
         title,
         path: Some(path),
         fill: None,
+        eject: false,
     }
 }
 
@@ -172,8 +182,9 @@ fn header(ui: &mut Ui, text: &str) {
     );
 }
 
-/// One row. Returns its rect, whether it was clicked and right-clicked.
-fn place_row(ui: &mut Ui, place: &Place, current: bool) -> (Rect, bool, bool) {
+/// One row. Returns its rect, whether it was clicked, right-clicked, and
+/// whether its eject button was clicked.
+fn place_row(ui: &mut Ui, place: &Place, current: bool) -> (Rect, bool, bool, bool) {
     let height = if place.fill.is_some() {
         theme::SIDEBAR_ROW_HEIGHT + 8.0
     } else {
@@ -209,7 +220,10 @@ fn place_row(ui: &mut Ui, place: &Place, current: bool) -> (Rect, bool, bool) {
     } else {
         theme::text()
     };
-    let max = rect.right() - text_left - 6.0;
+    let button = place
+        .eject
+        .then(|| Rect::from_center_size(pos2(rect.right() - 16.0, cy), vec2(24.0, 24.0)));
+    let max = button.map_or(rect.right(), |b| b.left()) - text_left - 6.0;
     let mut job = egui::text::LayoutJob::simple_singleline(
         place.title.clone(),
         theme::ui_font(theme::SIDEBAR_FONT_SIZE),
@@ -227,11 +241,53 @@ fn place_row(ui: &mut Ui, place: &Place, current: bool) -> (Rect, bool, bool) {
         let bar = Rect::from_min_size(track.min, vec2(track.width() * fill.clamp(0.0, 1.0), 4.0));
         painter.rect_filled(bar, 2.0, theme::ember());
     }
+    let ejected = button.is_some_and(|b| eject_button(ui, b));
     let response = match place.path {
         Some(path) => response.on_hover_text(path.display().to_string()),
         None => response,
     };
-    (rect, response.clicked(), response.secondary_clicked())
+    (
+        rect,
+        response.clicked() && !ejected,
+        response.secondary_clicked(),
+        ejected,
+    )
+}
+
+/// A small eject symbol (triangle over a bar). True when clicked.
+fn eject_button(ui: &Ui, rect: Rect) -> bool {
+    let response = ui
+        .interact(
+            rect,
+            ui.id().with(("eject", rect.min.y as i32)),
+            Sense::click(),
+        )
+        .on_hover_text("Eject");
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, theme::ROW_RADIUS, theme::hover_fill());
+    }
+    let color = if response.hovered() {
+        theme::ember()
+    } else {
+        theme::text_dim()
+    };
+    let c = rect.center();
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pos2(c.x, c.y - 6.0),
+            pos2(c.x + 6.0, c.y + 1.0),
+            pos2(c.x - 6.0, c.y + 1.0),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+    painter.rect_filled(
+        Rect::from_min_max(pos2(c.x - 6.0, c.y + 3.5), pos2(c.x + 6.0, c.y + 5.5)),
+        0.0,
+        color,
+    );
+    response.clicked()
 }
 
 #[cfg(test)]

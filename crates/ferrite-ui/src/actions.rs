@@ -52,6 +52,7 @@ pub enum Action {
     ToggleSizeBars,
     DiskMap,
     FrameStats,
+    Eject,
     PinFolder,
     ToggleSidebar,
     ContextMenu,
@@ -129,6 +130,7 @@ impl Action {
         Action::DiskMap,
         Action::ToggleSizeBars,
         Action::FrameStats,
+        Action::Eject,
         Action::PinFolder,
         Action::ToggleSidebar,
         Action::ContextMenu,
@@ -265,6 +267,7 @@ impl Action {
             Action::ToggleSizeBars => "toggle_size_bars",
             Action::DiskMap => "disk_map",
             Action::FrameStats => "frame_stats",
+            Action::Eject => "eject",
             Action::PinFolder => "pin_folder",
             Action::ToggleSidebar => "toggle_sidebar",
             Action::ContextMenu => "context_menu",
@@ -379,6 +382,7 @@ impl Action {
             Action::ToggleSizeBars => "Toggle size bars",
             Action::DiskMap => "Disk map (treemap of this folder)",
             Action::FrameStats => "Show frame times",
+            Action::Eject => "Eject drive",
             Action::PinFolder => "Pin / unpin folder in sidebar",
             Action::ToggleSidebar => "Toggle sidebar",
             Action::ContextMenu => "Context menu",
@@ -451,7 +455,7 @@ impl Action {
         if bin {
             return ferrite_core::bin::SUPPORTED;
         }
-        cfg!(windows) || !matches!(self, Action::OpenWith | Action::RunAsAdmin)
+        cfg!(windows) || !matches!(self, Action::OpenWith | Action::RunAsAdmin | Action::Eject)
     }
 
     pub fn from_id(id: &str) -> Option<Action> {

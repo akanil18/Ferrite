@@ -145,6 +145,10 @@ pub struct FerriteApp {
     /// App-level jobs: file operations, path completion, saving state.
     workers: Workers,
     terminal: Option<Terminal>,
+    /// Hears Windows asking to remove a drive (Safely Remove, Eject).
+    drive_listener: Option<ferrite_core::eject::Listener>,
+    /// Ejects running on a helper thread: the drive and how it went.
+    ejects: Option<crossbeam_channel::Receiver<(PathBuf, Result<(), String>)>>,
     terminal_open: bool,
     /// The next folder change is a pane switch, not a visit.
     skip_visit: bool,
@@ -331,6 +335,13 @@ impl FerriteApp {
             plugins_loaded: false,
             config: None,
             dir_watch: DirWatcher::start(workers.waker()).ok(),
+            // Tests never hold handles on real drives.
+            drive_listener: if cfg!(test) {
+                None
+            } else {
+                ferrite_core::eject::Listener::start(workers.waker())
+            },
+            ejects: None,
             launcher: Launcher::new(workers.waker()),
             sys_clip: SysClip::new(workers.waker()),
             config_texts: BTreeMap::new(),
@@ -929,6 +940,81 @@ impl FerriteApp {
         self.pump_launches();
         self.pump_clipboard();
         self.pump_bin();
+        self.pump_drives();
+    }
+
+    /// Lets go of drives Windows wants to remove, and reports ejects.
+    fn pump_drives(&mut self) {
+        while let Some(leaving) = self.drive_listener.as_ref().and_then(|l| l.try_recv()) {
+            self.release_drive(&leaving.root);
+            let _ = leaving.done.send(());
+        }
+        let Some((root, result)) = self.ejects.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.ejects = None;
+        let name = root.display().to_string();
+        match result {
+            Ok(()) => self.toasts.info(format!("{name} can be removed safely")),
+            Err(why) => self.toasts.error(format!("{name}: {why}")),
+        }
+    }
+
+    /// Moves everything off `root` so Windows can eject it: panes there go
+    /// home, the terminal leaves, and watchers and size walks stop.
+    fn release_drive(&mut self, root: &Path) {
+        let home = self.home.clone().unwrap_or_else(|| PathBuf::from("/"));
+        if home.starts_with(root) {
+            return;
+        }
+        let explorers = std::iter::once(&mut self.explorer).chain(self.panes.values_mut());
+        for ex in explorers {
+            if ex
+                .current
+                .dir
+                .as_deref()
+                .is_some_and(|d| d.starts_with(root))
+            {
+                ex.navigate_to(home.clone(), None);
+            }
+        }
+        if let Some(term) = &mut self.terminal
+            && term.cwd.as_deref().is_none_or(|d| d.starts_with(root))
+        {
+            term.follow(&home);
+        }
+        if let Some(index) = &mut self.index {
+            index.release(root);
+        }
+        self.sizes_for = None;
+        self.pump_dir_watch();
+    }
+
+    /// Ejects the drive at `root` on a helper thread, after letting go of it.
+    fn eject(&mut self, root: PathBuf) {
+        if self.ejects.is_some() {
+            return;
+        }
+        self.release_drive(&root);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let waker = self.workers.waker();
+        let spawned = std::thread::Builder::new()
+            .name("ferrite-eject-drive".into())
+            .spawn(move || {
+                // Give watchers and the shell a moment to let go.
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let result = if cfg!(test) {
+                    Err("not in tests".to_owned())
+                } else {
+                    ferrite_core::eject::eject(&root)
+                };
+                let _ = tx.send((root, result));
+                waker();
+            });
+        if spawned.is_ok() {
+            self.ejects = Some(rx);
+            self.toasts.info("Ejecting…");
+        }
     }
 
     /// Opens files the explorers asked to open, and reports launches.
@@ -1582,6 +1668,23 @@ impl FerriteApp {
             Action::ToggleSidebar => {
                 self.ui_state.sidebar = !self.ui_state.sidebar;
                 self.ui_state_dirty = true;
+            }
+            Action::Eject => {
+                let root = self
+                    .explorer
+                    .current
+                    .dir
+                    .as_deref()
+                    .and_then(|d| d.ancestors().last())
+                    .map(Path::to_path_buf);
+                match root {
+                    Some(root) if !self.home.as_deref().is_some_and(|h| h.starts_with(&root)) => {
+                        self.eject(root)
+                    }
+                    _ => self
+                        .toasts
+                        .error("This folder is not on a drive Ferrite can eject"),
+                }
             }
             Action::PinFolder => {
                 if let Some(dir) = self.pin_target() {
@@ -2672,6 +2775,7 @@ impl FerriteApp {
             }
             sidebar::Outcome::Unpin(dir) => self.toggle_pin(dir),
             sidebar::Outcome::RecycleBin => self.dispatch(Action::RecycleBin),
+            sidebar::Outcome::Eject(root) => self.eject(root),
         }
         body.with_min_x(side.right())
     }
@@ -3524,6 +3628,7 @@ impl FerriteApp {
                 self.explorer.navigate_to(root, None);
                 self.disk_map_active = true;
             }
+            drives_view::Outcome::Eject(root) => self.eject(root),
         }
     }
 
@@ -5409,6 +5514,36 @@ mod tests {
         } else {
             assert!(app.properties.is_some(), "Folder properties");
         }
+    }
+
+    #[test]
+    fn a_drive_being_removed_is_let_go() {
+        let drive = tree();
+        let home = tempfile::tempdir().unwrap();
+        let mut app = FerriteApp::new(
+            || {},
+            drive.path().join("src"),
+            Some(home.path().to_path_buf()),
+        );
+        app.settle();
+        app.release_drive(drive.path());
+        assert_eq!(app.explorer.current.dir.as_deref(), Some(home.path()));
+        app.settle();
+        let watched = app.dir_watch.as_ref().map(|w| w.watched().clone());
+        assert!(
+            watched
+                .unwrap_or_default()
+                .iter()
+                .all(|d| !d.starts_with(drive.path()))
+        );
+        // Ejecting reports back (tests never eject a real drive).
+        app.eject(drive.path().to_path_buf());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.ejects.is_some() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.pump_drives();
+        }
+        assert!(app.ejects.is_none());
     }
 
     #[test]
