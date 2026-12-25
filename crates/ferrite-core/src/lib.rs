@@ -34,6 +34,7 @@ pub mod rename;
 pub mod settings;
 pub mod shell_menu;
 pub mod shortcut;
+pub mod size_tree;
 pub mod space_history;
 pub mod sys_clipboard;
 pub mod tags;

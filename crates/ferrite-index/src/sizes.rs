@@ -7,6 +7,7 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use ferrite_core::size_tree::Node;
 use rayon::prelude::*;
 
 use crate::index::Record;
@@ -304,6 +305,93 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// The files under `dir` (any depth) as paths relative to it, with sizes.
+pub fn files_under(dir: &Path, records: &[Record]) -> Vec<(Box<str>, u64)> {
+    let dir = dir.to_string_lossy();
+    let start = dir.trim_end_matches(['/', '\\']).len() + 1;
+    records
+        .par_iter()
+        .filter(|r| !r.is_dir && crate::index::is_under(&r.path, &dir))
+        .map(|r| (r.path[start..].into(), r.size))
+        .collect()
+}
+
+/// One folder found by [`walk_tree`]. Ids grow downwards: a folder's is
+/// always bigger than its parent's.
+struct WalkedFolder {
+    id: usize,
+    parent: usize,
+    name: String,
+    children: Vec<Node>,
+}
+
+/// Every file under `dir` with its size, as a tree. Reads the disk the way
+/// [`walk_total`] does; `None` when `cancelled` turns true.
+pub fn walk_tree(dir: &Path, name: &str, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Node> {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let walk = TreeWalk {
+        next_id: &AtomicU64::new(1),
+        stop: &AtomicBool::new(false),
+        cancelled,
+        found: &tx,
+    };
+    crate::pool::for_path(dir)
+        .scope(|scope| walk.folder(scope, dir.to_path_buf(), name.to_owned(), 0, 0));
+    if walk.stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut folders: Vec<WalkedFolder> = rx.try_iter().collect();
+    // Bottom-up: each folder is complete before it joins its parent.
+    folders.sort_unstable_by_key(|f| f.id);
+    while let Some(folder) = folders.pop() {
+        let node = Node::folder(&folder.name, folder.children);
+        if folder.id == 0 {
+            return Some(node);
+        }
+        // Ids have no gaps, so they are positions too.
+        folders[folder.parent].children.push(node);
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct TreeWalk<'a> {
+    next_id: &'a AtomicU64,
+    stop: &'a AtomicBool,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+    found: &'a crossbeam_channel::Sender<WalkedFolder>,
+}
+
+impl<'a> TreeWalk<'a> {
+    fn folder(
+        self,
+        scope: &rayon::Scope<'a>,
+        dir: PathBuf,
+        name: String,
+        id: usize,
+        parent: usize,
+    ) {
+        if self.stop.load(Ordering::Relaxed) || (self.cancelled)() {
+            self.stop.store(true, Ordering::Relaxed);
+            return;
+        }
+        // An unreadable folder still reports itself, empty.
+        let (files, dirs) = list_children(&dir);
+        let children = files.iter().map(|(n, size)| Node::file(n, *size)).collect();
+        let _ = self.found.send(WalkedFolder {
+            id,
+            parent,
+            name,
+            children,
+        });
+        for name in dirs {
+            let child = self.next_id.fetch_add(1, Ordering::Relaxed) as usize;
+            let path = dir.join(&name);
+            scope.spawn(move |scope| self.folder(scope, path, name, child, id));
+        }
+    }
+}
+
 /// A folder's direct children split for measuring: files with their sizes,
 /// and the names of the child folders.
 pub fn list_children(dir: &Path) -> (Vec<(String, u64)>, Vec<String>) {
@@ -370,6 +458,29 @@ mod tests {
             &tmp.path().join("a")
         ));
         assert_eq!(walk_total(tmp.path(), &|| false), Some(10));
+    }
+
+    #[test]
+    fn walked_and_indexed_trees_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in ["a/b/c", "a/d", "e"] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        let files = [("a/b/c/deep.bin", 900), ("a/d/x", 30), ("top.txt", 5)];
+        let mut records = vec![rec("/elsewhere/z", 1, false)];
+        for (name, size) in files {
+            let path = tmp.path().join(Path::new(name).iter().collect::<PathBuf>());
+            std::fs::write(&path, vec![0u8; size]).unwrap();
+            records.push(Record::new(&path, size as u64, 0, false));
+        }
+        let mut walked = walk_tree(tmp.path(), "r", &|| false).unwrap();
+        assert_eq!((walked.size, walked.children.len()), (935, 3));
+        assert_eq!(&*walked.children[0].children[0].name, "b");
+        walked.prune(); // drops the empty folder, which the index list lacks
+        let listed = files_under(tmp.path(), &records);
+        let listed = listed.iter().map(|(p, s)| (&**p, *s)).collect();
+        assert_eq!(Node::from_files("r", listed).children, walked.children);
+        assert_eq!(walk_tree(tmp.path(), "r", &|| true), None);
     }
 
     #[test]
