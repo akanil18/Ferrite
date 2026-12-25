@@ -5817,7 +5817,11 @@ mod tests {
         app.settle();
         app.dispatch(Action::MountImage);
         let log = app.launcher.log.lock().unwrap().clone();
-        assert_eq!(log, [(Launch::Mount, image)]);
+        if Action::MountImage.available() {
+            assert_eq!(log, [(Launch::Mount, image)]);
+        } else {
+            assert!(log.is_empty(), "Windows only");
+        }
         app.toasts
             .link("Drive E: connected", tmp.path().to_path_buf());
         assert_eq!(app.toasts.last(), Some("Drive E: connected"));
