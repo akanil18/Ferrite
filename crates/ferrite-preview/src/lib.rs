@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ferrite_core::jobs::CancelToken;
+use ferrite_core::remote;
 
 pub mod archive;
 pub mod code;
@@ -107,8 +108,36 @@ pub fn kind_for(path: &Path) -> Kind {
 /// Biggest image read out of an archive for a preview.
 const MAX_ARCHIVED_IMAGE: usize = 64 << 20;
 
+/// Biggest file fetched from a server just to preview it, where the
+/// previewer needs all of it.
+const MAX_REMOTE: u64 = 32 << 20;
+
+/// A preview of a file on a server, by way of a temporary copy.
+fn load_remote(path: &Path, cancel: &CancelToken) -> Option<Preview> {
+    let max = match kind_for(path) {
+        // One more byte tells the previewer that there is more.
+        Kind::Text | Kind::Markdown => text::Limits::default().max_bytes as u64 + 1,
+        _ => match remote::stat(path) {
+            Ok(Some(stat)) if stat.len > MAX_REMOTE => {
+                return Some(Preview::Unavailable(
+                    "Too large to fetch from the server for a preview".to_owned(),
+                ));
+            }
+            _ => MAX_REMOTE,
+        },
+    };
+    match remote::TempCopy::fetch(path, Some(max), cancel) {
+        Ok(copy) => load(copy.path(), cancel),
+        Err(_) if cancel.is_cancelled() => None,
+        Err(e) => Some(Preview::Failed(e.to_string())),
+    }
+}
+
 /// Loads the right preview for `path`. Returns `None` if cancelled.
 pub fn load(path: &Path, cancel: &CancelToken) -> Option<Preview> {
+    if remote::is_remote(path) {
+        return load_remote(path, cancel);
+    }
     if path.symlink_metadata().is_err()
         && let Some((archive, inner)) = ferrite_core::archive::split(path)
     {
