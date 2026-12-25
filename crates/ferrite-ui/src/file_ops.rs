@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use ferrite_core::jobs::JobHandle;
-use ferrite_core::ops::{self, Op};
+use ferrite_core::ops::{self, OnClash, Op};
 use ferrite_core::undo::{Batch, UndoLog};
 
 use crate::workers::{Command, Event, Workers};
@@ -31,11 +31,43 @@ pub enum Request {
     Redo,
 }
 
+/// A copy or move into a folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    pub sources: Vec<PathBuf>,
+    pub dest: PathBuf,
+    pub copy: bool,
+}
+
+/// A transfer waiting for the user to say what to do with names that
+/// already exist in the destination.
+#[derive(Debug)]
+pub struct Conflict {
+    pub transfer: Transfer,
+    /// Clashing names, in order.
+    pub names: Vec<String>,
+    /// Choices made so far, one per name from the start.
+    pub choices: Vec<(String, OnClash)>,
+}
+
+impl Conflict {
+    /// The name being asked about.
+    pub fn current(&self) -> Option<&str> {
+        self.names.get(self.choices.len()).map(String::as_str)
+    }
+
+    /// Names still to decide, the current one included.
+    pub fn left(&self) -> usize {
+        self.names.len() - self.choices.len()
+    }
+}
+
 enum Kind {
     New {
         label: Option<String>,
         select: Option<String>,
     },
+    Transfer(Transfer),
     Undo(Batch),
     Redo(Batch),
 }
@@ -62,6 +94,11 @@ pub struct FileOps {
     pub log: UndoLog,
     queue: VecDeque<Request>,
     running: Option<Running>,
+    conflict: Option<Conflict>,
+    /// Transfers whose clashes were decided, run before the queue.
+    resolved: Option<(Transfer, Vec<(String, OnClash)>)>,
+    /// `(done, total)` of the running batch, once it reports.
+    progress: Option<(usize, usize)>,
 }
 
 impl FileOps {
@@ -70,13 +107,57 @@ impl FileOps {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.running.is_some() || !self.queue.is_empty()
+        self.running.is_some() || self.conflict.is_some() || !self.queue.is_empty()
+    }
+
+    /// The transfer asking what to do about clashing names, if any.
+    pub fn conflict(&self) -> Option<&Conflict> {
+        self.conflict.as_ref()
+    }
+
+    /// `(done, total)` ops of the batch running now, for a status line.
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        self.running.as_ref().and(self.progress)
+    }
+
+    /// Answers the current clash; `all` applies the choice to the rest.
+    /// Once every name has an answer the transfer runs next.
+    pub fn resolve(&mut self, choice: OnClash, all: bool) {
+        let Some(conflict) = &mut self.conflict else {
+            return;
+        };
+        while let Some(name) = conflict.current().map(str::to_owned) {
+            conflict.choices.push((name, choice));
+            if !all {
+                break;
+            }
+        }
+        if conflict.current().is_none()
+            && let Some(done) = self.conflict.take()
+        {
+            self.resolved = Some((done.transfer, done.choices));
+        }
+    }
+
+    /// Drops the waiting transfer: nothing is copied or moved.
+    pub fn cancel_conflict(&mut self) {
+        self.conflict = None;
     }
 
     /// Starts the next queued request if nothing is running. Returns a
     /// message for requests that had nothing to do ("Nothing to undo").
     pub fn pump(&mut self, workers: &mut Workers) -> Option<Finished> {
-        while self.running.is_none() {
+        while self.running.is_none() && self.conflict.is_none() {
+            if let Some((transfer, choices)) = self.resolved.take() {
+                let command = Command::Transfer {
+                    sources: transfer.sources.clone(),
+                    dest: transfer.dest.clone(),
+                    copy: transfer.copy,
+                    choices: Some(choices),
+                };
+                self.start(workers, command, Kind::Transfer(transfer));
+                continue;
+            }
             let request = self.queue.pop_front()?;
             let (command, kind) = match request {
                 Request::Run { ops, .. } if ops.is_empty() => continue,
@@ -89,14 +170,16 @@ impl FileOps {
                     copy,
                 } => (
                     Command::Transfer {
+                        sources: sources.clone(),
+                        dest: dest.clone(),
+                        copy,
+                        choices: None,
+                    },
+                    Kind::Transfer(Transfer {
                         sources,
                         dest,
                         copy,
-                    },
-                    Kind::New {
-                        label: None,
-                        select: None,
-                    },
+                    }),
                 ),
                 Request::Undo => match self.log.start_undo() {
                     Some((batch, undo)) => (Command::RunOps(undo), Kind::Undo(batch)),
@@ -107,19 +190,45 @@ impl FileOps {
                     None => return Some(info("Nothing to redo")),
                 },
             };
-            self.running = Some(Running {
-                job: workers.submit(command),
-                kind,
-            });
+            self.start(workers, command, kind);
         }
         None
     }
 
-    /// Handles an `OpsDone` event for the running batch; other events come
-    /// back untouched.
-    pub fn handle(&mut self, event: Event) -> Result<Finished, Event> {
-        let Event::OpsDone { job, ops, result } = event else {
-            return Err(event);
+    fn start(&mut self, workers: &mut Workers, command: Command, kind: Kind) {
+        self.progress = None;
+        self.running = Some(Running {
+            job: workers.submit(command),
+            kind,
+        });
+    }
+
+    /// Handles `OpsDone`, `OpsProgress` and `Clashes` events for the running
+    /// batch (`Ok(None)` when there is nothing to show yet); other events
+    /// come back untouched.
+    pub fn handle(&mut self, event: Event) -> Result<Option<Finished>, Event> {
+        let ours = |job| self.running.as_ref().map(|r| r.job.id()) == Some(job);
+        let (job, ops, result) = match event {
+            Event::OpsDone { job, ops, result } => (job, ops, result),
+            Event::OpsProgress { job, done, total } if ours(job) => {
+                self.progress = Some((done, total));
+                return Ok(None);
+            }
+            Event::Clashes { job, names } if ours(job) => {
+                if let Some(Running {
+                    kind: Kind::Transfer(transfer),
+                    ..
+                }) = self.running.take()
+                {
+                    self.conflict = Some(Conflict {
+                        transfer,
+                        names,
+                        choices: Vec::new(),
+                    });
+                }
+                return Ok(None);
+            }
+            event => return Err(event),
         };
         if self.running.as_ref().map(|r| r.job.id()) != Some(job) {
             return Err(Event::OpsDone { job, ops, result });
@@ -129,25 +238,8 @@ impl FileOps {
         };
         let ok = result.is_ok();
         let finished = match running.kind {
-            Kind::New { label, select } => {
-                let label = label.unwrap_or_else(|| ops::describe_batch(&ops));
-                let select = select.or_else(|| landing_name(&ops));
-                match result {
-                    Ok(()) if ops.is_empty() => info("Nothing to do"),
-                    Ok(()) => {
-                        self.log.record(Batch {
-                            label: label.clone(),
-                            ops: ops.clone(),
-                        });
-                        Finished {
-                            message: Ok(label),
-                            select,
-                            done: ops,
-                        }
-                    }
-                    Err(e) => error(e),
-                }
-            }
+            Kind::New { label, select } => self.finish_new(label, select, ops, result),
+            Kind::Transfer(_) => self.finish_new(None, None, ops, result),
             Kind::Undo(batch) => {
                 self.log.finish(ok);
                 match result {
@@ -171,7 +263,36 @@ impl FileOps {
                 }
             }
         };
-        Ok(finished)
+        Ok(Some(finished))
+    }
+}
+
+impl FileOps {
+    /// Records a new batch that ran, and describes it.
+    fn finish_new(
+        &mut self,
+        label: Option<String>,
+        select: Option<String>,
+        ops: Vec<Op>,
+        result: Result<(), String>,
+    ) -> Finished {
+        let label = label.unwrap_or_else(|| ops::describe_batch(&ops));
+        let select = select.or_else(|| landing_name(&ops));
+        match result {
+            Ok(()) if ops.is_empty() => info("Nothing to do"),
+            Ok(()) => {
+                self.log.record(Batch {
+                    label: label.clone(),
+                    ops: ops.clone(),
+                });
+                Finished {
+                    message: Ok(label),
+                    select,
+                    done: ops,
+                }
+            }
+            Err(e) => error(e),
+        }
     }
 }
 
@@ -207,14 +328,17 @@ fn redo_message(batch: &Batch) -> String {
 
 /// Name of the entry the first op created or moved to, to select it.
 fn landing_name(ops: &[Op]) -> Option<String> {
-    let path = ops.iter().find_map(|op| match op {
-        Op::Copy { to, .. } | Op::Move { to, .. } => Some(to),
-        Op::CreateDir { path } | Op::Restore { path } => Some(path),
-        Op::Zip { dest, .. } | Op::CreateFile { path: dest, .. } | Op::Link { path: dest, .. } => {
-            Some(dest)
-        }
-        Op::Trash { .. } | Op::RemoveDir { .. } => None,
-    })?;
+    let path = ops
+        .iter()
+        .filter(|op| !ops::is_bookkeeping(op))
+        .find_map(|op| match op {
+            Op::Copy { to, .. } | Op::Move { to, .. } => Some(to),
+            Op::CreateDir { path } | Op::Restore { path } => Some(path),
+            Op::Zip { dest, .. }
+            | Op::CreateFile { path: dest, .. }
+            | Op::Link { path: dest, .. } => Some(dest),
+            Op::Trash { .. } | Op::RemoveDir { .. } => None,
+        })?;
     // Temp names from two-phase renames are not worth selecting.
     let name = path.file_name()?.to_string_lossy().into_owned();
     (!name.starts_with(".ferrite-rename-")).then_some(name)
@@ -234,7 +358,7 @@ mod tests {
         let event = workers
             .recv_timeout(Duration::from_secs(10))
             .expect("no event");
-        ops.handle(event).expect("not ours")
+        ops.handle(event).expect("not ours").expect("no result")
     }
 
     #[test]
@@ -308,6 +432,69 @@ mod tests {
         });
         assert!(run(&mut ops, &mut workers).message.is_err());
         assert_eq!(ops.log.undo_len(), 1);
+    }
+
+    #[test]
+    fn clashes_wait_for_a_choice_then_overwrite_skip_or_keep_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = FolderTrash {
+            dir: tmp.path().join(".trash"),
+        };
+        let mut workers = Workers::new(|| {}).with_trash(trash);
+        let (src, dest) = (tmp.path().join("src"), tmp.path().join("dest"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(src.join(name), "new").unwrap();
+        }
+        fs::write(dest.join("a.txt"), "old").unwrap();
+        fs::write(dest.join("b.txt"), "old").unwrap();
+        let mut ops = FileOps::default();
+        let transfer = |ops: &mut FileOps| {
+            ops.request(Request::Transfer {
+                sources: ["a.txt", "b.txt", "c.txt"].map(|n| src.join(n)).to_vec(),
+                dest: dest.clone(),
+                copy: true,
+            })
+        };
+        transfer(&mut ops);
+        assert!(ops.pump(&mut workers).is_none());
+        let event = workers.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(ops.handle(event).unwrap().is_none());
+        let conflict = ops.conflict().expect("asks");
+        assert_eq!(conflict.current(), Some("a.txt"));
+        assert_eq!(conflict.left(), 2);
+        assert!(!dest.join("c.txt").exists(), "nothing ran yet");
+
+        ops.resolve(OnClash::Overwrite, false);
+        assert_eq!(ops.conflict().unwrap().current(), Some("b.txt"));
+        ops.resolve(OnClash::Skip, false);
+        assert!(ops.conflict().is_none());
+        let done = run(&mut ops, &mut workers);
+        assert_eq!(done.message.unwrap(), "Copied 2 items to dest");
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(dest.join("b.txt")).unwrap(), "old");
+        assert!(dest.join("c.txt").exists());
+
+        ops.request(Request::Undo);
+        run(&mut ops, &mut workers);
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "old");
+        assert!(!dest.join("c.txt").exists());
+
+        // Keep both for all; cancelling drops a transfer.
+        transfer(&mut ops);
+        ops.pump(&mut workers);
+        let event = workers.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(ops.handle(event).unwrap().is_none());
+        ops.resolve(OnClash::KeepBoth, true);
+        run(&mut ops, &mut workers);
+        assert!(dest.join("a (copy).txt").exists() && dest.join("b (copy).txt").exists());
+        transfer(&mut ops);
+        ops.pump(&mut workers);
+        let event = workers.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(ops.handle(event).unwrap().is_none());
+        ops.cancel_conflict();
+        assert!(!ops.is_busy());
     }
 
     #[test]

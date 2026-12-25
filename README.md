@@ -75,6 +75,9 @@ Runs on **Windows, Linux and macOS**.
   permanently.
 - **Undo / redo** (`Ctrl+Z` / `Ctrl+Shift+Z`) for move, copy, rename and
   delete. Each operation runs as one transaction and rolls back if it fails.
+- **Name clashes** on copy or move ask what to do: `O` overwrite (the old one
+  goes to the trash, so undo brings it back), `S` skip, `K` keep both, `A` for
+  all of them. Long batches show their progress in the status bar.
 - **Bulk rename** (`Ctrl+R`): selected names open as editable text, one per
   line, with multi-cursor editing. `:w` or `Ctrl+S` applies, after checking
   for name collisions.

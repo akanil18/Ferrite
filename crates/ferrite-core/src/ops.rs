@@ -198,8 +198,20 @@ impl std::fmt::Display for OpError {
 
 /// Runs `ops` in order as one transaction.
 pub fn execute(ops: &[Op], trash: &dyn TrashBackend) -> Result<(), OpError> {
+    execute_with(ops, trash, |_| {})
+}
+
+/// [`execute`], calling `step` with the number of ops done after each one
+/// (for a progress display).
+pub fn execute_with(
+    ops: &[Op],
+    trash: &dyn TrashBackend,
+    mut step: impl FnMut(usize),
+) -> Result<(), OpError> {
     for (i, op) in ops.iter().enumerate() {
-        if let Err(error) = run(op, trash) {
+        let result = run(op, trash);
+        step(i + 1);
+        if let Err(error) = result {
             let rollback_error = ops[..i]
                 .iter()
                 .rev()
@@ -417,6 +429,13 @@ pub fn describe_batch(ops: &[Op]) -> String {
             format!("{n} items")
         }
     };
+    let kept: Vec<Op>;
+    let ops = if ops.iter().any(is_bookkeeping) {
+        kept = ops.iter().filter(|o| !is_bookkeeping(o)).cloned().collect();
+        &kept[..]
+    } else {
+        ops
+    };
     let n = ops.len();
     match ops {
         [] => "Nothing to do".to_owned(),
@@ -501,20 +520,117 @@ fn split_ext(name: &str) -> (&str, &str) {
 }
 
 /// Ops that copy (or move) `sources` into `dest_dir`, renaming on clashes.
+/// Prefix of the name an overwritten entry is set aside under before it
+/// goes to the trash.
+pub const REPLACED_PREFIX: &str = ".ferrite-replaced-";
+
+/// True for the set-aside steps of an overwrite, which toasts leave out.
+pub fn is_bookkeeping(op: &Op) -> bool {
+    let aside = |p: &Path| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(REPLACED_PREFIX))
+    };
+    match op {
+        Op::Move { to, .. } => aside(to),
+        Op::Trash { path } => aside(path),
+        _ => false,
+    }
+}
+
+/// What to do when an item being copied or moved has the name of an entry
+/// already in the destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnClash {
+    /// Trash the existing entry (undo brings it back) and put the item there.
+    Overwrite,
+    /// Leave the item where it is.
+    Skip,
+    /// Give the item a free name, "name (copy).ext".
+    KeepBoth,
+}
+
+/// Names of `sources` whose destination in `dest_dir` already exists, in
+/// order: the ones a transfer would ask about. Copies into their own folder
+/// are not clashes (they always get a new name).
+pub fn transfer_clashes(sources: &[PathBuf], dest_dir: &Path, copy: bool) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for from in sources {
+        let Some(name) = transferable(from, dest_dir, copy) else {
+            continue;
+        };
+        let to = dest_dir.join(&name);
+        if to != *from && to.symlink_metadata().is_ok() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The name `from` would have in `dest_dir`, or `None` when the transfer
+/// would do nothing (a move into its own folder) or is impossible (into
+/// itself).
+fn transferable(from: &Path, dest_dir: &Path, copy: bool) -> Option<String> {
+    let name = from.file_name()?.to_string_lossy().into_owned();
+    if !copy && from.parent() == Some(dest_dir) || dest_dir.starts_with(from) {
+        return None;
+    }
+    Some(name)
+}
+
+/// Plans copying or moving `sources` into `dest_dir`; clashing names get a
+/// free name ("Keep both").
 pub fn plan_transfer(sources: &[PathBuf], dest_dir: &Path, copy: bool) -> Vec<Op> {
+    plan_transfer_with(sources, dest_dir, copy, |_| OnClash::KeepBoth)
+}
+
+/// Plans a transfer, asking `choose` what to do with each name that
+/// clashes with an existing entry. Overwriting trashes the old entry first,
+/// so undo restores it.
+pub fn plan_transfer_with(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    copy: bool,
+    choose: impl Fn(&str) -> OnClash,
+) -> Vec<Op> {
     let mut planned: Vec<PathBuf> = Vec::new();
     let mut ops = Vec::new();
     for from in sources {
-        let Some(name) = from.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        let Some(name) = transferable(from, dest_dir, copy) else {
             continue;
         };
-        // Moving into the folder it is already in, or into itself: skip.
-        if !copy && from.parent() == Some(dest_dir) || dest_dir.starts_with(from) {
-            continue;
+        let first = dest_dir.join(&name);
+        let taken = |p: &Path| p.symlink_metadata().is_ok() || planned.iter().any(|q| q == p);
+        let mut choice = OnClash::KeepBoth;
+        if first != *from && taken(&first) {
+            choice = choose(&name);
+            // Never trash what is being transferred, or something it lives
+            // in, or an entry another source has just landed on.
+            if choice == OnClash::Overwrite
+                && (from.starts_with(&first) || planned.contains(&first))
+            {
+                choice = OnClash::KeepBoth;
+            }
         }
-        let to = unique_destination(dest_dir, &name, |p| {
-            p.symlink_metadata().is_ok() || planned.iter().any(|q| q == p)
-        });
+        let to = match choice {
+            OnClash::Skip => continue,
+            OnClash::Overwrite => {
+                // Set the old entry aside under a unique name and trash
+                // that, so undo restores exactly it (the trash finds items
+                // by their original path, which the new item also has).
+                let aside = dest_dir.join(format!(
+                    "{REPLACED_PREFIX}{}-{}-{name}",
+                    std::process::id(),
+                    ops.len()
+                ));
+                ops.push(Op::Move {
+                    from: first.clone(),
+                    to: aside.clone(),
+                });
+                ops.push(Op::Trash { path: aside });
+                first
+            }
+            OnClash::KeepBoth => unique_destination(dest_dir, &name, taken),
+        };
         planned.push(to.clone());
         ops.push(if copy {
             Op::Copy {
@@ -818,6 +934,29 @@ mod tests {
             dir.join(".env (copy)")
         );
         assert_eq!(split_ext("x.tar.gz"), ("x.tar", ".gz"));
+    }
+
+    #[test]
+    fn transfer_clashes_overwrite_skip_or_keep_both() {
+        let f = Fixture::new();
+        fs::write(f.p("archive/todo.txt"), "old").unwrap();
+        let sources = [f.p("projects/todo.txt"), f.p("projects/voice-lab")];
+        assert_eq!(
+            transfer_clashes(&sources, &f.p("archive"), true),
+            ["todo.txt"]
+        );
+        assert!(transfer_clashes(&[f.p("projects/todo.txt")], &f.p("projects"), true).is_empty());
+        let skip = plan_transfer_with(&sources, &f.p("archive"), true, |_| OnClash::Skip);
+        assert_eq!(skip.len(), 1);
+        let over = plan_transfer_with(&sources, &f.p("archive"), true, |_| OnClash::Overwrite);
+        assert_eq!(over.len(), 4);
+        assert!(is_bookkeeping(&over[0]) && is_bookkeeping(&over[1]));
+        assert_eq!(describe_batch(&over), "Copied 2 items to archive");
+        execute(&over, &f.trash).unwrap();
+        assert_ne!(fs::read_to_string(f.p("archive/todo.txt")).unwrap(), "old");
+        let undo: Vec<Op> = over.iter().rev().map(Op::inverse).collect();
+        execute(&undo, &f.trash).unwrap();
+        assert_eq!(fs::read_to_string(f.p("archive/todo.txt")).unwrap(), "old");
     }
 
     #[test]

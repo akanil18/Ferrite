@@ -11,7 +11,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 use ferrite_core::jobs::{CancelToken, JobHandle};
 use ferrite_core::listing::{self, ListOptions, ListingMsg};
-use ferrite_core::ops::{self, Op, SystemTrash, TrashBackend};
+use ferrite_core::ops::{self, OnClash, Op, SystemTrash, TrashBackend};
 use ferrite_index::git::RepoStatus;
 use ferrite_plugins::Previewer;
 use ferrite_preview::Preview;
@@ -36,11 +36,14 @@ pub enum Command {
     WriteFile { path: PathBuf, bytes: Vec<u8> },
     /// Git status of the repository containing a folder.
     GitStatus(PathBuf),
-    /// Plan (names that don't clash) and run a copy or move into `dest`.
+    /// Plan and run a copy or move into `dest`. With `choices` `None`, names
+    /// that clash with existing entries are sent back as `Event::Clashes`
+    /// instead; otherwise each clash gets its choice (Keep both if absent).
     Transfer {
         sources: Vec<PathBuf>,
         dest: PathBuf,
         copy: bool,
+        choices: Option<Vec<(String, OnClash)>>,
     },
     /// Panics inside the job, as a preview would (tests of panic handling).
     #[cfg(test)]
@@ -114,6 +117,18 @@ pub enum Event {
         job: JobId,
         ops: Vec<Op>,
         result: Result<(), String>,
+    },
+    /// A `Transfer` stopped before changing anything: these names already
+    /// exist in the destination.
+    Clashes {
+        job: JobId,
+        names: Vec<String>,
+    },
+    /// `done` of `total` ops of a running batch have finished.
+    OpsProgress {
+        job: JobId,
+        done: usize,
+        total: usize,
     },
 }
 
@@ -292,8 +307,28 @@ impl JobContext {
                 sources,
                 dest,
                 copy,
+                choices,
             } => {
-                self.run_ops(ops::plan_transfer(&sources, &dest, copy));
+                let Some(choices) = choices else {
+                    let names = ops::transfer_clashes(&sources, &dest, copy);
+                    if names.is_empty() {
+                        self.run_ops(ops::plan_transfer(&sources, &dest, copy));
+                    } else {
+                        let _ = self.tx.send(Event::Clashes {
+                            job: self.job,
+                            names,
+                        });
+                        (self.waker)();
+                    }
+                    return;
+                };
+                let choose = |name: &str| {
+                    choices
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map_or(OnClash::KeepBoth, |(_, c)| *c)
+                };
+                self.run_ops(ops::plan_transfer_with(&sources, &dest, copy, choose));
             }
             Command::GitStatus(dir) => {
                 let status =
@@ -347,7 +382,22 @@ impl JobContext {
     /// Not cancellable once started: a half-done batch is worse. Always
     /// reports back, even if the handle was dropped.
     fn run_ops(&self, batch: Vec<Op>) {
-        let result = ops::execute(&batch, self.trash.as_ref()).map_err(|e| e.to_string());
+        let total = batch.len();
+        let mut last = std::time::Instant::now();
+        let step = |done: usize| {
+            // A few updates a second are plenty for the status bar.
+            if total > 1 && done < total && last.elapsed() >= Duration::from_millis(100) {
+                last = std::time::Instant::now();
+                let _ = self.tx.send(Event::OpsProgress {
+                    job: self.job,
+                    done,
+                    total,
+                });
+                (self.waker)();
+            }
+        };
+        let result =
+            ops::execute_with(&batch, self.trash.as_ref(), step).map_err(|e| e.to_string());
         let _ = self.tx.send(Event::OpsDone {
             job: self.job,
             ops: batch,

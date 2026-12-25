@@ -13,6 +13,7 @@ use ferrite_core::format::{format_count, format_size, group_thousands};
 use crate::actions::Action;
 use crate::checksum_view::{self, ChecksumView};
 use crate::chrome::{self, Mode, Shell};
+use crate::conflict_view::{self, ConflictView};
 use crate::disk_map;
 use crate::explorer::view::{self, ColumnWidths, DropZone};
 use crate::explorer::{ColumnRole, ColumnStatus, Explorer, VisibleRow};
@@ -144,6 +145,8 @@ pub struct FerriteApp {
     checksum: Option<ChecksumView>,
     new_menu: Option<NewMenu>,
     preset_picker: Option<Picker<Preset>>,
+    /// The copy/move clash dialog, while `file_ops` has a conflict.
+    conflict_view: ConflictView,
     /// Compare panes is on; recomputed when `compared_at` is old.
     compare_panes: bool,
     compared_at: f64,
@@ -260,6 +263,7 @@ impl FerriteApp {
             workspace_picker: None,
             checksum: None,
             new_menu: None,
+            conflict_view: ConflictView::default(),
             preset_picker: None,
             compare_panes: false,
             compared_at: f64::NEG_INFINITY,
@@ -789,6 +793,7 @@ impl FerriteApp {
         self.checksum_ui(&ctx, ui.max_rect());
         self.new_menu_ui(&ctx, ui.max_rect());
         self.preset_ui(&ctx, ui.max_rect());
+        self.conflict_ui(&ctx, ui.max_rect());
         self.save_later(ctx.input(|i| i.time));
         self.refresh_git_every(ctx.input(|i| i.time));
         self.update_compare(ctx.input(|i| i.time));
@@ -812,7 +817,9 @@ impl FerriteApp {
         for event in events {
             let event = match self.file_ops.handle(event) {
                 Ok(done) => {
-                    self.finished(done, true);
+                    if let Some(done) = done {
+                        self.finished(done, true);
+                    }
                     continue;
                 }
                 Err(event) => event,
@@ -1062,6 +1069,7 @@ impl FerriteApp {
             || self.checksum.is_some()
             || self.new_menu.is_some()
             || self.preset_picker.is_some()
+            || self.file_ops.conflict().is_some()
         {
             return; // they read their own keys while drawing
         }
@@ -2690,7 +2698,7 @@ impl FerriteApp {
     }
 
     /// Copies what is only here, or newer here, to the other pane
-    /// (replacing nothing: an existing older file is kept beside the copy).
+    /// (an older file of the same name there raises the clash dialog).
     fn copy_differences(&mut self) {
         use ferrite_core::compare::Diff;
         if !self.compare_panes {
@@ -2900,6 +2908,27 @@ impl FerriteApp {
             .collect()
     }
 
+    /// Asks what to do with names a copy or move would clash with.
+    fn conflict_ui(&mut self, ctx: &Context, screen: Rect) {
+        let Some(conflict) = self.file_ops.conflict() else {
+            return;
+        };
+        match self.conflict_view.ui(ctx, screen, conflict) {
+            conflict_view::Outcome::Open => return,
+            conflict_view::Outcome::Cancel => {
+                self.file_ops.cancel_conflict();
+                self.toasts.info("Cancelled: nothing was copied or moved");
+            }
+            conflict_view::Outcome::Choose { choice, all } => {
+                self.file_ops.resolve(choice, all);
+            }
+        }
+        if self.file_ops.conflict().is_none() {
+            self.conflict_view = ConflictView::default();
+        }
+        ctx.request_repaint();
+    }
+
     fn checksum_ui(&mut self, ctx: &Context, screen: Rect) {
         if let Some(view) = &mut self.checksum
             && let checksum_view::Outcome::Close = view.ui(ctx, screen)
@@ -3103,6 +3132,12 @@ impl FerriteApp {
             "Disk map   ·   click a folder to zoom in   ·   click a file type to highlight it   ·   h up   ·   Esc closes".to_owned()
         } else if self.rename.is_some() {
             "Bulk rename   ·   :w or Ctrl+S applies   ·   Esc, :q cancels".to_owned()
+        } else if self.file_ops.conflict().is_some() {
+            "Name clash   ·   O overwrite   ·   S skip   ·   K keep both   ·   A all   ·   Esc cancels"
+                .to_owned()
+        } else if let Some((done, total)) = self.file_ops.progress() {
+            let pct = done * 100 / total.max(1);
+            format!("Working… {done} of {total} steps ({pct}%)")
         } else if self.file_ops.is_busy() {
             "Working…".to_owned()
         } else if self.inline_rename.is_some() {
@@ -3155,7 +3190,9 @@ impl FerriteApp {
         loop {
             self.pump();
             let panes_busy = self.panes.values().any(Explorer::is_busy);
-            if !self.explorer.is_busy() && !panes_busy && !self.file_ops.is_busy() {
+            // A clash dialog waits for the user, not for work.
+            let ops_busy = self.file_ops.is_busy() && self.file_ops.conflict().is_none();
+            if !self.explorer.is_busy() && !panes_busy && !ops_busy {
                 break;
             }
             assert!(std::time::Instant::now() < deadline);
@@ -4051,8 +4088,22 @@ mod tests {
         // itself, which the other pane shows).
         app.dispatch(Action::CopyDifferences);
         app.settle();
+        // The newer readme.md clashes with the older one: replace it.
+        assert_eq!(
+            app.file_ops.conflict().and_then(|c| c.current()),
+            Some("readme.md")
+        );
+        key_frame(&mut app, egui::Key::O);
+        assert!(app.file_ops.conflict().is_none());
+        app.settle();
         assert!(mirror.join("alpha").is_dir());
         assert!(mirror.join("beta").is_dir());
+        assert_ne!(fs::read_to_string(mirror.join("readme.md")).unwrap(), "old");
+        assert!(!mirror.join("readme (copy).md").exists());
+        app.dispatch(Action::Undo);
+        app.settle();
+        assert_eq!(fs::read_to_string(mirror.join("readme.md")).unwrap(), "old");
+        assert!(!mirror.join("alpha").exists());
         app.dispatch(Action::ComparePanes);
         assert!(app.explorer.diffs.is_none());
     }
@@ -4471,6 +4522,31 @@ mod tests {
         for _ in 0..n {
             let _ = ctx.run_ui(input.clone(), |ui| app.ui(ui));
         }
+    }
+
+    /// One frame (after an empty one, so popups are open) pressing `key`.
+    fn key_frame(app: &mut FerriteApp, key: egui::Key) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1240.0, 740.0)));
+        let empty = egui::RawInput {
+            screen_rect: screen,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(empty, |ui| app.ui(ui));
+        let press = egui::RawInput {
+            screen_rect: screen,
+            time: Some(1.0),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(press, |ui| app.ui(ui));
     }
 
     #[test]

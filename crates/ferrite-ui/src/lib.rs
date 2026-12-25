@@ -4,6 +4,7 @@ pub mod actions;
 pub mod app;
 pub mod checksum_view;
 pub mod chrome;
+pub mod conflict_view;
 pub mod disk_map;
 pub mod explorer;
 pub mod file_ops;
